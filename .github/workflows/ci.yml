@@ -55,6 +55,9 @@ jobs:
       - name: Verify doc snippets
         run: python3 tools/verify_doc_snippets.py
 
+      - name: Verify API doc comments & links
+        run: python3 tools/audit_docs.py
+
       - name: Check LuauDocs build
         run: npx --yes luaudocs@latest build --emit-only --strict
 

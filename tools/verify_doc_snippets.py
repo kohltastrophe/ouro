@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Extract, type-check, and execute every fenced Luau code block in Ouro documentation."""
+"""Extract, type-check, and execute every fenced Luau code block in Ouro documentation and public API doc comments."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,31 @@ def discover_markdown_files(repo_root: Path) -> list[Path]:
     if guide_dir.is_dir():
         for md in sorted(guide_dir.rglob("*.md")):
             files.append(md)
+    return files
+
+
+def discover_luau_doc_files(repo_root: Path) -> list[Path]:
+    cfg_path = repo_root / "luaudocs.toml"
+    entries = ["src"]
+    excludes: set[str] = set()
+    if cfg_path.is_file():
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        source = data.get("source", {})
+        entries = list(source.get("entries", ["src"]))
+        excludes = set(source.get("exclude", []))
+
+    files: list[Path] = []
+    root_init = repo_root / "init.luau"
+    if root_init.is_file() and "init.luau" not in excludes:
+        files.append(root_init)
+    for entry in entries:
+        base = repo_root / entry
+        if not base.is_dir():
+            continue
+        for luau_path in sorted(base.rglob("*.luau")):
+            rel = luau_path.relative_to(repo_root).as_posix()
+            if rel not in excludes:
+                files.append(luau_path)
     return files
 
 
@@ -80,6 +106,59 @@ def extract_snippets(md_path: Path) -> list[Snippet]:
     return snippets
 
 
+def extract_luau_doc_snippets(luau_path: Path) -> list[Snippet]:
+    snippets: list[Snippet] = []
+    lines = luau_path.read_text(encoding="utf-8").splitlines()
+    in_block = False
+    in_fence = False
+    fence_start = 0
+    parse_only = False
+    buf: list[str] = []
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not in_block:
+            if stripped.startswith("--[["):
+                if "]]" not in stripped[4:]:
+                    in_block = True
+            continue
+
+        if "]]" in line:
+            if in_fence:
+                raise ValueError(f"{luau_path}:{fence_start}: unclosed ```luau code fence in doc comment")
+            in_block = False
+            continue
+
+        if not in_fence:
+            m = FENCE_OPEN_RE.match(stripped)
+            if m:
+                in_fence = True
+                fence_start = idx + 1
+                meta = (m.group(1) or "").strip()
+                prev = lines[idx - 2].strip() if idx >= 2 else ""
+                parse_only = ("parse-only" in meta) or ("doc:parse-only" in prev)
+                buf = []
+        else:
+            if FENCE_CLOSE_RE.match(stripped):
+                dedented = textwrap.dedent("\n".join(buf)).strip("\n") + "\n"
+                snippets.append(
+                    Snippet(
+                        source_file=luau_path,
+                        start_line=fence_start,
+                        code=dedented,
+                        parse_only=parse_only,
+                    )
+                )
+                in_fence = False
+                buf = []
+            else:
+                buf.append(line)
+
+    if in_fence:
+        raise ValueError(f"{luau_path}:{fence_start}: unclosed ```luau code fence in doc comment")
+    return snippets
+
+
 def rewrite_snippet_code(code: str) -> str:
     rewritten = REQUIRE_OURO_RE.sub('require("@ouro")', code)
     if not rewritten.lstrip().startswith("--!"):
@@ -114,9 +193,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     md_files = discover_markdown_files(repo_root)
+    luau_files = discover_luau_doc_files(repo_root)
     snippets: list[Snippet] = []
     for md in md_files:
         snippets.extend(extract_snippets(md))
+    for lf in luau_files:
+        snippets.extend(extract_luau_doc_snippets(lf))
 
     if len(snippets) < 10:
         print(f"error: expected at least 10 Luau doc snippets, found {len(snippets)}", file=sys.stderr)
@@ -180,14 +262,15 @@ def main(argv: list[str] | None = None) -> int:
         for msg in failures:
             print(msg, file=sys.stderr)
         print(
-            f"doc-snippets: FAILED ({len(failures)} error(s) across {len(snippets)} snippets in {len(md_files)} files)",
+            f"doc-snippets: FAILED ({len(failures)} error(s) across {len(snippets)} snippets in {len(md_files) + len(luau_files)} files)",
             file=sys.stderr,
         )
         return 1
 
     print(
         f"doc-snippets: ok ({len(snippets)} snippets extracted, {executed} executed, "
-        f"{'old+new solver typechecked' if lsp_bin else 'typecheck skipped'} across {len(md_files)} files)"
+        f"{'old+new solver typechecked' if lsp_bin else 'typecheck skipped'} across "
+        f"{len(md_files)} markdown + {len(luau_files)} luau files)"
     )
     return 0
 

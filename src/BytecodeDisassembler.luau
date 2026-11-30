@@ -3,7 +3,10 @@
 -- Upstream Luau is MIT licensed. See ../LICENSE.md and ../UPSTREAM.json.
 local BytecodeCodec = require("./BytecodeCodec")
 local BytecodeDefs = require("./BytecodeDefs")
+local CallerError = require("./CallerError")
 local Types = require("./Types")
+
+CallerError.registerSource()
 
 local Opcodes = BytecodeDefs.Opcodes
 local opcodeNames = BytecodeDefs.opcodeNames
@@ -1235,17 +1238,17 @@ local function disassemble(
 		dumpFlags ~= nil
 		and (type(dumpFlags) ~= "number" or dumpFlags ~= dumpFlags or dumpFlags ~= math.floor(dumpFlags))
 	then
-		error("disassemble dumpFlags must be an integer", 2)
+		CallerError.throw("disassemble dumpFlags must be an integer", 2)
 	end
 	if source ~= nil and type(source) ~= "string" then
-		error("disassemble source must be a string", 2)
+		CallerError.throw("disassemble source must be a string", 2)
 	end
 	if
 		decoder ~= nil
 		and type(decoder) ~= "function"
 		and not (type(decoder) == "table" and type((decoder :: any).decode) == "function")
 	then
-		error("disassemble decoder must be a function or { decode = function }", 2)
+		CallerError.throw("disassemble decoder must be a function or { decode = function }", 2)
 	end
 	local inputType = type(input)
 	local modAny: any
@@ -1258,7 +1261,10 @@ local function disassemble(
 	elseif inputType == "table" then
 		modAny = input
 	else
-		error("bad argument #1 to 'disassemble' (string, buffer, or ProtoModule expected, got " .. inputType .. ")", 2)
+		CallerError.throw(
+			"bad argument #1 to 'disassemble' (string, buffer, or ProtoModule expected, got " .. inputType .. ")",
+			2
+		)
 	end
 	local ok, textOrErr = pcall(disassembleProtoModule, modAny, dumpFlags, source)
 	if not ok then

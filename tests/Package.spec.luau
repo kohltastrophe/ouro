@@ -54,6 +54,8 @@ describe("Package", function()
 		sert.eq(Ouro.Bytecode.insnA(0x01020304), 3)
 		sert.eq(Ouro.Bytecode.insnB(0x01020304), 2)
 		sert.eq(Ouro.Bytecode.insnC(0x01020304), 1)
+		sert.eq(Ouro.Bytecode.insnD(0xFFFF0000), -1)
+		sert.eq(Ouro.Bytecode.insnE(0xFFFFFF00), -1)
 
 		local rawVM: any = Ouro.VM
 		sert.eq(rawVM.deserialize, nil)

@@ -160,6 +160,41 @@ class Updates(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'delimiters'):
                 generate.generated(source, '0.748', 'a' * 40)
 
+    def test_generated_token_includes_flux_doc_comments(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = pathlib.Path(temp)
+            for p in ('Ast/src', 'Ast/include/Luau', 'Common/include/Luau', 'Bytecode/src', 'Compiler/src'):
+                (source / p).mkdir(parents=True, exist_ok=True)
+            (source / 'Ast/src/Parser.cpp').write_text('LUAU_FASTFLAGVARIABLE(TestFlag, true)\n')
+            (source / 'Ast/include/Luau/Lexer.h').write_text('enum Type { Eof = 0, Char_END = 256, Name, Reserved_BEGIN, Reserved_END };\n')
+            (source / 'Ast/src/Confusables.cpp').write_text(
+                'const Confusable kConfusables[] = {\n'
+                + '\n'.join(f'{{{65 + i}, "a"}},' for i in range(100))
+                + '\n};\n'
+            )
+            (source / 'Common/include/Luau/Bytecode.h').write_text(
+                'enum LuauOpcode { LOP_NOP = 0, LOP__COUNT };\n'
+                'enum LuauBytecodeTag { LBC_VERSION_MIN = 3 };\n'
+                'enum LuauBytecodeType { LBC_TYPE_NIL = 0 };\n'
+                'enum LuauBuiltinFunction { LBF_NONE = 0 };\n'
+                'enum LuauCaptureType { LCT_VAL = 0 };\n'
+                'enum LuauProtoFlag { LPF_NONE = 0 };\n'
+                'enum LuauFeedbackType { LFT_NONE = 0 };\n'
+            )
+            (source / 'Common/include/Luau/BytecodeUtils.h').write_text(
+                'inline int getOpLength(LuauOpcode op) {\n\tswitch (op) {\n\tdefault: return 1;\n\t}\n}\n'
+                'inline bool isJumpD(LuauOpcode op) {\n\tswitch (op) {\n\tdefault: return false;\n\t}\n}\n'
+                'inline bool isFastCall(LuauOpcode op) {\n\tswitch (op) {\n\tdefault: return false;\n\t}\n}\n'
+                'inline int isSkipC(LuauOpcode op) {\n\tswitch (op) {\n\tdefault: return 0;\n\t}\n}\n'
+            )
+            (source / 'Compiler/src/Compiler.cpp').write_text('LUAU_FASTFLAGVARIABLE(TestBool, true)\nLUAU_FASTINTVARIABLE(TestInt, 5)\n')
+            with mock.patch.object(generate, 'snapshot', return_value={}):
+                out = generate.generated(source, '0.748', 'a' * 40)
+            token_src = out['src/Token.luau']
+            self.assertIn('[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)', token_src)
+            self.assertIn('Token.names = table.freeze(names)', token_src)
+            self.assertIn('Reverse lookup table mapping numeric token kind IDs', token_src)
+
     def test_daily_evaluate_up_to_date_candidate_passed_and_ignores_benchmarks(self):
         baseline = json.loads((daily.ROOT / 'UPSTREAM.json').read_text())
         with tempfile.TemporaryDirectory() as temp:

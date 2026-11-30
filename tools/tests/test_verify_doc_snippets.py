@@ -78,6 +78,50 @@ class VerifyDocSnippetsTest(unittest.TestCase):
         self.assertIn(".luaudocs/index.md", rels)
         self.assertIn(".luaudocs/guide/cookbook/untrusted-scripts.md", rels)
 
+    def test_extract_luau_doc_snippets_and_discover_public_luau(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            luau_file = Path(tmp) / "Sample.luau"
+            luau_file.write_text(
+                "\n".join(
+                    [
+                        "--!strict",
+                        "--[[",
+                        "Header.",
+                        "",
+                        "```luau",
+                        'local Ouro = require("./ouro")',
+                        "assert(Ouro.version ~= '')",
+                        "```",
+                        "]]",
+                        "local t = {",
+                        "\t--[[",
+                        "\tIndented example.",
+                        "",
+                        "\t```luau parse-only",
+                        "\tlocal x: number = 1",
+                        "\t```",
+                        "\t]]",
+                        "\tfn = function() end,",
+                        "}",
+                        "return t",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            snips = self.mod.extract_luau_doc_snippets(luau_file)
+            self.assertEqual(len(snips), 2)
+            self.assertFalse(snips[0].parse_only)
+            self.assertTrue(snips[1].parse_only)
+            self.assertEqual(snips[1].code, "local x: number = 1\n")
+
+        public_files = self.mod.discover_luau_doc_files(REPO_ROOT)
+        rels = {p.relative_to(REPO_ROOT).as_posix() for p in public_files}
+        self.assertIn("init.luau", rels)
+        self.assertIn("src/init.luau", rels)
+        self.assertIn("src/Bytecode.luau", rels)
+        self.assertNotIn("src/Arena.luau", rels)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,19 @@
 --!strict
---- Pure-Luau Luau 0.748 register VM with isolated environments, execution budgets, and debug hooks.
+--[[
+Pure-Luau Luau 0.748 register VM with isolated environments, execution budgets, and debug hooks (`Ouro.VM`).
+Pairs dual `@native` unguarded and guarded dispatch loops with static bytecode verification.
+
+```luau
+local Ouro = require("./ouro")
+
+local bytecode = assert(Ouro.compile("return math.abs(-42)"))
+local env = Ouro.VM.createEnvironment({ libraries = { "base", "math" }, readOnly = true })
+local fn = assert(Ouro.VM.loadBytecode(bytecode, { env = env, instructionLimit = 10_000 }))
+assert(fn() == 42)
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm)
+]]
 -- Upstream Luau is MIT licensed. See ../../LICENSE.md and ../../UPSTREAM.json.
 local BytecodeCodec = require("./BytecodeCodec")
 local BytecodeDefs = require("./BytecodeDefs")
@@ -8,25 +22,44 @@ local RuntimeEnv = require("@self/RuntimeEnv")
 local Types = require("./Types")
 local Verifier = require("@self/Verifier")
 
+--- @ignore
 type Proto = Types.Proto
+--- @ignore
 type ProtoModule = Types.ProtoModule
+--- @ignore
 type CompileOptions = Types.CompileOptions
+--- @ignore
 type BytecodeDecoder = Types.BytecodeDecoder
+--- @ignore
 type LoadMode = Types.LoadMode
+--- @ignore
 type LoadOptions = Types.LoadOptions
+--- @ignore
 type EnvironmentOptions = Types.EnvironmentOptions
+--- @ignore
 type ResourceLimits = Types.ResourceLimits
+--- @ignore
 type DebugFrameInfo = Types.DebugFrameInfo
+--- @ignore
 type CoverageEntry = Types.CoverageEntry
+--- @ignore
 type UpvalueInfo = Types.UpvalueInfo
+--- @ignore
 type SandboxPreset = Types.SandboxPreset
+--- @ignore
 type SandboxPresetConfig = Types.SandboxPresetConfig
+--- @ignore
 type SandboxOptions = Types.SandboxOptions
+--- @ignore
 type RunOptions = Types.RunOptions
+--- @ignore
 type SandboxHandle = Types.Sandbox
 
+--- @ignore
 type ProtoTemplate = RuntimeEnv.ProtoTemplate
+--- @ignore
 type PredecodedProto = RuntimeEnv.PredecodedProto
+--- @ignore
 type ModuleContext = RuntimeEnv.ModuleContext
 
 local Tags = BytecodeDefs.Tags
@@ -302,7 +335,6 @@ local function loadProtoInternal(
 	return Dispatch.instantiateClosure(ctx, mainProto, Dispatch.EMPTY_UPVALS, env), nil
 end
 
---- Loads a deserialized ProtoModule into a callable Luau closure.
 local function loadProto(protoModule: ProtoModule, options: LoadOptions?): (((...any) -> ...any)?, string?)
 	validateLoadOptions(options, 3)
 	if type(protoModule) ~= "table" then
@@ -358,7 +390,6 @@ local function loadBytecodeInternal(
 	return closureOrErr, loadErr
 end
 
---- Deserializes binary Luau bytecode and loads it into a callable closure.
 local function loadBytecode(bytecode: string | buffer, options: LoadOptions?): (((...any) -> ...any)?, string?)
 	validateLoadOptions(options, 3)
 	local chunkType = type(bytecode)
@@ -469,7 +500,6 @@ local function loadValidated(
 	return closureOrErr, loadErr
 end
 
---- Compiles or deserializes a Luau chunk and loads it into a callable closure.
 local function load(chunk: string | buffer | ProtoModule, options: LoadOptions?): (((...any) -> ...any)?, string?)
 	validateLoadOptions(options, 3)
 	return loadValidated(chunk, options)
@@ -559,36 +589,161 @@ local function createSandbox(options: SandboxOptions?): SandboxHandle
 	return getSandboxMod().new(options)
 end
 
---- Pure-Luau Luau 0.748 register VM with isolated environments, execution budgets, and debug hooks.
+local function createEnvironment(overrides: { [any]: any }?, options: EnvironmentOptions?): { [any]: any }
+	return RuntimeEnv.createEnvironment(overrides, options)
+end
+
+local function forkEnvironment(baseEnv: { [any]: any }?, overrides: { [any]: any }?): { [any]: any }
+	return RuntimeEnv.sandbox(baseEnv, overrides)
+end
+
+local function traceback(threadOrMsg: (thread | string)?, messageOrLevel: (string | number)?, level: number?): string
+	return RuntimeEnv.vmTraceback(threadOrMsg, messageOrLevel, level)
+end
+
+local function getCoverage(fn: any): { CoverageEntry }?
+	return RuntimeEnv.vmGetCoverage(fn)
+end
+
+local function cloneFunction(fn: any, newEnv: { [any]: any }?, loadOptions: LoadOptions?): ((...any) -> ...any)?
+	return Dispatch.cloneFunction(fn, newEnv, loadOptions)
+end
+
+local function getUpvalues(fn: any): { UpvalueInfo }?
+	return RuntimeEnv.vmGetUpvalues(fn)
+end
+
+local function setUpvalue(fn: any, index: number, value: any): boolean
+	return RuntimeEnv.vmSetUpvalue(fn, index, value)
+end
+
+local function resetBudget(fn: any): boolean
+	return RuntimeEnv.vmResetBudget(fn)
+end
+
 return table.freeze({
-	--- Frozen definitions of the built-in sandbox safety presets (`strict`, `balanced`, `trusted`).
+	--[[
+	Frozen definitions of the built-in sandbox safety presets (`strict`, `balanced`, `trusted`).
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
+	]]
 	PRESETS = PRESETS :: { [SandboxPreset]: SandboxPresetConfig },
-	--- Baseline resource limits used by the `"balanced"` sandbox preset and available for opt-in `LoadOptions.resourceLimits`.
+	--[[
+	Baseline resource limits used by the `"balanced"` sandbox preset and available for opt-in `LoadOptions.resourceLimits`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+	]]
 	DEFAULT_RESOURCE_LIMITS = RuntimeEnv.DEFAULT_RESOURCE_LIMITS,
-	--- Executes source, binary bytecode, or a `ProtoModule` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+	--[[
+	Executes source, binary bytecode, or a `ProtoModule` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
+	]]
 	run = run,
-	--- Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
+	--[[
+	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
+	]]
 	sandbox = createSandbox,
-	--- Compiles or deserializes a Luau chunk (source, binary bytecode, or `ProtoModule`) into a callable sandboxed closure.
+	--[[
+	Compiles or deserializes a Luau chunk (source, binary bytecode, or `ProtoModule`) into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
+	]]
 	load = load,
-	--- Deserializes binary Luau bytecode (`string` or `buffer`) and loads it into a callable closure without invoking the compiler.
+	--[[
+	Deserializes binary Luau bytecode (`string` or `buffer`) and loads it into a callable closure without invoking the compiler.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local bytecode = assert(Ouro.compile("return ... + 1"))
+	local fn = assert(Ouro.VM.loadBytecode(bytecode))
+	assert(fn(41) == 42)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/precompiled-bytecode#fast-unguarded-execution-via-vm-loadbytecode)
+	]]
 	loadBytecode = loadBytecode,
-	--- Validates and instantiates a callable closure from an in-memory `ProtoModule`.
+	--[[
+	Validates and instantiates a callable closure from an in-memory `ProtoModule`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+	]]
 	loadProto = loadProto,
-	--- Builds an isolated VM global environment table with pure Luau standard libraries or optional host fallbacks.
-	createEnvironment = RuntimeEnv.createEnvironment :: (overrides: { [any]: any }?, options: EnvironmentOptions?) -> { [any]: any },
-	--- Creates a writable per-chunk overlay table backed read-only by `baseEnv` with isolated `PCG32` RNG state.
-	forkEnvironment = RuntimeEnv.sandbox :: (baseEnv: { [any]: any }?, overrides: { [any]: any }?) -> { [any]: any },
-	--- Formats a guest VM stack trace matching upstream `luaL_traceback`.
-	traceback = RuntimeEnv.vmTraceback :: (threadOrMsg: (thread | string)?, messageOrLevel: (string | number)?, level: number?) -> string,
-	--- Returns per-proto line execution counts for closures compiled with `coverageLevel` `1` or `2`.
-	getCoverage = RuntimeEnv.vmGetCoverage :: (fn: any) -> { CoverageEntry }?,
-	--- Clones a VM closure sharing upvalue references with optional new environment and load overrides.
-	cloneFunction = Dispatch.cloneFunction :: (fn: any, newEnv: { [any]: any }?, loadOptions: LoadOptions?) -> ((...any) -> ...any)?,
-	--- Inspects captured upvalues (`1`-based) on a VM closure.
-	getUpvalues = RuntimeEnv.vmGetUpvalues :: (fn: any) -> { UpvalueInfo }?,
-	--- Mutates an open or closed upvalue slot (`1`-based) on a VM closure.
-	setUpvalue = RuntimeEnv.vmSetUpvalue :: (fn: any, index: number, value: any) -> boolean,
-	--- Resets the instruction counter, memory counter, and lazy `timeout` timer for the module context owning `fn`.
-	resetBudget = RuntimeEnv.vmResetBudget :: (fn: any) -> boolean,
+	--[[
+	Builds an isolated VM global environment table with pure Luau standard libraries or optional host fallbacks.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local env = Ouro.VM.createEnvironment({ greet = function(n: string) return "hi " .. n end }, { libraries = { "base" } })
+	local fn = assert(Ouro.load("return greet('world')", { env = env }))
+	assert(fn() == "hi world")
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
+	]]
+	createEnvironment = createEnvironment,
+	--[[
+	Creates a writable per-chunk overlay table backed read-only by `baseEnv` with isolated `PCG32` RNG state.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local base = Ouro.VM.createEnvironment({ sharedVal = 40 })
+	local fork = Ouro.VM.forkEnvironment(base, { delta = 2 })
+	local fn = assert(Ouro.load("return sharedVal + delta", { env = fork }))
+	assert(fn() == 42)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
+	]]
+	forkEnvironment = forkEnvironment,
+	--[[
+	Formats a guest VM stack trace matching upstream `luaL_traceback`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/debugging-and-coverage#inspecting-upvalues-guest-stack-traces)
+	]]
+	traceback = traceback,
+	--[[
+	Returns per-proto line execution counts for VM closures compiled with `coverageLevel` `1` or `2`, or `nil` when coverage is disabled.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local fn = assert(Ouro.load("local x = 1\nreturn x + 1", { compile = { coverageLevel = 1 } }))
+	assert(fn() == 2)
+	local entries = assert(Ouro.VM.getCoverage(fn))
+	assert(entries[1].totalHits > 0)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/debugging-and-coverage#collecting-line-coverage-coveragelevel)
+	]]
+	getCoverage = getCoverage,
+	--[[
+	Clones a VM closure sharing upvalue references with optional new environment and `LoadOptions` overrides.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+	]]
+	cloneFunction = cloneFunction,
+	--[[
+	Inspects captured upvalues (`1`-based) on a VM closure, returning `nil` for non-VM functions.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/debugging-and-coverage#inspecting-upvalues-guest-stack-traces)
+	]]
+	getUpvalues = getUpvalues,
+	--[[
+	Mutates an open or closed upvalue slot (`1`-based) on a VM closure, returning `true` on success.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/debugging-and-coverage#inspecting-upvalues-guest-stack-traces)
+	]]
+	setUpvalue = setUpvalue,
+	--[[
+	Resets the instruction counter, memory counter, and lazy `timeout` timer for the module context owning `fn`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+	]]
+	resetBudget = resetBudget,
 })
