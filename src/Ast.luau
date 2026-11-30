@@ -1,11 +1,26 @@
 --!strict
--- Optional lossless AST table materialization. Parsing and arena traversal allocate no table trees.
+--[[
+Optional lossless AST table materialization (`Ouro.Ast`).
+Parsing and arena traversal allocate no table trees; call `Ast.toTables` when you need nested Luau tables matching upstream AST nodes.
+
+```luau
+local Ouro = require("./ouro")
+
+local parsed = Ouro.parse("local x = 1\nreturn x", { lossless = true })
+local tree = assert(Ouro.Ast.toTables(parsed))
+assert(tree.type == "AstStatBlock" and #tree.body == 2)
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
+]]
+
 local Schema = require("./Schema")
 local Arena = require("./Arena")
 local Types = require("./Types")
 local K = Arena.Kinds
 local kindNames = Arena.kindNames
 
+--- @ignore
 type AstTable = Types.AstTable
 
 local ACCESS_NAMES: { [number]: string } = {
@@ -235,10 +250,22 @@ function visitNode(ctx: any, id: number): any
 	return out
 end
 
---- Optional lossless AST table serialization for arena-backed `ParseResult` values.
 local Ast = {}
 
---- Materializes an arena-backed `ParseResult` into lossless AST tables with numeric byte spans.
+--[[
+Materializes an arena-backed `ParseResult` into nested `AstTable` records with zero-based half-open byte spans, or `nil` when `result.root == 0`.
+Errors if `result` is not a valid `ParseResult` table.
+
+```luau
+local Ouro = require("./ouro")
+
+local parsed = Ouro.parse("return 40 + 2")
+local root = assert(Ouro.Ast.toTables(parsed))
+assert(root.type == "AstStatBlock")
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
+]]
 function Ast.toTables(result: Types.ParseResult): AstTable?
 	if type(result) ~= "table" or type((result :: any).arena) ~= "table" or type((result :: any).root) ~= "number" then
 		error("Ast.toTables expected a ParseResult", 2)

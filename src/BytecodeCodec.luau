@@ -2,7 +2,10 @@
 -- Bytecode decoding, error payload helpers, instruction unpackers, and hardened binary deserializer.
 -- Upstream Luau is MIT licensed. See ../LICENSE.md and ../UPSTREAM.json.
 local BytecodeDefs = require("./BytecodeDefs")
+local CallerError = require("./CallerError")
 local Types = require("./Types")
+
+CallerError.registerSource()
 
 local Tags = BytecodeDefs.Tags
 local LBC_VERSION_MIN = Tags.LBC_VERSION_MIN
@@ -85,7 +88,7 @@ end
 --- Formats a compiler/parser error message as a status-zero bytecode payload.
 local function encodeError(message: string): string
 	if type(message) ~= "string" then
-		error("encodeError message must be a string", 2)
+		CallerError.throw("encodeError message must be a string", 2)
 	end
 	return "\0" .. message
 end
@@ -550,7 +553,7 @@ end
 
 local function decodeLineInfo(proto: Proto): ({ number }?, { number }?)
 	if type(proto) ~= "table" then
-		error("decodeLineInfo expected a Proto table", 2)
+		CallerError.throw("decodeLineInfo expected a Proto table", 2)
 	end
 	if type(proto.code) ~= "table" then
 		error("invalid lineinfo bounds in bytecode", 0)
@@ -1795,14 +1798,14 @@ end
 local function deserialize(data: string | buffer, decoder: BytecodeDecoder?): (ProtoModule?, string?)
 	local dataType = type(data)
 	if dataType ~= "string" and dataType ~= "buffer" then
-		error("bad argument #1 to 'deserialize' (string or buffer expected, got " .. dataType .. ")", 2)
+		CallerError.throw("bad argument #1 to 'deserialize' (string or buffer expected, got " .. dataType .. ")", 2)
 	end
 	if
 		decoder ~= nil
 		and type(decoder) ~= "function"
 		and not (type(decoder) == "table" and type((decoder :: DecoderTable).decode) == "function")
 	then
-		error("invalid bytecode decoder", 2)
+		CallerError.throw("invalid bytecode decoder", 2)
 	end
 	local ok, modOrErr = pcall(deserializeInternal, data, decoder, true)
 	if not ok then
@@ -1824,14 +1827,17 @@ end
 --- Note: `ProtoModule` IR does not carry per-proto inline `cost` or feedback-slot metadata, so `serialize` encodes `cost = 0` and an empty feedback vector (round-tripping identically through `deserialize`).
 local function serialize(protoModule: ProtoModule, encoder: BytecodeEncoder?): (string?, string?)
 	if type(protoModule) ~= "table" then
-		error("bad argument #1 to 'serialize' (ProtoModule table expected, got " .. type(protoModule) .. ")", 2)
+		CallerError.throw(
+			"bad argument #1 to 'serialize' (ProtoModule table expected, got " .. type(protoModule) .. ")",
+			2
+		)
 	end
 	if
 		encoder ~= nil
 		and type(encoder) ~= "function"
 		and not (type(encoder) == "table" and type((encoder :: EncoderTable).encode) == "function")
 	then
-		error("invalid bytecode encoder", 2)
+		CallerError.throw("invalid bytecode encoder", 2)
 	end
 	local ok, bytesOrErr = pcall(serializeInternal, protoModule, encoder)
 	if not ok then

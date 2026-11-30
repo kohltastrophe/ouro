@@ -1,5 +1,17 @@
 --!strict
---- Bytecode compiler lowering Ouro `ParseResult` arenas or Luau source strings across optimization levels `0`–`2`.
+--[[
+Luau 0.748 bytecode compiler lowering Ouro `ParseResult` arenas or Luau source strings across optimization levels `0`–`2` (`Ouro.Compiler`).
+Supports constant folding, builtin fastcalls, function inlining, compiler remarks, and in-memory `ProtoModule` emission.
+
+```luau
+local Ouro = require("./ouro")
+
+local bytecode = assert(Ouro.Compiler.compile("return 20 + 22", { optimizationLevel = 2 }))
+assert(#bytecode > 0)
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling)
+]]
 -- Luau 0.748 Compiler.cpp port.
 -- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
 local Arena = require("./Arena")
@@ -156,8 +168,11 @@ local ReturnKind = table.freeze({
 	Unknown = 4,
 })
 
+--- @ignore
 type CompileConstant = PublicTypes.CompileConstant
+--- @ignore
 type CompileOptions = PublicTypes.CompileOptions
+--- @ignore
 type CompileResult = PublicTypes.CompileResult
 
 local BINARY_ARITH_OPS: { [string]: number } = table.freeze({
@@ -218,7 +233,9 @@ local function hasAttribute(arena: any, attrsListId: number, targetType: string)
 	return Arena.listHasProp(arena, attrsListId, "type", targetType)
 end
 
+--- @ignore
 type AssignScratch = CompilerExpr.AssignScratch
+--- @ignore
 type CompilerCtx = CompilerExpr.CompilerCtx
 
 @native
@@ -4192,7 +4209,6 @@ do
 		return true, bcb, nil, parseResult, isPooled
 	end
 
-	--- Compiles Luau source code or a parsed AST into a serialized bytecode string, returning `(bytecode, nil)` or `(nil, err)`.
 	function compile(
 		sourceOrParseResult: string | PublicTypes.ParseResult,
 		compileOpts: CompileOptions?
@@ -4208,7 +4224,6 @@ do
 		return bc, nil
 	end
 
-	--- Compiles Luau source code and returns a structured result with bytecode, diagnostics, and builder state.
 	function compileResult(
 		sourceOrParseResult: string | PublicTypes.ParseResult,
 		compileOpts: CompileOptions?
@@ -4267,7 +4282,6 @@ do
 		}
 	end
 
-	--- Compiles Luau source code or a parsed AST directly into an in-memory `ProtoModule` without binary serialization.
 	function compileProto(
 		sourceOrParseResult: string | PublicTypes.ParseResult,
 		compileOpts: CompileOptions?
@@ -4295,14 +4309,52 @@ do
 	end
 end
 
---- Bytecode compiler lowering Ouro `ParseResult` arenas or Luau source strings across optimization levels `0`–`2`.
 return table.freeze({
-	--- Default Luau 0.748 compiler flags, overridable per call through `CompileOptions.flags`.
+	--[[
+	Default Luau 0.748 compiler flags, overridable per call through `CompileOptions.flags`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
+	]]
 	CompilerFlags = CompilerFlags,
-	--- Compiles Luau source or a `ParseResult` into binary bytecode, returning `(bytecode, nil)` or `(nil, err)`.
+	--[[
+	Compiles Luau source or a `ParseResult` into binary bytecode, returning `(bytecode, nil)` or `(nil, err)`.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local bytecode = assert(Ouro.Compiler.compile("return 20 + 22", { optimizationLevel = 2 }))
+	assert(#bytecode > 0)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling)
+	]]
 	compile = compile,
-	--- Compiles Luau source or a `ParseResult` and returns a structured `CompileResult` with diagnostics and optional builder.
+	--[[
+	Compiles Luau source or a `ParseResult` and returns a structured `CompileResult` containing status, bytecode, diagnostics, and an optional `BytecodeBuilder`.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local res = Ouro.Compiler.compileResult("local x = 1; return x", { optimizationLevel = 2 })
+	assert(res.status == "ok" and res.builder ~= nil)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+	]]
 	compileResult = compileResult,
-	--- Compiles Luau source or a `ParseResult` directly into an in-memory `ProtoModule` without binary serialization.
+	--[[
+	Compiles Luau source or a `ParseResult` directly into an in-memory `ProtoModule` without binary serialization, returning `(protoModule, nil)` or `(nil, err)`.
+	Throws if `CompileOptions.encoder` is provided because `ProtoModule` represents unencoded IR.
+
+	```luau
+	local Ouro = require("./ouro")
+
+	local mod = assert(Ouro.Compiler.compileProto("return 20 + 22"))
+	local fn = assert(Ouro.VM.loadProto(mod))
+	assert(fn() == 42)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+	]]
 	compileProto = compileProto,
 })

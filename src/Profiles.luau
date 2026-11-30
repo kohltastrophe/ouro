@@ -1,5 +1,17 @@
 --!strict
---- Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.748.
+--[[
+Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.748 (`Ouro.Profiles`).
+
+```luau
+local Ouro = require("./ouro")
+
+local studioFlags = Ouro.Profiles.resolve("studio")
+assert(studioFlags.LuauSolverV2 == true)
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
+]]
+
 local CallerError = require("./CallerError")
 local Grammar = require("./Grammar")
 local Types = require("./Types")
@@ -23,13 +35,30 @@ local profiles: { [string]: Types.ResolvedFlags } = table.freeze({
 	studio = studio :: Types.ResolvedFlags,
 	experimental = experimental :: Types.ResolvedFlags,
 } :: { [string]: Types.ResolvedFlags })
---- Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.748.
+
 local Profiles = {
-	--- Frozen map of built-in parser profiles keyed by name (`"upstream"`, `"studio"`, `"experimental"`).
+	--[[
+	Frozen map of built-in parser profiles keyed by name (`"upstream"`, `"studio"`, `"experimental"`).
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
+	]]
 	named = profiles,
 }
 
---- Resolves a built-in profile name or validates a custom `GrammarFlags` table against upstream defaults.
+--[[
+Resolves a built-in profile name or validates a custom `GrammarFlags` table against upstream Luau 0.748 defaults (defaults to `"upstream"` when `value` is `nil`).
+Throws a caller-framed error if the profile name, any flag name, or any flag value is invalid.
+
+```luau
+local Ouro = require("./ouro")
+
+local flags = Ouro.Profiles.resolve({ LuauExperimentalIfLocalSyntax = true })
+local parsed = Ouro.parse("if local x = 1 then end", { profile = flags })
+assert(parsed.status == "ok")
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
+]]
 function Profiles.resolve(value: (string | Types.GrammarFlags)?): Types.ResolvedFlags
 	if value == nil then
 		return upstream
