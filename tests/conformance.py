@@ -8,8 +8,9 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE = pathlib.Path('/tmp/luau-src-0.748')
-REVISION = json.loads((ROOT / 'UPSTREAM.json').read_text())['commit']
+UPSTREAM = json.loads((ROOT / 'UPSTREAM.json').read_text())
+DEFAULT_SOURCE = pathlib.Path('/tmp') / f"luau-src-{UPSTREAM['version']}"
+REVISION = UPSTREAM['commit']
 
 # Every skipped conformance file requires C-host APIs, forced-GC loops, or host-incompatible
 # features absent from a pure-Luau CLI VM sandbox. No runnable test is skipped.
@@ -42,6 +43,11 @@ SKIP_REASONS = {
 FLAG_OVERRIDES = {
     'iflocal.luau': {'LuauExperimentalIfLocalSyntax': True},
     'whilelocal.luau': {'LuauExperimentalWhileLocalSyntax': True},
+}
+
+COMPILE_FLAG_OVERRIDES = {
+    'iflocal.luau': {'LuauCompileTableFoldConditionLocals': True},
+    'whilelocal.luau': {'LuauCompileTableFoldConditionLocals': True},
 }
 
 
@@ -85,7 +91,12 @@ def main():
     for path in runnable:
         flags = FLAG_OVERRIDES.get(path.name, {})
         flags_lua = '{' + ','.join(f'[{luau_string(k)}]={str(v).lower()}' for k, v in flags.items()) + '}'
-        rows.append(f'{{name={luau_string(path.name)},source={luau_bytes(path.read_bytes())},flags={flags_lua}}}')
+        compile_flags = COMPILE_FLAG_OVERRIDES.get(path.name, {})
+        compile_flags_lua = '{' + ','.join(f'[{luau_string(k)}]={str(v).lower()}' for k, v in compile_flags.items()) + '}'
+        rows.append(
+            f'{{name={luau_string(path.name)},source={luau_bytes(path.read_bytes())},'
+            f'flags={flags_lua},compileFlags={compile_flags_lua}}}'
+        )
 
     runner = '''local encode = require("../differential-json")
 local Ouro = require("../../src")
@@ -107,17 +118,22 @@ for _, case in cases do
         local env = VM.createEnvironment({
             print = function() end,
         })
+        local compileOpts = {
+            optimizationLevel = opt,
+            parseOptions = parseOpts,
+            flags = if next(case.compileFlags) ~= nil then case.compileFlags else nil,
+        }
         env.loadstring = function(code, chunkname)
             return Ouro.load(code, {
                 name = chunkname,
                 env = env.getfenv(0),
-                compile = { optimizationLevel = opt, parseOptions = parseOpts },
+                compile = compileOpts,
             })
         end
         local fn, loadErr = Ouro.load(case.source, {
             name = "=" .. case.name,
             env = env,
-            compile = { optimizationLevel = opt, parseOptions = parseOpts },
+            compile = compileOpts,
         })
         if not fn then
             row.passed = false

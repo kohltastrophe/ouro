@@ -4,6 +4,7 @@ local BytecodeCodec = require("../src/BytecodeCodec")
 local BytecodeDefs = require("../src/BytecodeDefs")
 local BytecodeDisassembler = require("../src/BytecodeDisassembler")
 local Compiler = require("../src/Compiler")
+local CompilerBuiltinFolding = require("../src/CompilerBuiltinFolding")
 local CompilerBuiltins = require("../src/CompilerBuiltins")
 local Helpers = require("./Helpers")
 local Parser = require("../")
@@ -264,14 +265,9 @@ describe("Compiler", function()
 			"reports continue-until local error"
 		)
 
-		sert.eq(CompilerBuiltins.getBuiltinFunctionId({ object = "math", method = "abs" }, {}), Builtins.LBF_MATH_ABS)
-		sert.eq(
-			CompilerBuiltins.getBuiltinFunctionId(
-				{ object = "math", method = "not_a_builtin" },
-				{ disabledBuiltins = { "abs" } }
-			),
-			Builtins.LBF_NONE
-		)
+		local disabledAbs = CompilerBuiltins.buildDisabledSet({ "math.abs" }, nil, nil, {}, {})
+		sert.eq(CompilerBuiltins.isBuiltinDisabled(disabledAbs, "math", "abs", Builtins.LBF_MATH_ABS), true)
+		sert.eq(CompilerBuiltins.isBuiltinDisabled(disabledAbs, "math", "floor", Builtins.LBF_MATH_FLOOR), false)
 		sert.eq(CompilerBuiltins.getBuiltinInfo(Builtins.LBF_MATH_ABS).params, 1)
 
 		local repeatDump = disassemble(
@@ -1236,10 +1232,11 @@ describe("Compiler", function()
 	)
 
 	test("accepts pre-parsed ParseResult in compile, compileResult, and compileProto", function()
-		-- Verify CompilerBuiltins.getBuiltinFunctionId signature
+		-- Verify CompilerBuiltins.getBuiltin resolution
 		local bParse = Parser.parse("return math.abs(-5), notABuiltin(1)")
 		assert(#bParse.diagnostics == 0, "clean parse")
-		sert.eq(CompilerBuiltins.getBuiltinFunctionId({ object = "math", method = "abs" }, {}), Builtins.LBF_MATH_ABS)
+		local bDisabled = CompilerBuiltins.buildDisabledSet({ "math.floor" }, nil, nil, {}, {})
+		sert.eq(CompilerBuiltins.isBuiltinDisabled(bDisabled, "math", "abs", Builtins.LBF_MATH_ABS), false)
 
 		local src = [[
 			local base = -0.0
@@ -1595,10 +1592,10 @@ describe("Compiler", function()
 			sert.eq(CompilerBuiltins.getBuiltinInfo(Builtins.LBF_VECTOR_MAX).params, -1)
 			sert.eq(CompilerBuiltins.getBuiltinInfo(Builtins.LBF_VECTOR_MAX).flags, 0)
 			sert.eq(CompilerBuiltins.getBuiltinInfo(Builtins.LBF_TABLE_INSERT).results, 0)
-			sert.eq(CompilerBuiltins.foldBuiltinMath("halfpi").type, CompilerBuiltins.ConstantType.Unknown)
-			sert.eq(CompilerBuiltins.foldBuiltinMath("quarterpi").type, CompilerBuiltins.ConstantType.Unknown)
-			sert.eq(CompilerBuiltins.foldBuiltinMath("sqrt3").type, CompilerBuiltins.ConstantType.Unknown)
-			sert.eq(CompilerBuiltins.foldBuiltinMath("twopi").type, CompilerBuiltins.ConstantType.Unknown)
+			sert.eq((CompilerBuiltinFolding.foldBuiltinMathRaw("halfpi")), CompilerBuiltins.ConstantType.Unknown)
+			sert.eq((CompilerBuiltinFolding.foldBuiltinMathRaw("quarterpi")), CompilerBuiltins.ConstantType.Unknown)
+			sert.eq((CompilerBuiltinFolding.foldBuiltinMathRaw("sqrt3")), CompilerBuiltins.ConstantType.Unknown)
+			sert.eq((CompilerBuiltinFolding.foldBuiltinMathRaw("twopi")), CompilerBuiltins.ConstantType.Unknown)
 
 			-- 2. Table mutation tracking rules (self-call, subexpr, AstStatFunction)
 			local mutSrc = [[
@@ -1906,7 +1903,8 @@ describe("Compiler", function()
 				}
 			))
 			expect(udMod.userdataTypes ~= nil, "sparse userdataTypes retained")
-			sert.eq((udMod.userdataTypes :: any)[1], "UsedUD")
+			sert.eq((udMod.userdataTypes :: any)[1], nil)
+			sert.eq((udMod.userdataTypes :: any)[2], "UsedUD")
 
 			-- 4. disabledBuiltins wildcards ("*" and "math.*"), plus local math mutation
 			for _, disPattern in { "*", "math.*" } do
@@ -2502,14 +2500,8 @@ return walk(-5, 3, true, { [5] = 2 }) + globalFn() + C.new():calc(-2, 4, true, {
 				disabledBuiltins = { "bit32.*" },
 			})
 			sert.eq(o1BuiltinsRes.status, "ok")
-			sert.eq(
-				CompilerBuiltins.getBuiltinFunctionId(
-					{ object = "math", method = "abs" },
-					{ disabledBuiltins = { "math.*" } },
-					{}
-				),
-				Builtins.LBF_NONE
-			)
+			local wildMath = CompilerBuiltins.buildDisabledSet({ "math.*" }, nil, nil, {}, {})
+			sert.eq(CompilerBuiltins.isBuiltinDisabled(wildMath, "math", "abs", Builtins.LBF_MATH_ABS), true)
 			local disAllDump = disassemble("return math.abs(-3) + bit32.bxor(1, 2)", {
 				optimizationLevel = 1,
 				disabledBuiltins = { "*" },
@@ -3484,6 +3476,404 @@ return sumTri(2), runNonConst(5)
 			sert.eq(r4, 49)
 		end
 	)
+
+	test("preserves empty table identity across optimization levels", function()
+		local src = "local a = {}; local b = {}; return a == b, a ~= b, {} == {}, {} ~= {}, a == a"
+		for _, optLevel in { 0, 1, 2 } do
+			local bc = assert(Compiler.compile(src, { optimizationLevel = optLevel }))
+			local r1, r2, r3, r4, r5 = assert(VM.loadBytecode(bc))()
+			sert.eq(r1, false)
+			sert.eq(r2, true)
+			sert.eq(r3, false)
+			sert.eq(r4, true)
+			sert.eq(r5, true)
+		end
+	end)
+
+	test("respects mutated globals when inlining functions and unrolling loops at -O2", function()
+		local opts: PublicTypes.CompileOptions = {
+			optimizationLevel = 2,
+			librariesWithKnownMembers = { "CustomLib" },
+			libraryMemberConstantCb = function(lib: string, member: string): PublicTypes.CompileConstant?
+				if lib == "CustomLib" and member == "val" then
+					return { type = "number", value = 42 }
+				end
+				return nil
+			end,
+		}
+
+		local inlineSrc = [[
+			local _ = math.pi
+			CustomLib = { val = 999 }
+			local function getVal(x)
+				return CustomLib.val + x
+			end
+			return getVal(1)
+		]]
+		local inlineBc = assert(Compiler.compile(inlineSrc, opts))
+		sert.eq(assert(VM.loadBytecode(inlineBc))(), 1000)
+
+		local unrollSrc = [[
+			local _ = math.pi
+			CustomLib = { val = 999 }
+			local s = 0
+			for i = 1, 2 do
+				s += CustomLib.val
+			end
+			return s
+		]]
+		local unrollBc = assert(Compiler.compile(unrollSrc, opts))
+		sert.eq(assert(VM.loadBytecode(unrollBc))(), 1998)
+	end)
+
+	test("supports re-entrant Compiler.compile inside libraryMemberConstantCb and libraryMemberTypeCb", function()
+		local constCbCalls = 0
+		local typeCbCalls = 0
+		local innerResults: { number } = {}
+
+		local outerSrc = [[
+			local function addVal(x: number): number
+				return CustomLib.val + x
+			end
+			return addVal(8)
+		]]
+		local outerBc, outerErr = Compiler.compile(outerSrc, {
+			optimizationLevel = 2,
+			typeInfoLevel = 1,
+			librariesWithKnownMembers = { "CustomLib" },
+			libraryMemberConstantCb = function(lib: string, member: string): PublicTypes.CompileConstant?
+				if lib == "CustomLib" and member == "val" then
+					constCbCalls += 1
+					local innerBc, innerErr = Compiler.compile("return 1 + 2", { optimizationLevel = 2 })
+					sert.eq(innerErr, nil)
+					local bc = assert(innerBc, "expected inner bytecode")
+					local innerVal: number = assert(VM.loadBytecode(bc))()
+					table.insert(innerResults, innerVal)
+					return { type = "number", value = 42 }
+				end
+				return nil
+			end,
+			libraryMemberTypeCb = function(lib: string, member: string): number
+				if lib == "CustomLib" and member == "val" then
+					typeCbCalls += 1
+					local innerBc, innerErr = Compiler.compile("return 1 + 2", { optimizationLevel = 2 })
+					sert.eq(innerErr, nil)
+					local bc = assert(innerBc, "expected inner bytecode")
+					local innerVal: number = assert(VM.loadBytecode(bc))()
+					table.insert(innerResults, innerVal)
+					return BytecodeTypes.LBC_TYPE_NUMBER
+				end
+				return BytecodeTypes.LBC_TYPE_ANY
+			end,
+		})
+		sert.eq(outerErr, nil)
+		expect(constCbCalls > 0, "expected libraryMemberConstantCb to run")
+		expect(typeCbCalls > 0, "expected libraryMemberTypeCb to run")
+		for _, v in innerResults do
+			sert.eq(v, 3)
+		end
+		local finalBc = assert(outerBc, "expected outer bytecode")
+		sert.eq(assert(VM.loadBytecode(finalBc))(), 50)
+	end)
+
+	test("matches host Luau for nested unrolled loops, iv >= 1 constant folds, and subsequent reuse at -O2", function()
+		local function hostWorkload(base: number, flag: boolean, tbl: { v: number }): (number, number, number, number)
+			local function compute(a: number, b: number, t: { v: number }): number
+				local r = a * 3 + b + t.v
+				if a == 2 then
+					local k = b + 10
+					r += k * 2
+				end
+				return r
+			end
+
+			local nestedSum = 0
+			for i = 1, 3 do
+				local outerBonus = if i == 2 then 100 else i * 5
+				for j = 1, 3 do
+					local innerVal = if j == 2 then outerBonus + 20 else i * 10 + j
+					nestedSum += innerVal + compute(i, j, tbl)
+				end
+				nestedSum += outerBonus
+			end
+
+			local branchSum = 0
+			local shared = base
+			for i = 1, 4 do
+				local stepVal = shared + i
+				if i == 2 then
+					local folded = i * 17 + 3
+					stepVal += folded + compute(i, 5, tbl)
+				else
+					stepVal += compute(i, base, tbl)
+				end
+				branchSum += stepVal
+				shared += i
+			end
+
+			local afterHelper = compute(if flag then 2 else 1, base, tbl) + compute(3, shared, tbl)
+			local afterLoop = 0
+			for k = 1, (if flag then 4 else 3) do
+				afterLoop += compute(k, shared + k, tbl)
+			end
+
+			return nestedSum, branchSum, afterHelper, afterLoop
+		end
+
+		local src = [[
+			local base, flag, tbl = ...
+			local function compute(a, b, t)
+				local r = a * 3 + b + t.v
+				if a == 2 then
+					local k = b + 10
+					r += k * 2
+				end
+				return r
+			end
+
+			local nestedSum = 0
+			for i = 1, 3 do
+				local outerBonus = if i == 2 then 100 else i * 5
+				for j = 1, 3 do
+					local innerVal = if j == 2 then outerBonus + 20 else i * 10 + j
+					nestedSum += innerVal + compute(i, j, tbl)
+				end
+				nestedSum += outerBonus
+			end
+
+			local branchSum = 0
+			local shared = base
+			for i = 1, 4 do
+				local stepVal = shared + i
+				if i == 2 then
+					local folded = i * 17 + 3
+					stepVal += folded + compute(i, 5, tbl)
+				else
+					stepVal += compute(i, base, tbl)
+				end
+				branchSum += stepVal
+				shared += i
+			end
+
+			local afterHelper = compute(if flag then 2 else 1, base, tbl) + compute(3, shared, tbl)
+			local afterLoop = 0
+			for k = 1, (if flag then 4 else 3) do
+				afterLoop += compute(k, shared + k, tbl)
+			end
+
+			return nestedSum, branchSum, afterHelper, afterLoop
+		]]
+
+		local bc = assert(Compiler.compile(src, { optimizationLevel = 2 }))
+		local vmFn = assert(VM.loadBytecode(bc))
+		local cases: { { base: number, flag: boolean, v: number } } = {
+			{ base = 4, flag = true, v = 7 },
+			{ base = 0, flag = false, v = -3 },
+			{ base = 2, flag = false, v = 11 },
+		}
+		for _, c in cases do
+			local tbl = { v = c.v }
+			local h1, h2, h3, h4 = hostWorkload(c.base, c.flag, tbl)
+			local v1, v2, v3, v4 = vmFn(c.base, c.flag, tbl)
+			sert.eq(v1, h1)
+			sert.eq(v2, h2)
+			sert.eq(v3, h3)
+			sert.eq(v4, h4)
+		end
+	end)
+
+	test(
+		"supports Luau 0.749 @noinline, table fold condition locals, constant record fix, and IIFE cost modeling",
+		function()
+			-- @noinline clears LPF_INLINABLE and prevents O2 inlining
+			local noinlineSrc = [[
+@noinline
+local function foo()
+	return 42
+end
+return foo()
+]]
+			local noinlineMod = assert(Compiler.compileProto(noinlineSrc, {
+				optimizationLevel = 2,
+				parseOptions = { profile = { LuauNoInline = true } },
+			}))
+			sert.eq(bit32.band(noinlineMod.protos[1].flags, BytecodeDefs.ProtoFlags.LPF_INLINABLE), 0)
+			sert.eq(assert(VM.loadProto(noinlineMod))(), 42)
+			local noinlineDump = assert(BytecodeDisassembler.disassemble(noinlineMod))
+			expect(string.find(noinlineDump, "CALL ", 1, true) ~= nil, "expected @noinline call not to be inlined")
+
+			-- LuauCompileTableFoldConditionLocals escapes tables aliased via if-local / while-local / if-else-local
+			local condLocalSrc = [[
+local t1 = { a = 1 }
+if local u = t1 then
+	u.a = 2
+end
+local t2 = { a = 1 }
+local _ = if local u = t2 then rawset(u, "a", 2) else nil
+local t3 = { a = 1 }
+local n = 0
+while local u = n < 1 and t3 do
+	u.a = 2
+	n += 1
+end
+return t1.a, t2.a, t3.a
+]]
+			local condLocalBc = assert(Compiler.compile(condLocalSrc, {
+				optimizationLevel = 2,
+				parseOptions = {
+					profile = { LuauExperimentalIfLocalSyntax = true, LuauExperimentalWhileLocalSyntax = true },
+				},
+				flags = { LuauCompileTableFoldConditionLocals = true },
+			}))
+			local a1, a2, a3 = assert(VM.loadBytecode(condLocalBc))()
+			sert.eq(a1, 2)
+			sert.eq(a2, 2)
+			sert.eq(a3, 2)
+
+			-- LuauCompileConstantRecordFix invalidates stale scalar constant when subsequent unroll iteration yields a table
+			local recordFixSrc = [[
+local result
+for i = 1, 2 do
+	result = if i == 1 then 123 else {}
+end
+return type(result)
+]]
+			local recordFixBc = assert(Compiler.compile(recordFixSrc, {
+				optimizationLevel = 2,
+				flags = { LuauCompileConstantRecordFix = true },
+			}))
+			sert.eq(assert(VM.loadBytecode(recordFixBc))(), "table")
+
+			-- LuauCompileConstantModelIife includes IIFE body cost in caller model, inhibiting inlining of huge IIFE wrapper
+			local iifeSrc = [[
+local function f(x)
+	return (function(y)
+		return math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y) +
+			math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y) +
+			math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y) +
+			math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y) +
+			math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y) +
+			math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y) +
+			math.sin(y) + math.sin(y) + math.sin(y) + math.sin(y)
+	end)(x)
+end
+return f(0) + 5
+]]
+			local iifeBc = assert(Compiler.compile(iifeSrc, {
+				optimizationLevel = 2,
+				flags = { LuauCompileConstantModelIife = true },
+			}))
+			local iifeDump = assert(BytecodeDisassembler.disassemble(iifeBc))
+			expect(
+				string.find(iifeDump, "DUPCLOSURE ", 1, true) ~= nil,
+				"expected large IIFE wrapper not to be inlined"
+			)
+			sert.eq(assert(VM.loadBytecode(iifeBc))(), 5)
+		end
+	)
+
+	test("preserves 0-based userdataTypes indices when earlier slots are unused", function()
+		local seen: { { string } } = {}
+		local src = [[
+local function f(p: Part, c: CFrame)
+	return p, c
+end
+return f
+]]
+		local bc = assert(Compiler.compile(src, {
+			optimizationLevel = 1,
+			typeInfoLevel = 1,
+			userdataTypes = { "Unused0", "Part", "CFrame" },
+			librariesWithKnownMembers = { "KnownLib" },
+			libraryMemberTypeCb = function(lib: string, member: string): number
+				table.insert(seen, { lib, member })
+				return BytecodeTypes.LBC_TYPE_ANY
+			end,
+		}))
+		local pm = assert(BytecodeCodec.deserialize(bc))
+		local udt = assert(pm.userdataTypes)
+		sert.eq(udt[1], nil)
+		sert.eq(udt[2], "Part")
+		sert.eq(udt[3], "CFrame")
+		-- Function proto for `f` encodes Part as BASE + 1 and CFrame as BASE + 2 (after 3-byte typeinfo varint header)
+		local fnProto = pm.protos[1]
+		expect(fnProto.typeinfo ~= nil and #fnProto.typeinfo >= 7, "expected function typeinfo")
+		local ti = fnProto.typeinfo :: string
+		sert.eq(string.byte(ti, 4), BytecodeTypes.LBC_TYPE_FUNCTION)
+		sert.eq(string.byte(ti, 5), 2)
+		sert.eq(string.byte(ti, 6), BytecodeTypes.LBC_TYPE_TAGGED_USERDATA_BASE + 1)
+		sert.eq(string.byte(ti, 7), BytecodeTypes.LBC_TYPE_TAGGED_USERDATA_BASE + 2)
+		sert.eq(#seen, 0)
+	end)
+
+	test("isolates librariesWithKnownMembers callbacks from non-whitelisted libraries", function()
+		local constCalls: { string } = {}
+		local typeCalls: { string } = {}
+		local src = [[
+local a = math.pi
+local b = AllowedLib.answer
+local c = OtherLib.secret
+return a, b, c
+]]
+		local bc = assert(Compiler.compile(src, {
+			optimizationLevel = 2,
+			typeInfoLevel = 1,
+			librariesWithKnownMembers = { "AllowedLib" },
+			libraryMemberConstantCb = function(lib: string, member: string): PublicTypes.CompileConstant?
+				table.insert(constCalls, lib .. "." .. member)
+				if lib == "AllowedLib" and member == "answer" then
+					return { type = "number", value = 42 }
+				end
+				return { type = "number", value = 999 }
+			end,
+			libraryMemberTypeCb = function(lib: string, member: string): number
+				table.insert(typeCalls, lib .. "." .. member)
+				return BytecodeTypes.LBC_TYPE_NUMBER
+			end,
+		}))
+		for _, entry in constCalls do
+			expect(string.sub(entry, 1, 11) == "AllowedLib.", "unexpected constant callback: " .. entry)
+		end
+		for _, entry in typeCalls do
+			expect(string.sub(entry, 1, 11) == "AllowedLib.", "unexpected type callback: " .. entry)
+		end
+		expect(#constCalls >= 1, "expected AllowedLib constant callback")
+		local env = VM.createEnvironment({
+			AllowedLib = { answer = 1 },
+			OtherLib = { secret = 7 },
+		})
+		local a, b, c = assert(VM.loadBytecode(bc, { env = env }))()
+		sert.eq(a, math.pi)
+		sert.eq(b, 42)
+		sert.eq(c, 7)
+	end)
+
+	test("handles frozen and unfrozen limit ParseResults without mutating lineStarts", function()
+		local badSrc = "local a =\nlocal b =\nlocal c =\nlocal d =\n"
+		local res = Parser.parse(badSrc, { errorLimit = 1 })
+		sert.eq(res.status, "limit")
+		sert.eq((res :: any).lineStartsComplete, false)
+		local origCount = #res.lineStarts
+		local frozenTbl: any = table.clone(res :: any)
+		frozenTbl.lineStarts = table.freeze(table.clone(res.lineStarts))
+		local frozen: any = setmetatable(frozenTbl, getmetatable(res :: any))
+		table.freeze(frozen)
+
+		local line, col = frozen:position(#badSrc)
+		expect(line >= 3 and col >= 0, "position computes line on frozen partial ParseResult")
+		sert.eq(#frozen.lineStarts, origCount)
+
+		local fmt = frozen:formatDiagnostic(frozen.diagnostics[1])
+		expect(type(fmt) == "string" and #fmt > 0, "formatDiagnostic works on frozen partial ParseResult")
+
+		local compRes = Compiler.compileResult(frozen :: any)
+		sert.eq(compRes.status, "parseError")
+		sert.eq(#frozen.lineStarts, origCount)
+
+		local compResUnfrozen = Compiler.compileResult(res)
+		sert.eq(compResUnfrozen.status, "parseError")
+		sert.eq(#res.lineStarts, origCount)
+	end)
 end)
 
 if not sert._bundled then

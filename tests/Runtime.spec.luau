@@ -742,6 +742,32 @@ describe("Runtime", function()
 		local expConflict = parse("export local x = 1\nreturn x", { profile = "experimental" })
 		expect(expConflict.status ~= "ok", "export/return conflict")
 	end)
+
+	test("gates @noinline behind LuauNoInline and rejects removed @debugnoinline", function()
+		local noinlineSrc = "@noinline\nlocal function hello(x, y)\n\treturn x + y\nend"
+		local disabled = parse(noinlineSrc)
+		sert.eq(disabled.status, "syntaxError")
+		sert.eq(disabled.diagnostics[1].message, "Invalid attribute '@noinline'")
+
+		local enabled = valid(noinlineSrc, { profile = { LuauNoInline = true } })
+		local fnStat = enabled.arena.nodes[body(enabled)[1]]
+		local fnExpr = enabled.arena.nodes[fnStat.func]
+		sert.eq(enabled.arena:listCount(fnExpr.attributes), 1)
+		local attrNode = enabled.arena.nodes[enabled.arena:listAt(fnExpr.attributes, 1)]
+		sert.eq(attrNode.type, "NoInline")
+
+		local legacy = parse("@debugnoinline\nlocal function hello(x, y)\n\treturn x + y\nend", {
+			profile = { LuauNoInline = true },
+		})
+		sert.eq(legacy.status, "syntaxError")
+		sert.eq(legacy.diagnostics[1].message, "Invalid attribute '@debugnoinline'")
+	end)
+
+	test("parses export local open = 1 cleanly under experimental profile", function()
+		local res = valid("export local open = 1", { profile = "experimental" })
+		sert.eq(res.status, "ok")
+		sert.eq(#res.diagnostics, 0)
+	end)
 end)
 
 if not sert._bundled then

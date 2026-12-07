@@ -1799,7 +1799,7 @@ return Point
 								kValues = {},
 								p = {},
 								linedefined = 0,
-								upvalues = {},
+								upvalues = { "a", "b" },
 							},
 						},
 					},
@@ -2701,6 +2701,138 @@ return Point
 			expect(string.find(disasm, "RETURN", 1, true) ~= nil, disasm)
 		end
 	)
+
+	test("enforces maxInstructions cap when expandJumps inserts long-jump trampolines", function()
+		local function buildLongJumpFunction(maxInstructions: number, extraMediumJumps: number)
+			local bcb = BytecodeBuilder.new(nil, nil, { maxInstructions = maxInstructions })
+			local fid = bcb:beginFunction(0, false)
+
+			-- Primary jump > 32767 sets hasLongJumps and needs a +2-word trampoline
+			local primaryJump = bcb:emitLabel()
+			bcb:emitAD(Opcodes.LOP_JUMPIFNOT, 0, 0)
+
+			-- Additional jumps with 10921 < offset <= 32767 also require +2-word trampolines in expandJumps
+			local mediumJumps: { number } = {}
+			for _ = 1, extraMediumJumps do
+				table.insert(mediumJumps, bcb:emitLabel())
+				bcb:emitAD(Opcodes.LOP_JUMPIF, 0, 0)
+			end
+
+			for _ = 1, 12000 do
+				bcb:emitABC(Opcodes.LOP_NOP, 0, 0, 0)
+			end
+			local midTarget = bcb:emitLabel()
+
+			for _ = 1, 21000 do
+				bcb:emitABC(Opcodes.LOP_NOP, 0, 0, 0)
+			end
+			local endTarget = bcb:emitLabel()
+			bcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+
+			expect(bcb:patchJumpD(primaryJump, endTarget), "primary long jump patched")
+			for _, jLbl in mediumJumps do
+				expect(bcb:patchJumpD(jLbl, midTarget), "medium >10921 jump patched")
+			end
+			expect(bcb.hasLongJumps, "expected hasLongJumps to be set")
+
+			return bcb, fid
+		end
+
+		-- Pre-expansion count: 1 (primary) + 4 (medium) + 33000 (NOP) + 1 (RETURN) = 33006.
+		-- Post-expansion count: 33006 + 5 * 2 = 33016 (five 2-word JUMP+JUMPX trampolines).
+		local bcbOver = buildLongJumpFunction(33015, 4)
+		local okExpand, expandErr = pcall(function()
+			bcbOver:expandJumps()
+		end)
+		sert.eq(okExpand, false)
+		expect(type(expandErr) == "table", "expected structured compileError table")
+		local errTbl = expandErr :: any
+		sert.eq(errTbl.compileError, true)
+		expect(string.find(tostring(errTbl.message), "instruction limit", 1, true) ~= nil, tostring(errTbl.message))
+
+		-- Exact post-expansion fit (33016) succeeds cleanly and produces exact instruction count.
+		local bcbExact, fidExact = buildLongJumpFunction(33016, 4)
+		sert.eq(bcbExact:expandJumps(), false)
+		bcbExact:endFunction(2, 0, 0)
+		bcbExact:setMainFunction(fidExact)
+		bcbExact:finalize()
+		local pm = assert(BytecodeCodec.deserialize(bcbExact:getBytecode()))
+		sert.eq(#pm.protos[1].code, 33016)
+	end)
+
+	test("round-trips unnamed nil upvalues and accepts sizeupvalues == 0 when hasDebugInfo == 1", function()
+		local bcb = BytecodeBuilder.new()
+		bcb:setDumpFlags(BytecodeBuilder.DumpFlags.Code)
+		local fid = bcb:beginFunction(0, false)
+		bcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+		bcb:pushDebugUpval(nil :: any)
+		bcb:pushDebugUpval("namedUp")
+		bcb:endFunction(1, 2, 0)
+		bcb:setMainFunction(fid)
+		bcb:finalize()
+
+		local bc = bcb:getBytecode()
+		local pm = assert(BytecodeCodec.deserialize(bc))
+		sert.eq(pm.protos[1].nups, 2)
+		local up1 = assert(pm.protos[1].upvalues)
+		sert.eq(up1[1], nil)
+		sert.eq(up1[2], "namedUp")
+
+		-- Round-trip serialize with hole in upvalues (sparse upvalues table)
+		local reser = assert(BytecodeCodec.serialize(pm))
+		local pm2 = assert(BytecodeCodec.deserialize(reser))
+		sert.eq(pm2.protos[1].nups, 2)
+		local up2 = assert(pm2.protos[1].upvalues)
+		sert.eq(up2[1], nil)
+		sert.eq(up2[2], "namedUp")
+
+		local dis = assert(
+			BytecodeDisassembler.disassemble(
+				pm2,
+				bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Locals)
+			)
+		)
+		expect(string.find(dis, "upval : U0", 1, true) ~= nil, "disassembly includes unnamed upvalue U0")
+		expect(string.find(dis, "upval namedUp: U1", 1, true) ~= nil, "disassembly includes named upvalue U1")
+
+		-- Also accept valid upstream wire format where hasDebugInfo == 1, nups > 0, sizeupvalues == 0
+		local pmClone = table.clone(pm :: any)
+		local p1Clone = table.clone(pm.protos[1] :: any)
+		p1Clone.upvalues = nil
+		p1Clone.locvars = { { varname = "x", startpc = 0, endpc = 1, reg = 0 } }
+		pmClone.protos = { p1Clone }
+		local zeroUpBc = assert(BytecodeCodec.serialize(pmClone))
+		local pmZero = assert(BytecodeCodec.deserialize(zeroUpBc))
+		sert.eq(pmZero.protos[1].nups, 2)
+		sert.eq(pmZero.protos[1].upvalues, nil)
+		expect(pmZero.protos[1].locvars ~= nil and #(pmZero.protos[1].locvars :: any) == 1, "locvars preserved")
+	end)
+
+	test("rejects non-nil decoder when verifying or disassembling a ProtoModule", function()
+		local Bytecode = require("../src/Bytecode")
+		local bcb = BytecodeBuilder.new()
+		local fid = bcb:beginFunction(0, false)
+		bcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+		bcb:endFunction(1, 0, 0)
+		bcb:setMainFunction(fid)
+		bcb:finalize()
+		local pm = assert(BytecodeCodec.deserialize(bcb:getBytecode()))
+		local dummyDecoder = function(op: number): number
+			return op
+		end
+
+		local okV, errV = pcall(function()
+			return Bytecode.verify(pm, dummyDecoder)
+		end)
+		sert.eq(okV, false)
+		expect(string.find(tostring(errV), "decoder", 1, true) ~= nil, tostring(errV))
+
+		local okD, errD = pcall(function()
+			return Bytecode.disassemble(pm, nil, nil, dummyDecoder)
+		end)
+		sert.eq(okD, false)
+		expect(string.find(tostring(errD), "decoder", 1, true) ~= nil, tostring(errD))
+	end)
 end)
 
 if not sert._bundled then

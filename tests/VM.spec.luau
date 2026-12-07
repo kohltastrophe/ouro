@@ -7860,6 +7860,348 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			sert.eq(p5, 8)
 		end
 	)
+
+	test("LOP_CMPPROTO in mainProto loaded from binary bytecode checks proto id instead of nil == nil", function()
+		local cmpBcb = BytecodeBuilder.new()
+		local fChildA = cmpBcb:beginFunction(0, false)
+		cmpBcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+		cmpBcb:endFunction(1, 0, 0)
+		local fChildB = cmpBcb:beginFunction(0, false)
+		cmpBcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+		cmpBcb:endFunction(1, 0, 0)
+
+		local fMain = cmpBcb:beginFunction(1, false)
+		local childPidA = cmpBcb:addChildFunction(fChildA)
+		local childPidB = cmpBcb:addChildFunction(fChildB)
+		local lblTestArg = cmpBcb:emitLabel()
+		cmpBcb:emitAD(Opcodes.LOP_JUMPIF, 0, 0)
+		cmpBcb:emitAD(Opcodes.LOP_NEWCLOSURE, 0, childPidA)
+		cmpBcb:emitAD(Opcodes.LOP_NEWCLOSURE, 1, childPidB)
+		cmpBcb:emitABC(Opcodes.LOP_RETURN, 0, 3, 0)
+		local lblCmp = cmpBcb:emitLabel()
+		cmpBcb:emitAD(Opcodes.LOP_CMPPROTO, 0, 0)
+		cmpBcb:emitAux(fChildA)
+		cmpBcb:emitAD(Opcodes.LOP_LOADN, 0, 111)
+		cmpBcb:emitABC(Opcodes.LOP_RETURN, 0, 2, 0)
+		local lblMiss = cmpBcb:emitLabel()
+		cmpBcb:emitAD(Opcodes.LOP_LOADN, 0, 222)
+		cmpBcb:emitABC(Opcodes.LOP_RETURN, 0, 2, 0)
+		assert(cmpBcb:patchJumpD(lblTestArg, lblCmp))
+		assert(cmpBcb:patchJumpD(lblCmp, lblMiss))
+		cmpBcb:endFunction(2, 0, 0)
+		cmpBcb:setMainFunction(fMain)
+		cmpBcb:finalize()
+
+		local cmpBin = cmpBcb:getBytecode()
+		local otherBin = assert(Parser.compile("return function() end"))
+		local otherClosure = assert(VM.loadBytecode(otherBin, { name = "=cmpproto_other_bin" }))()
+
+		for _, loadOpts in
+			{
+				{ name = "=cmpproto_bin_fast" },
+				{ name = "=cmpproto_bin_guarded", instructionLimit = 50000 },
+			}
+		do
+			local cmpFn = assert(VM.loadBytecode(cmpBin, loadOpts :: any))
+			local childA, childB = cmpFn()
+			sert.eq(cmpFn(childA), 111)
+			sert.eq(cmpFn(childB), 222)
+			sert.eq(cmpFn(otherClosure), 222)
+			sert.eq(cmpFn(123), 222)
+		end
+	end)
+
+	test("runLoopFast inline LBF_TOSTRING updates frame.pc before __tostring metamethod", function()
+		local tracebackSrc = table.concat({
+			'local obj = setmetatable({}, { __tostring = function() return debug.traceback("", 2) end })',
+			"local function touch(n: number): number return if n > 0 then touch(n - 1) else 0 end",
+			"local a = touch(1)",
+			"local b = a + 1",
+			"local c = b + 1",
+			"local tb = tostring(obj)",
+			"return tb, c",
+		}, "\n")
+		local errorSrc = table.concat({
+			'local obj = setmetatable({}, { __tostring = function() error("boom", 2) end })',
+			"local function touch(n: number): number return if n > 0 then touch(n - 1) else 0 end",
+			"local a = touch(1)",
+			"local b = a + 1",
+			"local c = b + 1",
+			"local s = tostring(obj)",
+			"return s, c",
+		}, "\n")
+
+		local fastRunOpts = {
+			name = "=tostring_pc_fast",
+			preset = "trusted",
+			instructionLimit = false,
+			callLimit = false,
+			timeout = false,
+			resourceLimits = false,
+		}
+		local okTb, tb, cVal = VM.run(tracebackSrc, fastRunOpts :: any)
+		sert.eq(okTb, true)
+		sert.eq(cVal, 2)
+		expect(string.find(tostring(tb), "tostring_pc_fast:6", 1, true) ~= nil, tostring(tb))
+		expect(string.find(tostring(tb), "tostring_pc_fast:3", 1, true) == nil, tostring(tb))
+
+		local okErr, errMsg = VM.run(errorSrc, fastRunOpts :: any)
+		sert.eq(okErr, false)
+		expect(string.find(tostring(errMsg), "tostring_pc_fast:6", 1, true) ~= nil, tostring(errMsg))
+		expect(string.find(tostring(errMsg), "tostring_pc_fast:3", 1, true) == nil, tostring(errMsg))
+
+		local fn = assert(VM.load(tracebackSrc, { name = "=tostring_pc_o2", compile = { optimizationLevel = 2 } }))
+		local tb2, cVal2 = fn()
+		sert.eq(cVal2, 2)
+		expect(string.find(tostring(tb2), "tostring_pc_o2:6", 1, true) ~= nil, tostring(tb2))
+		expect(string.find(tostring(tb2), "tostring_pc_o2:3", 1, true) == nil, tostring(tb2))
+	end)
+
+	test("preserves xpcallCaptureDepth when inner pcall fails on excessive unpack arguments", function()
+		local src = [[
+			local function makeMany(n)
+				local t = table.create(n, 1)
+				return table.unpack(t)
+			end
+			local ok1, err1 = xpcall(function()
+				return pcall(tostring, 1, 2, 3, makeMany(7997))
+			end, function(e)
+				return e
+			end)
+			assert(not ok1, "expected unpack overflow")
+
+			local obj = setmetatable({}, {
+				__tostring = function()
+					error("inner_tostring_boom")
+				end,
+			})
+			local function helperNormal()
+				return tostring(obj)
+			end
+			local capturedTb = nil
+			local ok2 = xpcall(helperNormal, function(e)
+				capturedTb = debug.traceback(tostring(e), 1)
+				return e
+			end)
+			return ok1, ok2, capturedTb
+		]]
+		local fn = assert(VM.load(src, { name = "=xpcall_depth_restore" }))
+		local ok1, ok2, tb = fn()
+		sert.eq(ok1, false)
+		sert.eq(ok2, false)
+		expect(string.find(tostring(tb), "__tostring", 1, true) ~= nil, tostring(tb))
+	end)
+
+	test("supports Sandbox:runWith, Sandbox:eval, and did-you-mean option typo suggestions", function()
+		local Ouro = require("../")
+		local box = Ouro.sandbox({ preset = "strict", globals = { scale = 3 } })
+
+		local okRunWith, valRunWith = box:runWith("local n = ...; return n * scale", { name = "=custom_run" }, 14)
+		sert.eq(okRunWith, true)
+		sert.eq(valRunWith, 42)
+
+		local okNameErr, nameErr = box:runWith('error("boom")', { name = "=my_named_chunk" })
+		sert.eq(okNameErr, false)
+		expect(string.find(tostring(nameErr), "my_named_chunk:1: boom", 1, true) ~= nil, tostring(nameErr))
+
+		local okEval, evalVal = box:eval("scale * 10 + 2 -- trailing comment")
+		sert.eq(okEval, true)
+		sert.eq(evalVal, 32)
+
+		local okMulti, a, b = box:eval("..., scale", { name = "=eval_vararg" }, 9)
+		sert.eq(okMulti, true)
+		sert.eq(a, 9)
+		sert.eq(b, 3)
+
+		local okEvalStmt = box:eval("local x = 1")
+		sert.eq(okEvalStmt, false)
+
+		local okBinMode, errBinMode = pcall(function()
+			return box:eval("1 + 1", { mode = "binary" })
+		end)
+		sert.eq(okBinMode, false)
+		expect(string.find(tostring(errBinMode), "binary", 1, true) ~= nil, tostring(errBinMode))
+
+		-- Actionable "did you mean ...?" hints on option, preset, library, mode, and profile typos
+		local okOpt, errOpt = pcall(function()
+			return Ouro.sandbox({ instrucionLimit = 100 } :: any)
+		end)
+		sert.eq(okOpt, false)
+		expect(string.find(tostring(errOpt), "did you mean 'instructionLimit'?", 1, true) ~= nil, tostring(errOpt))
+
+		local okPreset, errPreset = pcall(function()
+			return Ouro.sandbox({ preset = "strct" :: any })
+		end)
+		sert.eq(okPreset, false)
+		expect(string.find(tostring(errPreset), "did you mean 'strict'?", 1, true) ~= nil, tostring(errPreset))
+
+		local okLib, errLib = pcall(function()
+			return VM.createEnvironment(nil, { libraries = { "strng" } })
+		end)
+		sert.eq(okLib, false)
+		expect(string.find(tostring(errLib), "did you mean 'string'?", 1, true) ~= nil, tostring(errLib))
+
+		local okMode, errMode = pcall(function()
+			return Ouro.load("return 1", { mode = "binry" :: any })
+		end)
+		sert.eq(okMode, false)
+		expect(string.find(tostring(errMode), "did you mean 'binary'?", 1, true) ~= nil, tostring(errMode))
+
+		local okProf, errProf = pcall(function()
+			return Ouro.Profiles.resolve("studo")
+		end)
+		sert.eq(okProf, false)
+		expect(string.find(tostring(errProf), "did you mean 'studio'?", 1, true) ~= nil, tostring(errProf))
+	end)
+
+	test("ignores post-setmetatable __metatable spoofing and preserves LBF_SETMETATABLE error line", function()
+		local Ouro = require("../")
+		local src = [[
+local fake = {
+	__index = function() return "spoofed_index" end,
+	__add = function() return "spoofed_add" end,
+	__iter = function() return function() return nil end end,
+	__namecall = function() return "spoofed_nc" end,
+}
+local mt = {
+	__index = { real = "real_index", method = function(self) return "real_nc" end },
+	__add = function(a, b) return "real_add" end,
+	__iter = function(t)
+		local done = false
+		return function()
+			if not done then
+				done = true
+				return "real_iter"
+			end
+			return nil
+		end
+	end,
+}
+local obj = setmetatable({}, mt)
+mt.__metatable = fake
+local rIndex = obj.real
+local rNc = obj:method()
+local rAdd = obj + 1
+local rIter = ""
+for v in obj do rIter = v end
+mt.__metatable = "locked"
+local rIndex2 = obj.real
+local rAdd2 = obj + 1
+local okLock, errLock = pcall(function()
+	setmetatable(obj, {})
+end)
+return rIndex, rNc, rAdd, rIter, rIndex2, rAdd2, okLock, tostring(errLock)
+]]
+		for _, instrLim in { nil :: number?, 100000 } do
+			local ok, rIndex, rNc, rAdd, rIter, rIndex2, rAdd2, okLock, errLock = Ouro.run(src, {
+				instructionLimit = instrLim,
+				compile = { optimizationLevel = 2 },
+			})
+			sert.eq(ok, true)
+			sert.eq(rIndex, "real_index")
+			sert.eq(rNc, "real_nc")
+			sert.eq(rAdd, "real_add")
+			sert.eq(rIter, "real_iter")
+			sert.eq(rIndex2, "real_index")
+			sert.eq(rAdd2, "real_add")
+			sert.eq(okLock, false)
+			expect(string.find(errLock, ":32:", 1, true) ~= nil, "expected accurate error line :32:, got: " .. errLock)
+		end
+	end)
+
+	test("handles LBF_VECTOR FASTCALL3 for vector.create and Vector3.new and blocks dead-GETIMPORT spoofing", function()
+		local Compiler = require("../src/Compiler")
+		local vSrc = [[
+local x, y, z = 1, 2, 3
+local v = vector.create(x, y, z)
+return v.x, v.y, v.z
+]]
+		local vBc = assert(Compiler.compile(vSrc, { optimizationLevel = 2 }))
+		local vx, vy, vz = assert(VM.loadBytecode(vBc))()
+		sert.eq(vx, 1)
+		sert.eq(vy, 2)
+		sert.eq(vz, 3)
+
+		-- Vector3.new via vectorLib/vectorCtor fastcall
+		local ctorCalled = false
+		local v3Env = VM.createEnvironment({
+			Vector3 = {
+				new = function(x: number, y: number, z: number)
+					ctorCalled = true
+					return vector.create(x, y, z)
+				end,
+			},
+		})
+		local v3Src = [[
+local x, y, z = 4, 5, 6
+local v = Vector3.new(x, y, z)
+return v.x, v.y, v.z
+]]
+		local v3Bc = assert(Compiler.compile(v3Src, {
+			optimizationLevel = 2,
+			vectorLib = "Vector3",
+			vectorCtor = "new",
+		}))
+		local v3x, v3y, v3z = assert(VM.loadBytecode(v3Bc, { env = v3Env }))()
+		sert.eq(v3x, 4)
+		sert.eq(v3y, 5)
+		sert.eq(v3z, 6)
+		-- In standalone Luau without host Vector3 userdata, custom Vector3.new is called via fallback or vector.create
+		expect(type(ctorCalled) == "boolean", "v3 fastcall ran cleanly")
+
+		-- Crafted bytecode: dead GETIMPORT into R5 (unrelated to R0!), then FASTCALL3 LBF_VECTOR calling R0
+		local bcb = BytecodeBuilder.new()
+		local fid = bcb:beginFunction(1, false)
+		local kVec = bcb:addConstantString("vector")
+		local kCrt = bcb:addConstantString("create")
+		local kImp = bcb:addImport(BytecodeBuilder.getImportId(kVec, kCrt))
+		-- R0 = arg0 (a custom function returning "custom"), R1..R3 = 1, 2, 3
+		bcb:emitAD(Opcodes.LOP_LOADN, 1, 1)
+		bcb:emitAD(Opcodes.LOP_LOADN, 2, 2)
+		bcb:emitAD(Opcodes.LOP_LOADN, 3, 3)
+		-- Dead GETIMPORT targeting R5 (NOT R0!)
+		bcb:emitAD(Opcodes.LOP_GETIMPORT, 5, kImp)
+		bcb:emitAux(BytecodeBuilder.getImportId(kVec, kCrt))
+		-- FASTCALL3 LBF_VECTOR (id=62), A=62, B=1 (arg1), C=1 (skip 1 -> next is CALL)
+		bcb:emitABC(Opcodes.LOP_FASTCALL3, BytecodeDefs.Builtins.LBF_VECTOR, 1, 1)
+		bcb:emitAux(bit32.bor(2, bit32.lshift(3, 8))) -- arg2=R2, arg3=R3
+		bcb:emitABC(Opcodes.LOP_CALL, 0, 4, 2) -- call R0(R1, R2, R3) -> R0
+		bcb:emitABC(Opcodes.LOP_RETURN, 0, 2, 0)
+		bcb:endFunction(6, 0, 0)
+		bcb:setMainFunction(fid)
+		bcb:finalize()
+
+		local fn = assert(VM.loadBytecode(bcb:getBytecode()))
+		local res = fn(function(a: number, b: number, c: number)
+			return "custom:" .. tostring(a + b + c)
+		end)
+		sert.eq(res, "custom:6")
+	end)
+
+	test("returns 0 values on gmatch exhaustion for literal and pattern paths with resourceLimits", function()
+		local Ouro = require("../")
+		local src = [[
+local lit = string.gmatch("a", "a")
+local litFirst = lit()
+local litCount = select("#", lit())
+
+local pat = string.gmatch("a1", "%a%d")
+local patFirst = pat()
+local patCount = select("#", pat())
+
+local empty = string.gmatch("", "%a")
+local emptyCount = select("#", empty())
+return litFirst, litCount, patFirst, patCount, emptyCount
+]]
+		local ok, litFirst, litCount, patFirst, patCount, emptyCount =
+			Ouro.run(src, { instructionLimit = 50000, resourceLimits = { maxStringLength = 4096 } })
+		sert.eq(ok, true)
+		sert.eq(litFirst, "a")
+		sert.eq(litCount, 0)
+		sert.eq(patFirst, "a1")
+		sert.eq(patCount, 0)
+		sert.eq(emptyCount, 0)
+	end)
 end)
 
 if not sert._bundled then

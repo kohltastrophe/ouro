@@ -14,6 +14,8 @@ require("./Safety.spec")
 require("./Package.spec")
 require("./BytecodeBuilder.spec")
 require("./Compiler.spec")
+require("./RuntimeEnv.spec")
 require("./VM.spec")
+require("./Properties.spec")
 
 return sert.run(options)

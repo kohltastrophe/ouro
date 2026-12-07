@@ -135,8 +135,12 @@ for _,case in cases do
 end
 '''
     elif args.compile:
+        compare_dumps = not args.fixtures and not args.upstream_fixtures
         script+='''local Compiler=require("../../src/Compiler")
+local BytecodeBuilder=require("../../src/BytecodeBuilder")
 local Profiles=require("../../src/Profiles")
+local COMPARE_DUMPS=''' + ('true' if compare_dumps else 'false') + '''
+local DUMP_FLAGS=bit32.bor(BytecodeBuilder.DumpFlags.Code,BytecodeBuilder.DumpFlags.Lines,BytecodeBuilder.DumpFlags.Locals,BytecodeBuilder.DumpFlags.Remarks,BytecodeBuilder.DumpFlags.Types,BytecodeBuilder.DumpFlags.Constants)
 local function grammarFlags(flags)
  local out={}
  for k,v in flags do if Profiles.named.upstream[k]~=nil then out[k]=v end end
@@ -156,10 +160,22 @@ for _,case in cases do
  local success,payload=pcall(function()
   local parseOpts={profile=grammarFlags(case.flags) or case.profile,allowDeclarationSyntax=if case.declarations then true else nil}
   local cflags=compilerFlags(case.flags)
-  local bc0=Compiler.compileResult(case.source,{optimizationLevel=0,debugLevel=1,flags=cflags,parseOptions=parseOpts}).bytecode
-  local bc1=Compiler.compileResult(case.source,{optimizationLevel=1,debugLevel=1,flags=cflags,parseOptions=parseOpts}).bytecode
-  local bc2=Compiler.compileResult(case.source,{optimizationLevel=2,debugLevel=1,flags=cflags,parseOptions=parseOpts}).bytecode
-  return {name=case.name,O0=toHex(bc0),O1=toHex(bc1),O2=toHex(bc2)}
+  local row={name=case.name}
+  for _,opt in {0,1,2} do
+   local res=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,dumpFlags=if COMPARE_DUMPS then DUMP_FLAGS else nil,flags=cflags,parseOptions=parseOpts})
+   local k="O"..tostring(opt)
+   if COMPARE_DUMPS then
+    local remarks,typeInfo="",""
+    if res.status=="ok" and res.builder~=nil then
+     remarks=res.builder:dumpSourceRemarks()
+     typeInfo=res.builder:dumpTypeInfo()
+    end
+    row[k]={bytecodeHex=toHex(res.bytecode),remarks=remarks,typeInfo=typeInfo}
+   else
+    row[k]=toHex(res.bytecode)
+   end
+  end
+  return row
  end)
  print(encode(if success then payload else {name=case.name,runnerError=tostring(payload)}))
 end
@@ -274,11 +290,19 @@ end
         if actual.get('runnerError'):
             delta='Runtime crash: '+actual['runnerError']
         elif args.compile:
+            compare_dumps = not args.fixtures and not args.upstream_fixtures
             expected_bc={}
             for opt in (0,1,2):
-                exp=run_oracle(base_command+['--compile','--opt',str(opt),'--debug','1','-'],case,failures)
+                compile_cmd=base_command+['--compile','--opt',str(opt),'--debug','1']
+                if not compare_dumps:
+                    compile_cmd.append('--bytecode-only')
+                compile_cmd.append('-')
+                exp=run_oracle(compile_cmd,case,failures)
                 if exp is None:break
-                expected_bc[f'O{opt}']=exp['bytecodeHex']
+                if compare_dumps:
+                    expected_bc[f'O{opt}']={'bytecodeHex':exp['bytecodeHex'],'remarks':exp['remarks'],'typeInfo':exp['typeInfo']}
+                else:
+                    expected_bc[f'O{opt}']=exp['bytecodeHex']
             if len(expected_bc)<3:continue
             got_bc={f'O{opt}':actual.get(f'O{opt}') for opt in (0,1,2)}
             delta=difference(expected_bc,got_bc)

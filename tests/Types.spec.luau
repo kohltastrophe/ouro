@@ -298,6 +298,47 @@ describe("Types", function()
 		local r3 = parseEntry("type T<U... = number> = U")
 		expect(r3.status ~= "ok", "type instead of type pack")
 	end)
+
+	test("honors LuauTypeGroupInTypeArgumentsLocation for parenthesized type arguments", function()
+		local cases = {
+			{ src = "type T = G<(string | number)?>", inner = "string | number", withParens = "(string | number)" },
+			{ src = "type T = G<(A) | B>", inner = "A", withParens = "(A)" },
+			{ src = "type T = G<(A) & B>", inner = "A", withParens = "(A)" },
+		}
+		for _, tc in cases do
+			local offRes = valid(tc.src)
+			local offAlias = offRes.arena.nodes[offRes.arena:listAt(offRes.arena.nodes[offRes.root].body, 1)]
+			local offRef = offRes.arena.nodes[offAlias.type]
+			local offParam = offRes.arena.nodes[offRes.arena:listAt(offRef.parameters, 1)]
+			local offGroupId = offRes.arena:listAt(offParam.types, 1)
+			sert.eq(offRes:kindName(offGroupId), "AstTypeGroup")
+			sert.eq(offRes:text(offGroupId), tc.inner)
+
+			local onRes = valid(tc.src, nil, { profile = { LuauTypeGroupInTypeArgumentsLocation = true } })
+			local onAlias = onRes.arena.nodes[onRes.arena:listAt(onRes.arena.nodes[onRes.root].body, 1)]
+			local onRef = onRes.arena.nodes[onAlias.type]
+			local onParam = onRes.arena.nodes[onRes.arena:listAt(onRef.parameters, 1)]
+			local onGroupId = onRes.arena:listAt(onParam.types, 1)
+			sert.eq(onRes:kindName(onGroupId), "AstTypeGroup")
+			sert.eq(onRes:text(onGroupId), tc.withParens)
+		end
+
+		local instSrc = "local x = f<<(string | number)?>>()"
+		local instRes = valid(instSrc, nil, { profile = { LuauTypeGroupInTypeArgumentsLocation = true } })
+		local localStat = instRes.arena.nodes[instRes.arena:listAt(instRes.arena.nodes[instRes.root].body, 1)]
+		local callExpr = instRes.arena.nodes[instRes.arena:listAt(localStat.values, 1)]
+		local instExpr = instRes.arena.nodes[callExpr.func]
+		local unionNode = instRes.arena.nodes[instRes.arena:listAt(instExpr.typeArguments, 1)]
+		local groupId = instRes.arena:listAt(unionNode.types, 1)
+		sert.eq(instRes:kindName(groupId), "AstTypeGroup")
+		sert.eq(instRes:text(groupId), "(string | number)")
+	end)
+
+	test("reports syntaxError on unterminated declare extern type at EOF", function()
+		local res = parseEntry("declare extern type Foo with\n\tx: number", nil, { allowDeclarationSyntax = true })
+		sert.eq(res.status, "syntaxError")
+		expect(#res.diagnostics >= 1, "expected diagnostic on unterminated declare extern type")
+	end)
 end)
 
 if not sert._bundled then

@@ -950,6 +950,45 @@ describe("Lifecycle", function()
 			expect(sawVisit > 5, "expected table items and bindings visited")
 		end
 	)
+
+	test("ParserContext reuse resets moduleReturn and endMismatch diagnostics state", function()
+		-- 1. Stale moduleReturn must not poison subsequent export-value parses on the same context
+		local exportCtx = Parser.newContext({ profile = { LuauExportValueSyntax = true } })
+		local retRes = exportCtx:parse("return 1")
+		sert.eq(retRes.status, "ok")
+		local expRes = exportCtx:parse("export local x = 1")
+		sert.eq(expRes.status, "ok")
+		sert.eq(#expRes.diagnostics, 0)
+
+		-- 2. Stale endMismatchLine / endMismatchKind must not leak phantom suggestions into subsequent parses
+		local ctx = Parser.newContext()
+		local firstSrc = table.concat({
+			"local a = 1",
+			"local b = 2",
+			"local c = 3",
+			"if true then",
+			"\tif false then",
+			"\t\tlocal d = 4",
+			"end",
+		}, "\n")
+		local firstRes = ctx:parse(firstSrc)
+		sert.eq(firstRes.status, "syntaxError")
+		expect(
+			string.find(firstRes.diagnostics[1].message, "did you forget to close", 1, true) ~= nil,
+			firstRes.diagnostics[1].message
+		)
+
+		local secondSrc = "if true then\n\tlocal a = 1"
+		local reusedRes = ctx:parse(secondSrc)
+		local freshRes = Parser.parse(secondSrc)
+		sert.eq(reusedRes.status, freshRes.status)
+		sert.eq(#reusedRes.diagnostics, #freshRes.diagnostics)
+		sert.eq(reusedRes.diagnostics[1].message, freshRes.diagnostics[1].message)
+		expect(
+			string.find(reusedRes.diagnostics[1].message, "did you forget to close", 1, true) == nil,
+			reusedRes.diagnostics[1].message
+		)
+	end)
 end)
 
 if not sert._bundled then

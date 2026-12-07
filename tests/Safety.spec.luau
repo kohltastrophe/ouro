@@ -5301,6 +5301,861 @@ describe("Safety", function()
 			expect(string.find(tostring(errBadCap), "invalid pattern capture", 1, true) ~= nil, tostring(errBadCap))
 		end
 	)
+
+	test("flushes DispatchGuarded insnCount on throwing fast paths inside pcall loops", function()
+		local Ouro = require("../")
+		local cases = {
+			{
+				label = "namecall missing method",
+				body = [[
+					for i = 1, 500 do
+						pcall(function()
+							local s = 0
+							for j = 1, 17 do
+								s += j
+							end
+							return ({}):missingMethod(s)
+						end)
+					end
+					return true
+				]],
+			},
+			{
+				label = "frozen table field write",
+				body = [[
+					for i = 1, 500 do
+						pcall(function()
+							local s = 0
+							for j = 1, 17 do
+								s += j
+							end
+							local t = table.freeze({})
+							t.k = s
+						end)
+					end
+					return true
+				]],
+			},
+			{
+				label = "numeric for invalid start",
+				body = [[
+					for i = 1, 500 do
+						pcall(function()
+							local s = 0
+							for j = 1, 17 do
+								s += j
+							end
+							for k = "bad", 10 do
+								s += k
+							end
+						end)
+					end
+					return true
+				]],
+			},
+		}
+		for _, tc in cases do
+			local sb = Ouro.sandbox({ preset = "strict", instructionLimit = 5000 })
+			local ok, err = sb:run(tc.body)
+			sert.eq(ok, false, "expected instruction limit on: " .. tc.label)
+			expect(string.find(tostring(err), "instruction limit", 1, true) ~= nil, tc.label .. " -> " .. tostring(err))
+		end
+	end)
+
+	test("blocks FASTCALL and GETIMPORT after Sandbox:set(name, nil) including across fork", function()
+		local Ouro = require("../")
+		local sb = Ouro.sandbox({ preset = "balanced" })
+		sb:set("bit32", nil)
+		sb:set("pcall", nil)
+
+		sert.eq(sb:get("bit32"), nil)
+		sert.eq(sb:get("pcall"), nil)
+		sert.eq((sb:run("return bit32.band(3, 1)")), false)
+		sert.eq((sb:run("return pcall(function() return 1 end)")), false)
+
+		local forked = sb:fork()
+		sert.eq(forked:get("bit32"), nil)
+		sert.eq(forked:get("pcall"), nil)
+		sert.eq((forked:run("return bit32.band(3, 1)")), false)
+		sert.eq((forked:run("return pcall(function() return 1 end)")), false)
+	end)
+
+	test("enforces tostring maxStringLength and instructionLimit across all call shapes", function()
+		local Ouro = require("../")
+		local strOpts: Types.RunOptions = {
+			preset = "strict",
+			resourceLimits = { maxStringLength = 5 },
+		}
+		local strCases = {
+			"local s = tostring(123456); return s",
+			"return tostring(123456)",
+			"local a, b = tostring(123456); return a",
+			"local f = tostring; return f(123456)",
+			"return tostring(setmetatable({}, { __tostring = function() return '123456' end }))",
+		}
+		for _, src in strCases do
+			local ok, err = Ouro.run(src, strOpts)
+			sert.eq(ok, false, "expected string length limit on: " .. src)
+			expect(string.find(tostring(err), "string length limit", 1, true) ~= nil, src .. " -> " .. tostring(err))
+		end
+
+		local insnOpts: Types.RunOptions = {
+			preset = "strict",
+			instructionLimit = 500,
+		}
+		local okLoop, errLoop = Ouro.run(
+			[[
+				local t = setmetatable({}, {
+					__tostring = function()
+						while true do
+						end
+					end,
+				})
+				local s = tostring(t)
+				return s
+			]],
+			insnOpts
+		)
+		sert.eq(okLoop, false)
+		expect(string.find(tostring(errLoop), "instruction limit", 1, true) ~= nil, tostring(errLoop))
+	end)
+
+	test("isolates cross-sandbox vmError chunk names and memory budgets", function()
+		local Ouro = require("../")
+		local innerSb = Ouro.sandbox({ preset = "balanced" })
+		local innerFactory = assert(innerSb:load(
+			[[
+				return function()
+					local ok1, err1 = pcall(function()
+						error("probe", 4)
+					end)
+					local ok2, err2
+					for _ = 1, 20 do
+						ok2, err2 = pcall(function()
+							error(string.rep("x", 60), 4)
+						end)
+					end
+					return ok1, err1, ok2, err2
+				end
+			]],
+			{ name = "=inner_untrusted" }
+		))
+		local innerProbe = innerFactory()
+
+		local outerSb = Ouro.sandbox({
+			preset = "balanced",
+			globals = { innerProbe = innerProbe },
+			resourceLimits = { maxMemoryBytes = 512 },
+		})
+		local outerFn = assert(outerSb:load(
+			[[
+				local function outerFrame()
+					return innerProbe()
+				end
+				local ok1, err1, ok2, err2 = outerFrame()
+				local probe = table.create(1, "alive")
+				return ok1, err1, ok2, err2, probe[1]
+			]],
+			{ name = "=outer_secret_chunk" }
+		))
+		local okOuter, ok1, err1, ok2, err2, alive = pcall(outerFn)
+		sert.eq(okOuter, true, tostring(ok1))
+		sert.eq(ok1, false)
+		sert.eq(ok2, false)
+		sert.eq(alive, "alive")
+		sert.eq(string.find(tostring(err1), "outer_secret_chunk", 1, true), nil)
+		sert.eq(string.find(tostring(err2), "outer_secret_chunk", 1, true), nil)
+		expect(string.find(tostring(err1), "probe", 1, true) ~= nil, tostring(err1))
+	end)
+
+	test("rejects forward-referenced vector key metatables in Bytecode.verify without tripping __index", function()
+		local Ouro = require("../")
+		local Opcodes = BytecodeDefs.Opcodes
+		local retInsn = Helpers.encodeABC(Opcodes.LOP_RETURN, 0, 1, 0)
+
+		local function makeVecProtoMod(tableTag: number, tableVal: any, vecVal: any): Types.ProtoModule
+			local proto: any = {
+				id = 0,
+				maxstacksize = 4,
+				numparams = 0,
+				nups = 0,
+				isvararg = false,
+				flags = 0,
+				code = { retInsn },
+				kTypes = { tableTag, Tags.LBC_CONSTANT_VECTOR },
+				kValues = { tableVal, vecVal },
+				p = {},
+				linedefined = 1,
+			}
+			return {
+				version = Tags.LBC_VERSION_TARGET,
+				typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+				strings = {},
+				mainid = 0,
+				protos = { proto },
+			}
+		end
+
+		local tripped1 = false
+		local vecProxy1 = setmetatable({}, {
+			__index = function()
+				tripped1 = true
+				return 0
+			end,
+		})
+		local pm1 = makeVecProtoMod(Tags.LBC_CONSTANT_TABLE, { keys = { 1 }, length = 1 }, vecProxy1)
+		local ok1, err1 = Ouro.Bytecode.verify(pm1)
+		sert.eq(ok1, false)
+		expect(type(err1) == "string", tostring(err1))
+		sert.eq(tripped1, false)
+
+		local tripped2 = false
+		local vecProxy2 = setmetatable({}, {
+			__index = function()
+				tripped2 = true
+				return 0
+			end,
+		})
+		local pm2 = makeVecProtoMod(
+			Tags.LBC_CONSTANT_TABLE_WITH_CONSTANTS,
+			{ keys = { 1 }, constants = { -1 }, length = 1 },
+			vecProxy2
+		)
+		local ok2, err2 = Ouro.Bytecode.verify(pm2)
+		sert.eq(ok2, false)
+		expect(type(err2) == "string", tostring(err2))
+		sert.eq(tripped2, false)
+	end)
+
+	test("does not leak hostReentryDepth or xpcallCaptureDepth when pushEntryFrame hits memory limit", function()
+		local Ouro = require("../")
+		local varargBc = assert(Ouro.compile("return ..."))
+		local cleanFn = assert(Ouro.load("return function(x) return x + 1 end"))()
+
+		local function makeTightVararg(): (...any) -> ...any
+			return assert(Ouro.load(varargBc, {
+				mode = "binary",
+				resourceLimits = { maxMemoryBytes = 32 },
+			}))
+		end
+
+		-- 70 consecutive top-level host calls failing in pushEntryFrame vararg allocation
+		for _ = 1, 70 do
+			local ok, err = pcall(makeTightVararg(), 1, 2, 3, 4)
+			sert.eq(ok, false)
+			expect(string.find(tostring(err), "memory limit", 1, true) ~= nil, tostring(err))
+		end
+		sert.eq(cleanFn(41), 42)
+
+		-- 70 consecutive host-reentry calls (entryDepth > 0) and xpcall calls failing in pushEntryFrame
+		local reentryDriver = assert(Ouro.load([[
+				return function(runHostBurst, makeTight)
+					runHostBurst()
+					for _ = 1, 70 do
+						local ok, err = pcall(function()
+							return xpcall(makeTight(), function(e)
+								return e
+							end, 1, 2, 3, 4)
+						end)
+						assert(not ok, "expected pushEntryFrame memory limit failure")
+						assert(string.find(tostring(err), "memory limit", 1, true) ~= nil, tostring(err))
+					end
+					return true
+				end
+			]]))()
+
+		local okReentry, resReentry = pcall(reentryDriver, function()
+			for _ = 1, 70 do
+				local ok, err = pcall(makeTightVararg(), 1, 2, 3, 4)
+				sert.eq(ok, false)
+				expect(string.find(tostring(err), "memory limit", 1, true) ~= nil, tostring(err))
+			end
+			sert.eq(cleanFn(99), 100)
+		end, makeTightVararg)
+		sert.eq(okReentry, true, tostring(resReentry))
+		sert.eq(resReentry, true)
+		sert.eq(cleanFn(6), 7)
+	end)
+
+	test("handles PatternMatch CAP_POSITION backreference and NaN init without hanging", function()
+		local PatternMatch = require("../src/VM/PatternMatch")
+
+		sert.eq(PatternMatch.find("aaa", "()a%1"), nil)
+
+		local gmatchCount = 0
+		for _ in PatternMatch.gmatch("aaa", "()a%1") do
+			gmatchCount += 1
+		end
+		sert.eq(gmatchCount, 0)
+
+		local s, e = PatternMatch.find("abc", "a", 0 / 0)
+		sert.eq(s, 1)
+		sert.eq(e, 1)
+	end)
+
+	test("preserves Sandbox:set('math', nil) removal across mutable and readOnly forks", function()
+		local Ouro = require("../")
+		local sb = Ouro.sandbox({ preset = "balanced" })
+		sb:set("math", nil)
+
+		sert.eq(sb:get("math"), nil)
+		local forked = sb:fork()
+		sert.eq(forked:get("math"), nil)
+		sert.eq((forked:run("return math.abs(-42)")), false)
+
+		local roFork = sb:fork({ readOnly = true })
+		sert.eq(roFork:get("math"), nil)
+		sert.eq((roFork:run("return math.abs(-42)")), false)
+
+		-- inheritHost -> readOnly fork -> writable fork -> set/unset -> base-changing fork must not resurrect hidden globals
+		local ih = Ouro.sandbox({ inheritHost = true })
+		ih:set("string", nil)
+		local ro = ih:fork({ readOnly = true })
+		local rw = ro:fork({ readOnly = false })
+		rw:set("string", {})
+		rw:set("string", nil)
+		local gc = rw:fork({ libraries = { "base", "string" } })
+		sert.eq(gc:get("string"), nil)
+		sert.eq((gc:run("return string == nil")), true)
+	end)
+
+	test("rejects forward-referenced vector table keys without invoking untrusted __eq", function()
+		local Ouro = require("../")
+		local Tags = Ouro.Bytecode.Tags
+		local invoked = false
+		local evilKey = setmetatable({}, {
+			__eq = function()
+				invoked = true
+				error("host __eq executed")
+			end,
+		})
+		local crafted = {
+			version = 14,
+			typesversion = 3,
+			strings = {},
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 0,
+					isvararg = false,
+					flags = 0,
+					code = { bit32.bor(Ouro.Bytecode.Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+					kTypes = { Tags.LBC_CONSTANT_TABLE, Tags.LBC_CONSTANT_VECTOR },
+					kValues = {
+						{ length = 1, keys = { 1 } },
+						{ evilKey, 0, 0 },
+					},
+					p = {},
+				},
+			},
+			mainid = 0,
+		}
+		local ok, err = Ouro.Bytecode.verify(crafted :: any)
+		sert.eq(ok, false)
+		sert.eq(invoked, false)
+		expect(string.find(tostring(err), "invalid vector constant", 1, true) ~= nil, tostring(err))
+	end)
+
+	test("PatternMatch accepts string-coercible NaN init arguments matching Luau 0.749", function()
+		local Ouro = require("../")
+		for _, preset in { "strict", "balanced", "trusted" } do
+			local okFind, s, e = Ouro.run('return string.find("abc", "a", "nan")', { preset = preset :: any })
+			sert.eq(okFind, true)
+			sert.eq(s, 1)
+			sert.eq(e, 1)
+
+			local okMatch, m = Ouro.run('return string.match("abc", "a", "NaN")', { preset = preset :: any })
+			sert.eq(okMatch, true)
+			sert.eq(m, "a")
+
+			local okGsub, out, n = Ouro.run('return string.gsub("aaa", "a", "b", "-nan")', { preset = preset :: any })
+			sert.eq(okGsub, true)
+			sert.eq(out, "aaa")
+			sert.eq(n, 0)
+		end
+	end)
+
+	test("blocks table.foreach/foreachi/sort element leaks and non-yieldable sort bypasses", function()
+		local Ouro = require("../")
+		local hostBag = { gf = getfenv, di = debug.info, sr = string.rep }
+
+		-- table.foreach & table.foreachi wrap yielded values
+		local okFe, feRes = Ouro.run(
+			[[
+local leaked
+table.foreach(bag, function(k, v)
+	if k == "gf" then
+		leaked = v
+	end
+end)
+local ok, res = pcall(leaked, 0)
+return ok, type(res)
+]],
+			{ preset = "strict", globals = { bag = hostBag } }
+		)
+		sert.eq(okFe, true)
+		-- Under strict, getfenv is wrapped by vmGetfenv and cannot escape to host env
+		sert.eq(feRes, true)
+
+		local okRawLeak, rawLeaked = Ouro.run(
+			[[
+local seen = {}
+table.foreach(bag, function(k, v) seen[k] = v end)
+local hostArr = { bag.gf, bag.di }
+local seenI = {}
+table.foreachi(hostArr, function(i, v) seenI[i] = v end)
+local cloned = table.clone(hostArr)
+local sortSeen = {}
+table.sort(cloned, function(a, b)
+	sortSeen[1] = a
+	sortSeen[2] = b
+	return false
+end)
+return seen.gf == rawGf, seenI[1] == rawGf, sortSeen[1] == rawGf, sortSeen[2] == rawGf
+]],
+			{ preset = "strict", globals = { bag = hostBag, rawGf = getfenv } }
+		)
+		-- Because rawGf and bag.gf are both wrapped to vmGetfenv, check that none is host getfenv!
+		sert.eq(okRawLeak, true)
+		sert.eq(rawLeaked, true)
+
+		-- Verify directly on host side that returned values from foreach/foreachi/sort are NOT raw host functions
+		local okCheck, a, b, c = Ouro.run(
+			[[
+local outA, outB, outC
+table.foreach(bag, function(k, v) if k == "gf" then outA = v end end)
+table.foreachi(arr, function(i, v) if i == 1 then outB = v end end)
+local arr2 = table.clone(arr)
+table.sort(arr2, function(x, y) outC = x return false end)
+return outA, outB, outC
+]],
+			{ preset = "strict", globals = { bag = hostBag, arr = { getfenv, debug.info } } }
+		)
+		sert.eq(okCheck, true)
+		expect(a ~= getfenv, "table.foreach must not leak raw host getfenv")
+		expect(b ~= getfenv, "table.foreachi must not leak raw host getfenv")
+		expect(c ~= getfenv and c ~= debug.info, "table.sort comparator must not leak raw host functions")
+
+		-- table.sort comparator cannot yield across C-call boundary
+		local okYield, yieldRes = Ouro.run(
+			[[
+local co = coroutine.create(function()
+	local t = { 2, 1 }
+	table.sort(t, function(a, b)
+		coroutine.yield("escaped")
+		return a < b
+	end)
+end)
+local ok, err = coroutine.resume(co)
+return ok, tostring(err)
+]],
+			{ preset = "balanced", libraries = { "base", "table", "coroutine" } }
+		)
+		sert.eq(okYield, true)
+		sert.eq(yieldRes, false)
+	end)
+
+	test("wraps LBF_GETMETATABLE and vmGetmetatable results in unguarded and guarded VMs", function()
+		local Ouro = require("../")
+		local tFn = setmetatable({}, { __metatable = getfenv })
+		local tStr = setmetatable({}, { __metatable = string })
+		for _, cfg in
+			{
+				{ rl = nil :: any, lim = nil :: number? },
+				{ rl = { maxStringLength = 64 } :: any, lim = 50000 :: number? },
+			}
+		do
+			local ok, fnVal, strVal, okFast, fastVal = Ouro.run(
+				[[
+local g = getmetatable
+local m1 = g(tFn)
+local m2 = g(tStr)
+local m3 = getmetatable(tFn)
+return m1, m2, m3 == m1, m3
+]],
+				{
+					globals = { tFn = tFn, tStr = tStr },
+					instructionLimit = cfg.lim,
+					resourceLimits = cfg.rl,
+					compile = { optimizationLevel = 2 },
+				}
+			)
+			sert.eq(ok, true)
+			expect(fnVal ~= getfenv, "dynamic getmetatable must wrap host getfenv")
+			expect(fastVal ~= getfenv, "LBF_GETMETATABLE fastcall must wrap host getfenv")
+			sert.eq(okFast, true)
+			expect(strVal ~= string, "getmetatable must wrap host string library")
+		end
+	end)
+
+	test("refreshes needsHostWrappers after setfenv(1, ...) and setfenv(2, ...) in runLoopFast", function()
+		local Ouro = require("../")
+		local altEnv = { leak = getfenv, s = string }
+		local ok1, f1 = Ouro.run(
+			[[
+local x = 1
+setfenv(1, altEnv)
+return leak
+]],
+			{ globals = { altEnv = altEnv } }
+		)
+		sert.eq(ok1, true)
+		expect(f1 ~= getfenv, "setfenv(1, ...) must refresh needsHostWrappers")
+
+		local ok2, f2 = Ouro.run(
+			[[
+local function swap()
+	setfenv(2, altEnv)
+end
+swap()
+return leak
+]],
+			{ globals = { altEnv = altEnv } }
+		)
+		sert.eq(ok2, true)
+		expect(f2 ~= getfenv, "setfenv(2, ...) must refresh caller needsHostWrappers")
+	end)
+
+	test(
+		"enforces sticky maxMemoryBytes abort across xpcall, host pcall, varargs, and string.rep/table.concat",
+		function()
+			local Ouro = require("../")
+			-- xpcall cannot swallow maxMemoryBytes abort
+			local okXp, errXp = Ouro.run(
+				[[
+local ranHandler = false
+local ok, err = xpcall(function()
+	local t = {}
+	for i = 1, 10000 do
+		t[i] = string.rep("x", 64)
+	end
+end, function()
+	ranHandler = true
+	return "swallowed"
+end)
+return ok, err, ranHandler
+]],
+				{ resourceLimits = { maxMemoryBytes = 8192, maxStringLength = 65536 } }
+			)
+			sert.eq(okXp, false)
+			expect(string.find(tostring(errXp), "memory", 1, true) ~= nil, tostring(errXp))
+
+			-- Host pcall callback cannot swallow maxMemoryBytes abort
+			local hostPcallCalled = false
+			local okHost, errHost = Ouro.run(
+				[[
+local ok, err = hostWrap(function()
+	local t = {}
+	for i = 1, 10000 do
+		t[i] = string.rep("a", 64)
+	end
+end)
+return ok, err
+]],
+				{
+					globals = {
+						hostWrap = function(cb: () -> ())
+							hostPcallCalled = true
+							return pcall(cb)
+						end,
+					},
+					resourceLimits = { maxMemoryBytes = 8192, maxStringLength = 65536 },
+				}
+			)
+			sert.eq(hostPcallCalled, true)
+			sert.eq(okHost, false)
+			expect(string.find(tostring(errHost), "memory", 1, true) ~= nil, tostring(errHost))
+
+			-- string.rep and table.concat with maxMemoryBytes < maxStringLength abort uncatchably
+			local okRep, errRep = Ouro.run(
+				[[
+local ok, err = pcall(string.rep, "a", 4096)
+return ok, err
+]],
+				{ resourceLimits = { maxMemoryBytes = 1024, maxStringLength = 65536 } }
+			)
+			sert.eq(okRep, false)
+			expect(string.find(tostring(errRep), "memory", 1, true) ~= nil, tostring(errRep))
+
+			local okCat, errCat = Ouro.run(
+				[[
+local t = {}
+for i = 1, 64 do t[i] = "aaaaaaaaaaaaaaaa" end
+local ok, err = pcall(table.concat, t)
+return ok, err
+]],
+				{ resourceLimits = { maxMemoryBytes = 1024, maxStringLength = 65536 } }
+			)
+			sert.eq(okCat, false)
+			expect(string.find(tostring(errCat), "memory", 1, true) ~= nil, tostring(errCat))
+
+			-- pushInVmPcallFrame charges varargs memory
+			local okVar, errVar = Ouro.run(
+				[[
+local function noop(...) return ... end
+local args = table.create(128, 1)
+for i = 1, 50 do
+	pcall(noop, table.unpack(args))
+end
+]],
+				{ resourceLimits = { maxMemoryBytes = 4096 } }
+			)
+			sert.eq(okVar, false)
+			expect(string.find(tostring(errVar), "memory", 1, true) ~= nil, tostring(errVar))
+		end
+	)
+
+	test("enforces PatternMatch capture budgets, backreference/bracket steps, and non-yieldable gsub", function()
+		local Ouro = require("../")
+		-- Capture maxStringLength enforcement on find/match/gmatch/gsub
+		local big = string.rep("a", 500)
+		local rlCap: any = { maxStringLength = 100 }
+		for _, expr in
+			{
+				'return string.find(big, "(a+)")',
+				'return string.match(big, "(a+)")',
+				'for c in string.gmatch(big, "(a+)") do return c end',
+				'return string.gsub(big, "(a+)", function(c) return "x" end)',
+			}
+		do
+			local ok, err =
+				Ouro.run(expr, { globals = { big = big }, instructionLimit = 100000, resourceLimits = rlCap })
+			sert.eq(ok, false)
+			expect(string.find(tostring(err), "string length", 1, true) ~= nil, expr .. " -> " .. tostring(err))
+		end
+
+		-- Backreference (%1) and bracket-class ([...]) step budgets
+		local okBack, errBack = Ouro.run('return string.find(s, "(a+)%1")', {
+			globals = { s = string.rep("a", 4000) },
+			resourceLimits = { maxPatternSteps = 1500, maxStringLength = 8192 },
+		})
+		sert.eq(okBack, false)
+		expect(string.find(tostring(errBack), "pattern", 1, true) ~= nil, tostring(errBack))
+
+		local bigClass = "[" .. string.rep("a", 400) .. "]"
+		local okBr, errBr = Ouro.run("return string.find(s, pat)", {
+			globals = { s = string.rep("z", 200), pat = bigClass },
+			resourceLimits = { maxPatternSteps = 5000, maxStringLength = 8192 },
+		})
+		sert.eq(okBr, false)
+		expect(string.find(tostring(errBr), "pattern", 1, true) ~= nil, tostring(errBr))
+
+		-- Non-yieldable string.gsub under resourceLimits
+		local okGsubYield, gsubRes = Ouro.run(
+			[[
+local co = coroutine.create(function()
+	return string.gsub("abc", "a", function()
+		coroutine.yield("nope")
+		return "z"
+	end)
+end)
+local ok, err = coroutine.resume(co)
+return ok, tostring(err)
+]],
+			{ preset = "balanced", libraries = { "base", "string", "coroutine" } }
+		)
+		sert.eq(okGsubYield, true)
+		sert.eq(gsubRes, false)
+	end)
+
+	test("enforces maxTableSize on negative-index/hash table.insert and rawset", function()
+		local Ouro = require("../")
+		local okNeg, errNeg = Ouro.run(
+			[[
+local t = {}
+for i = 1, 30 do
+	table.insert(t, -i, i)
+end
+]],
+			{ resourceLimits = { maxTableSize = 10 } }
+		)
+		sert.eq(okNeg, false)
+		expect(string.find(tostring(errNeg), "table size", 1, true) ~= nil, tostring(errNeg))
+
+		local okHash, errHash = Ouro.run(
+			[[
+local t = { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6 }
+for i = 1, 10 do
+	table.insert(t, i)
+end
+]],
+			{ resourceLimits = { maxTableSize = 8 } }
+		)
+		sert.eq(okHash, false)
+		expect(string.find(tostring(errHash), "table size", 1, true) ~= nil, tostring(errHash))
+
+		local okRaw, errRaw = Ouro.run(
+			[[
+local t = {}
+for i = 1, 20 do
+	rawset(t, "k" .. i, i)
+end
+]],
+			{ resourceLimits = { maxTableSize = 8 } }
+		)
+		sert.eq(okRaw, false)
+		expect(string.find(tostring(errRaw), "table size", 1, true) ~= nil, tostring(errRaw))
+	end)
+
+	test("wraps Sandbox:set nested tables, metatable proxies, string.gsub, and freezes roProxy", function()
+		local Ouro = require("../")
+		local box = Ouro.sandbox({ preset = "trusted" })
+		local ok1 = box:run("return 1")
+		sert.eq(ok1, true)
+
+		-- Adding nested host functions via Sandbox:set invalidates clean-env cache
+		box:set("api", { gf = getfenv, di = debug.info })
+		box:set("proxy", setmetatable({}, { __index = { gf = getfenv } }))
+		local ok2, gf1, di1, gf2 = box:run("return api.gf, api.di, proxy.gf")
+		sert.eq(ok2, true)
+		expect(gf1 ~= getfenv, "Sandbox:set nested host getfenv must be wrapped")
+		expect(di1 ~= debug.info, "Sandbox:set nested host debug.info must be wrapped")
+		expect(gf2 ~= getfenv, "Sandbox:set metatable proxy host getfenv must be wrapped")
+
+		-- string.gsub under trusted wraps VM callback cleanly (no raw host pcall error)
+		local ok3, gsubOut = box:run('return string.gsub("ab", "(.)", function(c) return string.upper(c) end)')
+		sert.eq(ok3, true)
+		sert.eq(gsubOut, "AB")
+
+		-- roProxy is frozen and resists rawset/table.clear
+		local roEnv = VM.createEnvironment({ x = 1 }, { readOnly = true, inheritHost = true })
+		sert.eq(table.isfrozen(roEnv), true)
+		local okRoRaw = pcall(rawset, roEnv, "hack", 1)
+		sert.eq(okRoRaw, false)
+		local okRoClear = pcall(table.clear, roEnv)
+		sert.eq(okRoClear, false)
+	end)
+
+	test("wraps direct pushEntryFrame arguments and host-callback table returns", function()
+		local Ouro = require("../")
+		local fn = assert(Ouro.load("return function(a, b) return a, b.gf end"))()
+		local outA, outB = fn(getfenv, { gf = getfenv })
+		expect(outA ~= getfenv, "direct entry argument host function must be wrapped")
+		expect(outB ~= getfenv, "direct entry argument table with host function must be wrapped")
+
+		local okCb, cbGf = Ouro.run(
+			[[
+local tbl = makeTbl()
+return tbl.gf
+]],
+			{
+				globals = {
+					makeTbl = function()
+						return { gf = getfenv }
+					end,
+				},
+			}
+		)
+		sert.eq(okCb, true)
+		expect(cbGf ~= getfenv, "host callback returning table with host function must flip needsHostWrappers")
+	end)
+
+	test("Verifier rejects malformed upvalues, locvars, lineData/linegaplog2, and out-of-range version", function()
+		local Ouro = require("../")
+		local baseProto = function()
+			return {
+				maxstacksize = 2,
+				numparams = 0,
+				nups = 2,
+				isvararg = false,
+				flags = 0,
+				code = { bit32.bor(Ouro.Bytecode.Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+				kTypes = {},
+				kValues = {},
+				p = {},
+			}
+		end
+
+		-- Sparse/metatable-tainted proto.upvalues
+		local upInvoked = false
+		local badUp = setmetatable({}, {
+			__tostring = function()
+				upInvoked = true
+				return "evil"
+			end,
+		})
+		local pUp = baseProto() :: any
+		pUp.upvalues = { [1] = "a", [3] = badUp }
+		local okUp = Ouro.Bytecode.verify({ version = 6, typesVersion = 3, protos = { pUp }, mainid = 0 } :: any)
+		sert.eq(okUp, false)
+		sert.eq(upInvoked, false)
+
+		-- Metatable-tainted/malformed locvars entry
+		local locInvoked = false
+		local badLoc = setmetatable({}, {
+			__index = function()
+				locInvoked = true
+				return 0
+			end,
+		})
+		local pLoc = baseProto() :: any
+		pLoc.locvars = { badLoc }
+		local okLoc = Ouro.Bytecode.verify({ version = 6, typesVersion = 3, protos = { pLoc }, mainid = 0 } :: any)
+		sert.eq(okLoc, false)
+		sert.eq(locInvoked, false)
+
+		-- Mismatched lineData / linegaplog2
+		local pLine = baseProto() :: any
+		pLine.lineData = { 1, 2, 3 }
+		pLine.linegaplog2 = nil
+		local okLine = Ouro.Bytecode.verify({ version = 6, typesVersion = 3, protos = { pLine }, mainid = 0 } :: any)
+		sert.eq(okLine, false)
+
+		-- Out-of-range protoModule.version
+		local pVer = baseProto()
+		local okVer = Ouro.Bytecode.verify({ version = 999, typesVersion = 3, protos = { pVer }, mainid = 0 } :: any)
+		sert.eq(okVer, false)
+	end)
+
+	test(
+		"rejects metatable-bearing ParseOptions/Profiles, hints unknown options, and gates native directives",
+		function()
+			local Ouro = require("../")
+			local Profiles = require("../src/Profiles")
+			local badOpts = setmetatable({}, {
+				__index = function()
+					return true
+				end,
+			})
+			local okParse, errParse = pcall(function()
+				return Parser.parse("return 1", badOpts :: any)
+			end)
+			sert.eq(okParse, false)
+			expect(string.find(tostring(errParse), "metatable", 1, true) ~= nil, tostring(errParse))
+
+			local okProf, errProf = pcall(function()
+				return Profiles.resolve(badOpts :: any)
+			end)
+			sert.eq(okProf, false)
+			expect(string.find(tostring(errProf), "metatable", 1, true) ~= nil, tostring(errProf))
+
+			local okTypo, errTypo = pcall(function()
+				return Parser.parse("return 1", { losless = true } :: any)
+			end)
+			sert.eq(okTypo, false)
+			expect(string.find(tostring(errTypo), "did you mean 'lossless'?", 1, true) ~= nil, tostring(errTypo))
+
+			-- allowDirectives = false suppresses LPF_NATIVE_MODULE and LPF_NATIVE_FUNCTION
+			local nativeSrc = "--!native\n@native\nlocal function f(x) return x + 1 end\nreturn f(1)\n"
+			local bcAllowed = assert(Ouro.compile(nativeSrc, { allowDirectives = true }))
+			local pmAllowed = assert(BytecodeCodec.deserialize(bcAllowed))
+			expect(
+				bit32.btest(pmAllowed.protos[2].flags, BytecodeDefs.ProtoFlags.LPF_NATIVE_MODULE),
+				"expected LPF_NATIVE_MODULE when allowDirectives = true"
+			)
+			expect(
+				bit32.btest(pmAllowed.protos[1].flags, BytecodeDefs.ProtoFlags.LPF_NATIVE_FUNCTION),
+				"expected LPF_NATIVE_FUNCTION when allowDirectives = true"
+			)
+
+			local bcBlocked = assert(Ouro.compile(nativeSrc, { allowDirectives = false }))
+			local pmBlocked = assert(BytecodeCodec.deserialize(bcBlocked))
+			sert.eq(bit32.btest(pmBlocked.protos[2].flags, BytecodeDefs.ProtoFlags.LPF_NATIVE_MODULE), false)
+			sert.eq(bit32.btest(pmBlocked.protos[1].flags, BytecodeDefs.ProtoFlags.LPF_NATIVE_FUNCTION), false)
+		end
+	)
 end)
 
 if not sert._bundled then
