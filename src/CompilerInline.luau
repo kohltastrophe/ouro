@@ -1,5 +1,7 @@
 --!strict
--- Luau 0.748 function inlining and constant-trip-count loop unrolling.
+--!optimize 2
+--!native
+-- Luau 0.749 function inlining and constant-trip-count loop unrolling.
 -- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
 local Arena = require("./Arena")
 local BytecodeDefs = require("./BytecodeDefs")
@@ -8,1339 +10,531 @@ local CompilerExpr = require("./CompilerExpr")
 local CompilerFolding = require("./CompilerFolding")
 local CompilerTypes = require("./CompilerTypes")
 
-local K = Arena.Kinds
-local Opcodes = BytecodeDefs.Opcodes
-local Builtins = BytecodeDefs.Builtins
-local ConstantType = CompilerBuiltins.ConstantType
-
-local kInvalidReg = 255
-local kDefaultAllocPc = 0xffffffff
-
-local LoopJumpType = {
-	Break = 0,
-	Continue = 1,
-}
-
-local ReturnKind = {
-	Parameter = 2,
-	Local = 3,
-}
-
+local K, OP, Builtins, CT = Arena.Kinds, BytecodeDefs.Opcodes, BytecodeDefs.Builtins, CompilerBuiltins.ConstantType
+local kInvalidReg, kDefaultAllocPc, TERM_K = 255, 0xffffffff, CompilerFolding.TERM_K
 local EMPTY_JUMP_LIST: { number } = table.freeze({}) :: { number }
 local SINGLE_TRUE_VARC: { boolean } = table.freeze({ true })
-
-type CompilerCtx = CompilerExpr.CompilerCtx
-type AstLocalVisitor = (CompilerCtx, number, any, any, any) -> boolean
-
-local allocReg: (CompilerCtx, number, number) -> number
-local getLocalReg: (CompilerCtx, number) -> number
-local getExprLocal: (CompilerCtx, number) -> number
-local getExprLocalReg: (CompilerCtx, number) -> number
-local pushLocal: (CompilerCtx, number, number, number) -> ()
-local closeLocals: (CompilerCtx, number) -> ()
-local popLocals: (CompilerCtx, number) -> ()
-local enterBlockLive: (CompilerCtx, number) -> (number, number, number, number)
-local leaveBlockLive: (CompilerCtx, number, number, number, number) -> ()
-local popStatLocals: (CompilerCtx, number) -> ()
-local patchJump: (CompilerCtx, number, number, number) -> ()
-local patchJumps: (CompilerCtx, number, { number }, number) -> ()
-local patchLoopJumps: (CompilerCtx, number, number, number, number) -> ()
-local isConstant: (CompilerCtx, number) -> boolean
-local acquireJumpList: (CompilerCtx) -> { number }
-local releaseJumpList: (CompilerCtx, { number }) -> ()
-local compileStat: (CompilerCtx, number) -> ()
-local isExprMultRet: (CompilerCtx, number) -> boolean
-local compileExprTemp: (CompilerCtx, number, number) -> ()
-local compileExprAutoTemp: (CompilerCtx, number, number, number?) -> number
-local compileExprCall: (CompilerCtx, number, number, number, boolean?, boolean?) -> ()
-local compileExprVarargs: (CompilerCtx, number, number, number, boolean?) -> ()
-local compileExprSide: (CompilerCtx, number) -> ()
-local getFunctionExpr: (CompilerCtx, number) -> number
-
-local function bind(deps: {
-	allocReg: (CompilerCtx, number, number) -> number,
-	getLocalReg: (CompilerCtx, number) -> number,
-	getExprLocal: (CompilerCtx, number) -> number,
-	getExprLocalReg: (CompilerCtx, number) -> number,
-	pushLocal: (CompilerCtx, number, number, number) -> (),
-	closeLocals: (CompilerCtx, number) -> (),
-	popLocals: (CompilerCtx, number) -> (),
-	enterBlockLive: (CompilerCtx, number) -> (number, number, number, number),
-	leaveBlockLive: (CompilerCtx, number, number, number, number) -> (),
-	popStatLocals: (CompilerCtx, number) -> (),
-	patchJump: (CompilerCtx, number, number, number) -> (),
-	patchJumps: (CompilerCtx, number, { number }, number) -> (),
-	patchLoopJumps: (CompilerCtx, number, number, number, number) -> (),
-	isConstant: (CompilerCtx, number) -> boolean,
-	acquireJumpList: (CompilerCtx) -> { number },
-	releaseJumpList: (CompilerCtx, { number }) -> (),
-	compileStat: (CompilerCtx, number) -> (),
-	isExprMultRet: (CompilerCtx, number) -> boolean,
-	compileExprTemp: (CompilerCtx, number, number) -> (),
-	compileExprAutoTemp: (CompilerCtx, number, number, number?) -> number,
-	compileExprCall: (CompilerCtx, number, number, number, boolean?, boolean?) -> (),
-	compileExprVarargs: (CompilerCtx, number, number, number, boolean?) -> (),
-	compileExprSide: (CompilerCtx, number) -> (),
-	getFunctionExpr: (CompilerCtx, number) -> number,
-})
-	allocReg = deps.allocReg
-	getLocalReg = deps.getLocalReg
-	getExprLocal = deps.getExprLocal
-	getExprLocalReg = deps.getExprLocalReg
-	pushLocal = deps.pushLocal
-	closeLocals = deps.closeLocals
-	popLocals = deps.popLocals
-	enterBlockLive = deps.enterBlockLive
-	leaveBlockLive = deps.leaveBlockLive
-	popStatLocals = deps.popStatLocals
-	patchJump = deps.patchJump
-	patchJumps = deps.patchJumps
-	patchLoopJumps = deps.patchLoopJumps
-	isConstant = deps.isConstant
-	acquireJumpList = deps.acquireJumpList
-	releaseJumpList = deps.releaseJumpList
-	compileStat = deps.compileStat
-	isExprMultRet = deps.isExprMultRet
-	compileExprTemp = deps.compileExprTemp
-	compileExprAutoTemp = deps.compileExprAutoTemp
-	compileExprCall = deps.compileExprCall
-	compileExprVarargs = deps.compileExprVarargs
-	compileExprSide = deps.compileExprSide
-	getFunctionExpr = deps.getFunctionExpr
+local compileExpr, compileExprCall = CompilerExpr.compileExpr, CompilerExpr.compileExprCall
+local compileExprVarargs, compileExprAutoTemp = CompilerExpr.compileExprVarargs, CompilerExpr.compileExprAutoTemp
+local compileExprSide, isExprMultRet = CompilerExpr.compileExprSide, CompilerExpr.isExprMultRet
+local getFunctionExpr = CompilerExpr.getFunctionExpr
+type Ctx = CompilerExpr.CompilerCtx
+type AstLocalVisitor = (Ctx, number, any, any, any) -> boolean
+local D: any = nil
+local allocReg: any, isConstant: any, pushLocal: any, popLocals: any, closeLocals: any
+local compileStat: any, popStatLocals: any, patchJumps: any, popPool: any, pushPool: any
+local function bind(deps: any)
+	D = deps
+	allocReg, isConstant, pushLocal, popLocals = deps.allocReg, deps.isConstant, deps.pushLocal, deps.popLocals
+	closeLocals, compileStat, popStatLocals = deps.closeLocals, deps.compileStat, deps.popStatLocals
+	patchJumps, popPool, pushPool = deps.patchJumps, deps.popPool, deps.pushPool
 end
-
-local visitAstLocalNode: (CompilerCtx, number, AstLocalVisitor, any, any, boolean?, AstLocalVisitor?) -> boolean
-
-@native
-local function visitAstLocalList(
-	ctx: CompilerCtx,
-	listId: number,
-	onLocal: AstLocalVisitor,
-	arg1: any,
-	arg2: any,
-	skipFunctions: boolean?,
-	onFunction: AstLocalVisitor?
-): boolean
-	if listId ~= 0 then
-		local first = ctx.listFirsts[listId]
-		local count = ctx.listCounts[listId]
-		local listValues = ctx.listValues
-		for i = 0, count - 1 do
-			if visitAstLocalNode(ctx, listValues[first + i], onLocal, arg1, arg2, skipFunctions, onFunction) then
-				return true
-			end
+local function listSpan(ctx: Ctx, id: number): (number, number)
+	return if id ~= 0 then ctx.listFirsts[id] else 0, if id ~= 0 then ctx.listCounts[id] else 0
+end
+local function remark(ctx: Ctx, fmt: string, ...: any)
+	if ctx.needsRemarks then
+		ctx.bytecode:addDebugRemark(if select("#", ...) > 0 then string.format(fmt, ...) else fmt)
+	end
+end
+local function undoFold(ctx: Ctx, first: number, count: number, clearInit: boolean, eTop: number, lTop: number)
+	local lv, lt, lvals, vo, vi = ctx.listValues, ctx.locstantTypes, ctx.locstantVals, ctx.vars.owner, ctx.vars.init
+	for i = 0, count - 1 do
+		local id = lv[first + i]
+		if lt[id] ~= nil then
+			lt[id], lvals[id] = CT.Unknown, nil
+		end
+		if clearInit and vo[id] ~= nil then
+			vi[id] = 0
 		end
 	end
-	return false
+	if ctx.exprChanges.top > eTop then
+		CompilerFolding.undoChanges(ctx.constTypes, ctx.constVals, ctx.exprChanges, eTop)
+	end
+	if ctx.localChanges.top > lTop then
+		CompilerFolding.undoChanges(lt, lvals, ctx.localChanges, lTop, ctx.vars)
+	end
 end
-
-@native
-local function visitAstLocalStat(
-	ctx: CompilerCtx,
-	n: any,
-	k: number,
-	onLocal: AstLocalVisitor,
-	arg1: any,
-	arg2: any,
-	skipFunctions: boolean?,
-	onFunction: AstLocalVisitor?
+local function visitAstLocalNode(
+	ctx: Ctx,
+	id0: number,
+	onLoc: AstLocalVisitor,
+	a1: any,
+	a2: any,
+	skipFns: boolean?,
+	onFn: AstLocalVisitor?
 ): boolean
-	if k == K.AstStatBlock then
-		return visitAstLocalList(ctx, n.body, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatIf then
-		return visitAstLocalNode(ctx, n.condition, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.thenbody, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.elsebody, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatWhile then
-		return visitAstLocalNode(ctx, n.condition, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.body, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatRepeat then
-		return visitAstLocalNode(ctx, n.body, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.condition, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatReturn then
-		return visitAstLocalList(ctx, n.list, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatLocal then
-		return visitAstLocalList(ctx, n.values, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatFor then
-		return visitAstLocalNode(ctx, n.from, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.to, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.step, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.body, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatForIn then
-		return visitAstLocalList(ctx, n.values, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.body, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatAssign then
-		return visitAstLocalList(ctx, n.vars, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalList(ctx, n.values, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatCompoundAssign then
-		return visitAstLocalNode(ctx, n.var, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.value, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatFunction then
-		return visitAstLocalNode(ctx, n.name, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.func, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstStatLocalFunction then
-		return visitAstLocalNode(ctx, n.func, onLocal, arg1, arg2, skipFunctions, onFunction)
-	end
-	return false
-end
-
-@native
-function visitAstLocalNode(
-	ctx: CompilerCtx,
-	nodeId: number,
-	onLocal: AstLocalVisitor,
-	arg1: any,
-	arg2: any,
-	skipFunctions: boolean?,
-	onFunction: AstLocalVisitor?
-): boolean
-	if nodeId == 0 then
-		return false
-	end
-	local k = ctx.kinds[nodeId]
-	if
-		k == nil
-		or (k >= K.AstExprConstantNil and k <= K.AstExprConstantString)
-		or k == K.AstExprGlobal
-		or k == K.AstExprVarargs
-		or k == K.AstStatBreak
-		or k == K.AstStatContinue
-		or k == K.AstStatTypeAlias
-		or k == K.AstStatDeclareGlobal
-		or k == K.AstStatDeclareFunction
-		or k == K.AstStatDeclareExternType
-	then
-		return false
-	end
-	local n = ctx.nodes[nodeId]
-	if k == K.AstExprLocal then
-		return onLocal(ctx, nodeId, n, arg1, arg2)
-	elseif k == K.AstExprFunction then
-		if onFunction then
-			return onFunction(ctx, nodeId, n, arg1, arg2)
+	return CompilerBuiltins.walkAst(ctx.arena, id0, function(id, k, n)
+		if k == K.AstExprLocal then
+			return onLoc(ctx, id, n, a1, a2)
+		elseif k == K.AstExprFunction then
+			return if onFn then onFn(ctx, id, n, a1, a2) elseif skipFns then false else nil
+		elseif k == K.AstStatClass or k == K.AstStatError then
+			return false
 		end
-		return if skipFunctions
-			then false
-			else visitAstLocalNode(ctx, n.body, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif
-		k == K.AstExprGroup
-		or k == K.AstExprTypeAssertion
-		or k == K.AstExprInstantiate
-		or k == K.AstExprUnary
-		or k == K.AstExprIndexName
-		or k == K.AstStatExpr
-	then
-		return visitAstLocalNode(ctx, n.expr, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstExprIndexExpr then
-		return visitAstLocalNode(ctx, n.expr, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.index, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstExprBinary then
-		return visitAstLocalNode(ctx, n.left, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.right, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstExprIfElse then
-		return visitAstLocalNode(ctx, n.condition, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.trueExpr, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalNode(ctx, n.falseExpr, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstExprCall then
-		return visitAstLocalNode(ctx, n.func, onLocal, arg1, arg2, skipFunctions, onFunction)
-			or visitAstLocalList(ctx, n.args, onLocal, arg1, arg2, skipFunctions, onFunction)
-	elseif k == K.AstExprTable then
-		if n.items ~= 0 then
-			local first = ctx.listFirsts[n.items]
-			local count = ctx.listCounts[n.items]
-			local listValues = ctx.listValues
-			for i = 0, count - 1 do
-				local item = listValues[first + i]
-				if
-					(item.key ~= 0 and visitAstLocalNode(ctx, item.key, onLocal, arg1, arg2, skipFunctions, onFunction))
-					or visitAstLocalNode(ctx, item.value, onLocal, arg1, arg2, skipFunctions, onFunction)
-				then
-					return true
-				end
-			end
-		end
-		return false
-	elseif k == K.AstExprInterpString or k == K.AstExprError then
-		return visitAstLocalList(ctx, n.expressions, onLocal, arg1, arg2, skipFunctions, onFunction)
-	else
-		return visitAstLocalStat(ctx, n, k, onLocal, arg1, arg2, skipFunctions, onFunction)
-	end
+		return nil
+	end)
 end
-
-@native
-local function canDeferCostModelUndo(ctx: CompilerCtx, expr: any, func: any): boolean
+local function canDeferUndo(ctx: Ctx, expr: any, func: any): boolean
 	if expr.finish >= func.start and expr.start <= func.finish then
 		return false
-	end
-	if expr.args == 0 then
+	elseif expr.args == 0 then
 		return true
 	end
-	local kinds = ctx.kinds
-	local listValues = ctx.listValues
-	local callArgFirst = ctx.listFirsts[expr.args]
-	local callArgCount = ctx.listCounts[expr.args]
-	for i = 0, callArgCount - 1 do
-		local argId = listValues[callArgFirst + i]
-		if not isConstant(ctx, argId) then
-			local ak = kinds[argId]
-			if ak ~= K.AstExprLocal and ak ~= K.AstExprGlobal then
-				return false
-			end
+	local f, c = listSpan(ctx, expr.args)
+	for i = f, f + c - 1 do
+		local aid = ctx.listValues[i]
+		if not isConstant(ctx, aid) and ctx.kinds[aid] ~= K.AstExprLocal and ctx.kinds[aid] ~= K.AstExprGlobal then
+			return false
 		end
 	end
 	return true
 end
-
-@native
-local function undoCostModelFold(ctx: CompilerCtx, funcId: number, oldExprTop: number, oldLocalTop: number)
-	local func = ctx.nodes[funcId]
-	if func.args ~= 0 then
-		local listValues = ctx.listValues
-		local funcArgFirst = ctx.listFirsts[func.args]
-		local funcArgCount = ctx.listCounts[func.args]
-		local locstantTypes = ctx.locstantTypes
-		local locstantVals = ctx.locstantVals
-		for i = 0, funcArgCount - 1 do
-			local varId = listValues[funcArgFirst + i]
-			if locstantTypes[varId] ~= nil then
-				locstantTypes[varId] = ConstantType.Unknown
-				locstantVals[varId] = nil
+local function costModelCall(
+	ctx: Ctx,
+	eid: number,
+	fid: number,
+	fi: any,
+	keep: boolean
+): (number, number, boolean, number, number)
+	local expr, func, lv = ctx.nodes[eid], ctx.nodes[fid], ctx.listValues
+	local faf, fac = listSpan(ctx, func.args)
+	local caf, cac = listSpan(ctx, expr.args)
+	local vw, lt, lvals = ctx.vars.written, ctx.locstantTypes, ctx.locstantVals
+	local ct, cv, hasC = ctx.constTypes, ctx.constVals, false
+	for i = 0, fac - 1 do
+		local vid, aid = lv[faf + i], if i < cac then lv[caf + i] else 0
+		if i + 1 == cac and fac > cac and isExprMultRet(ctx, aid) then
+			break
+		elseif not vw[vid] then
+			if aid == 0 then
+				lt[vid], lvals[vid], hasC = CT.Nil, false, true
+			elseif isConstant(ctx, aid) then
+				lt[vid], lvals[vid], hasC = ct[aid], cv[aid], true
 			end
 		end
 	end
-	CompilerFolding.undoChanges(ctx.constTypes, ctx.constVals, ctx.exprChanges, oldExprTop)
-	CompilerFolding.undoChanges(ctx.locstantTypes, ctx.locstantVals, ctx.localChanges, oldLocalTop, ctx.vars)
-end
-
-@native
-local function costModelInlinedCall(
-	ctx: CompilerCtx,
-	exprId: number,
-	funcId: number,
-	fi: any,
-	keepFold: boolean
-): (number, number, boolean, number, number)
-	local expr = ctx.nodes[exprId]
-	local func = ctx.nodes[funcId]
-	local funcArgFirst = if func.args ~= 0 then ctx.listFirsts[func.args] else 0
-	local funcArgCount = if func.args ~= 0 then ctx.listCounts[func.args] else 0
-	local callArgFirst = if expr.args ~= 0 then ctx.listFirsts[expr.args] else 0
-	local callArgCount = if expr.args ~= 0 then ctx.listCounts[expr.args] else 0
-	local listValues = ctx.listValues
-	local varWritten = ctx.vars.written
-	local locstantTypes = ctx.locstantTypes
-	local locstantVals = ctx.locstantVals
-	local constTypes = ctx.constTypes
-	local constVals = ctx.constVals
-	local hasConstArg = false
-
-	for i = 0, funcArgCount - 1 do
-		local varId = listValues[funcArgFirst + i]
-		local argId = if i < callArgCount then listValues[callArgFirst + i] else 0
-		if i + 1 == callArgCount and funcArgCount > callArgCount and isExprMultRet(ctx, argId) then
-			break
-		end
-		if varWritten[varId] then
-			continue
-		end
-		if argId == 0 then
-			locstantTypes[varId] = ConstantType.Nil
-			locstantVals[varId] = false
-			hasConstArg = true
-		elseif isConstant(ctx, argId) then
-			locstantTypes[varId] = constTypes[argId]
-			locstantVals[varId] = constVals[argId]
-			hasConstArg = true
-		end
-	end
-
-	if
-		not hasConstArg
-		and not ctx.funcReadTableLocal[funcId]
-		and (#fi.upvals == 0 or (#ctx.inlineFrames == 0 and ctx.trialDepth == 0))
-		and ctx.inlineBuiltinTop == 0
-	then
+	local noUpv = #fi.upvals == 0 or (#ctx.inlineFrames == 0 and ctx.trialDepth == 0)
+	if not hasC and not ctx.funcReadTableLocal[fid] and noUpv and ctx.inlineBuiltinTop == 0 then
 		return fi.costLo, fi.costHi, false, 0, 0
 	end
-
-	local oldExprTop = ctx.exprChanges.top
-	local oldLocalTop = ctx.localChanges.top
-
-	CompilerFolding.foldConstants(
-		ctx.arena,
-		constTypes,
-		constVals,
-		ctx.vars,
-		locstantTypes,
-		locstantVals,
-		ctx.builtinsFold,
-		ctx.builtinsFoldLibraryK,
-		ctx.vectorPrecision == 1,
-		ctx.opts.libraryMemberConstantCb,
-		func.body,
-		ctx.tableConstants,
-		ctx.flags,
-		ctx.exprChanges,
-		ctx.localChanges
-	)
-
-	local lo, hi = CompilerTypes.modelCostList(ctx.arena, func.body, func.args, ctx.builtins, constTypes, constVals)
-
-	if keepFold then
-		return lo, hi, true, oldExprTop, oldLocalTop
+	local oldET, oldLT = ctx.exprChanges.top, ctx.localChanges.top
+	CompilerFolding.foldConstants(ctx, func.body, ctx.exprChanges, ctx.localChanges, nil)
+	local lo, hi = CompilerTypes.modelCost(ctx, func.body, func.args, 0, nil)
+	if keep then
+		return lo, hi, true, oldET, oldLT
 	end
-
-	for i = 0, funcArgCount - 1 do
-		local varId = listValues[funcArgFirst + i]
-		if locstantTypes[varId] ~= nil then
-			locstantTypes[varId] = ConstantType.Unknown
-			locstantVals[varId] = nil
-		end
-	end
-
-	CompilerFolding.undoChanges(constTypes, constVals, ctx.exprChanges, oldExprTop)
-	CompilerFolding.undoChanges(locstantTypes, locstantVals, ctx.localChanges, oldLocalTop, ctx.vars)
+	undoFold(ctx, faf, fac, false, oldET, oldLT)
 	return lo, hi, false, 0, 0
 end
-
-@native
-local function isLocalRegEqual(ctx: CompilerCtx, _nodeId: number, n: any, reg: number): boolean
-	return getLocalReg(ctx, n["local"]) == reg
+local function isLocalRegEq(ctx: Ctx, _id: number, n: any, reg: number): boolean
+	return D.getLocalReg(ctx, n["local"]) == reg
 end
-
-@native
-local function isRegisterUsedInCallArguments(
-	ctx: CompilerCtx,
-	exprId: number,
-	argId: number,
-	startArgIndex: number,
-	reg: number
-): boolean
-	local expr = ctx.nodes[exprId]
-	if expr.args == 0 then
-		return false
-	end
-	local argsFirst = ctx.listFirsts[expr.args]
-	local argsCount = ctx.listCounts[expr.args]
-	local listValues = ctx.listValues
-	if argId ~= 0 and getExprLocalReg(ctx, argId) ~= reg then
-		if visitAstLocalNode(ctx, listValues[argsFirst + startArgIndex], isLocalRegEqual, reg, nil, false) then
+local function isRegUsedInArgs(ctx: Ctx, eid: number, curId: number, curIdx: number, reg: number): boolean
+	local caf, cac = listSpan(ctx, ctx.nodes[eid].args)
+	for j = curIdx + 1, cac - 1 do
+		if visitAstLocalNode(ctx, ctx.listValues[caf + j], isLocalRegEq, reg, nil, false) then
 			return true
 		end
 	end
-	for i = startArgIndex + 1, argsCount - 1 do
-		if visitAstLocalNode(ctx, listValues[argsFirst + i], isLocalRegEqual, reg, nil, false) then
-			return true
-		end
-	end
-	return false
+	return curId ~= 0
+		and ctx.kinds[curId] == K.AstExprCall
+		and visitAstLocalNode(ctx, curId, isLocalRegEq, reg, nil, false)
 end
-
-@native
-local function pushInlineArg(
-	ctx: CompilerCtx,
-	localId: number,
-	reg: number,
-	ctype: number,
-	cval: any,
-	allocpc: number,
-	initId: number
-)
-	local top = ctx.inlineArgTop + 1
-	ctx.inlineArgTop = top
-	ctx.inlineArgLocalIds[top] = localId
-	ctx.inlineArgRegs[top] = reg
-	ctx.inlineArgTypes[top] = ctype
-	ctx.inlineArgVals[top] = cval
-	ctx.inlineArgAllocPcs[top] = allocpc
-	ctx.inlineArgInits[top] = initId
+local function pushArg(ctx: Ctx, lid: number, reg: number, ct: number, cv: any, apc: number, initId: number)
+	local t = ctx.inlineArgTop + 1
+	ctx.inlineArgTop, ctx.inlineArgLocalIds[t], ctx.inlineArgRegs[t] = t, lid, reg
+	ctx.inlineArgTypes[t], ctx.inlineArgVals[t], ctx.inlineArgAllocPcs[t], ctx.inlineArgInits[t] = ct, cv, apc, initId
 end
-
-@native
-local function bindInlinedWrittenArg(
-	ctx: CompilerCtx,
-	exprId: number,
-	varId: number,
-	argId: number,
-	i: number,
-	target: number,
-	canUseParameterTarget: boolean
-)
-	local temp: number
-	local allocpc: number
-	if canUseParameterTarget and not isRegisterUsedInCallArguments(ctx, exprId, argId, i, target) then
-		temp = target
-		allocpc = kDefaultAllocPc
-	else
-		temp = allocReg(ctx, if argId ~= 0 then argId else exprId, 1)
-		allocpc = ctx.bytecode.insnCount
-	end
-	if argId ~= 0 then
-		compileExprTemp(ctx, argId, temp)
-	else
-		ctx.bytecode:emitABC(Opcodes.LOP_LOADNIL, temp, 0, 0)
-	end
-	pushInlineArg(ctx, varId, temp, ConstantType.Unknown, nil, allocpc, 0)
-end
-
-@native
-local function bindInlinedUnwrittenArg(
-	ctx: CompilerCtx,
-	exprId: number,
-	varId: number,
-	argId: number,
-	i: number,
-	target: number,
-	canUseParameterTarget: boolean
-)
-	if argId == 0 then
-		pushInlineArg(ctx, varId, kInvalidReg, ConstantType.Nil, false, kDefaultAllocPc, 0)
-	elseif isConstant(ctx, argId) then
-		pushInlineArg(ctx, varId, kInvalidReg, ctx.constTypes[argId], ctx.constVals[argId], kDefaultAllocPc, 0)
-	else
-		local leId = getExprLocal(ctx, argId)
-		local reLocalId = if leId ~= 0 then ctx.nodes[leId]["local"] else 0
-		local reg = if leId ~= 0 then getExprLocalReg(ctx, leId) else -1
-		local varWritten = ctx.vars.written
-		if reg >= 0 and (reLocalId == 0 or not varWritten[reLocalId]) then
-			local initId = if reLocalId ~= 0 and ctx.vars.owner[reLocalId] ~= nil then ctx.vars.init[reLocalId] else 0
-			pushInlineArg(ctx, varId, reg, ConstantType.Unknown, nil, kDefaultAllocPc, initId)
-		elseif canUseParameterTarget and not isRegisterUsedInCallArguments(ctx, exprId, argId, i, target) then
-			compileExprTemp(ctx, argId, target)
-			pushInlineArg(ctx, varId, target, ConstantType.Unknown, nil, kDefaultAllocPc, 0)
-		else
-			local temp = allocReg(ctx, argId, 1)
-			local allocpc = ctx.bytecode.insnCount
-			temp = compileExprAutoTemp(ctx, argId, temp, target)
-			pushInlineArg(ctx, varId, temp, ConstantType.Unknown, nil, allocpc, argId)
-		end
-	end
-end
-
-@native
-local function prepareInlinedCallArgs(
-	ctx: CompilerCtx,
-	exprId: number,
-	funcArgFirst: number,
-	funcArgCount: number,
-	callArgFirst: number,
-	callArgCount: number,
-	target: number,
+local function prepArgs(
+	ctx: Ctx,
+	eid: number,
+	faf: number,
+	fac: number,
+	caf: number,
+	cac: number,
+	tgt: number,
 	fi: any,
-	noTargetMoveElision: boolean
+	noElide: boolean
 ): (number, number)
-	local argStart = ctx.inlineArgTop
-	local listValues = ctx.listValues
-	local varWritten = ctx.vars.written
-	local retIsParam = fi.returnKind == ReturnKind.Parameter and not noTargetMoveElision
-	local retLocal = fi.returnLocal
-
-	for i = 0, funcArgCount - 1 do
-		local varId = listValues[funcArgFirst + i]
-		local argId = if i < callArgCount then listValues[callArgFirst + i] else 0
-		local canUseParameterTarget = retIsParam and retLocal == varId
-
-		if i + 1 == callArgCount and funcArgCount > callArgCount and isExprMultRet(ctx, argId) then
-			local tail = (funcArgCount - callArgCount) + 1
-			local temp = allocReg(ctx, argId, tail)
-			local allocpc = ctx.bytecode.insnCount
-			local ak = ctx.kinds[argId]
+	local argStart, lv, vw = ctx.inlineArgTop, ctx.listValues, ctx.vars.written
+	local retIsP, retLoc = fi.returnKind == 2 and not noElide, fi.returnLocal
+	for i = 0, fac - 1 do
+		local vid, aid = lv[faf + i], if i < cac then lv[caf + i] else 0
+		local canT = retIsP and retLoc == vid
+		if i + 1 == cac and fac > cac and isExprMultRet(ctx, aid) then
+			local tail, ak = (fac - cac) + 1, ctx.kinds[aid]
+			local temp, apc = allocReg(ctx, aid, tail), ctx.bytecode.insnCount
 			if ak == K.AstExprCall then
-				compileExprCall(ctx, argId, temp, tail, true)
+				compileExprCall(ctx, aid, temp, tail, true)
 			elseif ak == K.AstExprVarargs then
-				compileExprVarargs(ctx, argId, temp, tail)
+				compileExprVarargs(ctx, aid, temp, tail)
 			else
 				error("Unexpected expression type")
 			end
-			for j = i, funcArgCount - 1 do
-				pushInlineArg(ctx, listValues[funcArgFirst + j], temp + (j - i), ConstantType.Unknown, nil, allocpc, 0)
+			for j = i, fac - 1 do
+				pushArg(ctx, lv[faf + j], temp + (j - i), CT.Unknown, nil, apc, 0)
 			end
 			break
-		elseif varWritten[varId] then
-			bindInlinedWrittenArg(ctx, exprId, varId, argId, i, target, canUseParameterTarget)
+		elseif vw[vid] then
+			local useT = canT and not isRegUsedInArgs(ctx, eid, aid, i, tgt)
+			local temp = if useT then tgt else allocReg(ctx, if aid ~= 0 then aid else eid, 1)
+			local apc = if useT then kDefaultAllocPc else ctx.bytecode.insnCount
+			if aid ~= 0 then
+				compileExpr(ctx, aid, temp, true)
+			else
+				ctx.bytecode:emitABC(OP.LOP_LOADNIL, temp, 0, 0)
+			end
+			pushArg(ctx, vid, temp, CT.Unknown, nil, apc, 0)
+		elseif aid == 0 then
+			pushArg(ctx, vid, kInvalidReg, CT.Nil, false, kDefaultAllocPc, 0)
+		elseif isConstant(ctx, aid) then
+			pushArg(ctx, vid, kInvalidReg, ctx.constTypes[aid], ctx.constVals[aid], kDefaultAllocPc, 0)
 		else
-			bindInlinedUnwrittenArg(ctx, exprId, varId, argId, i, target, canUseParameterTarget)
+			local leId = D.getExprLocal(ctx, aid)
+			local reLid = if leId ~= 0 then ctx.nodes[leId]["local"] else 0
+			local reg = if leId ~= 0 then D.getExprLocalReg(ctx, leId) else -1
+			if reg >= 0 and (reLid == 0 or not vw[reLid]) then
+				local init = if reLid ~= 0 and ctx.vars.owner[reLid] ~= nil then ctx.vars.init[reLid] else 0
+				pushArg(ctx, vid, reg, CT.Unknown, nil, kDefaultAllocPc, init)
+			elseif canT and not isRegUsedInArgs(ctx, eid, aid, i, tgt) then
+				compileExpr(ctx, aid, tgt, true)
+				pushArg(ctx, vid, tgt, CT.Unknown, nil, kDefaultAllocPc, 0)
+			else
+				local temp, apc = allocReg(ctx, aid, 1), ctx.bytecode.insnCount
+				pushArg(ctx, vid, compileExprAutoTemp(ctx, aid, temp, tgt), CT.Unknown, nil, apc, aid)
+			end
 		end
 	end
-
-	for i = funcArgCount, callArgCount - 1 do
-		compileExprSide(ctx, listValues[callArgFirst + i])
+	for i = fac, cac - 1 do
+		compileExprSide(ctx, lv[caf + i])
 	end
 	return argStart, ctx.inlineArgTop
 end
-
-@native
-local function canResolveBuiltinInitRec(ctx: CompilerCtx, initId: number, visited: { [number]: boolean }): boolean
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local varWritten = ctx.vars.written
-	local varInit = ctx.vars.init
-	local curId = initId
-	while curId ~= 0 do
-		if visited[curId] then
-			return false
-		end
-		visited[curId] = true
-		local k = kinds[curId]
-		if k == nil then
-			return false
-		end
+local function canResolveBiInit(ctx: Ctx, cur: number, vis: { [number]: boolean }): boolean
+	local nodes, kinds, vw, vi = ctx.nodes, ctx.kinds, ctx.vars.written, ctx.vars.init
+	while cur ~= 0 and not vis[cur] do
+		vis[cur] = true
+		local k = kinds[cur]
 		if k == K.AstExprLocal then
-			local lid = nodes[curId]["local"]
-			if not varWritten[lid] then
-				local nextInit = varInit[lid]
-				if nextInit and nextInit ~= 0 then
-					curId = nextInit
-					continue
-				end
+			local lid = nodes[cur]["local"]
+			local ni = if not vw[lid] then vi[lid] else nil
+			if ni and ni ~= 0 then
+				cur = ni
+				continue
 			end
-			return false
 		elseif k == K.AstExprGlobal then
 			return true
 		elseif k == K.AstExprIndexName then
-			curId = nodes[curId].expr
+			cur = nodes[cur].expr
 			continue
-		elseif k == K.AstExprBinary then
-			local node = nodes[curId]
-			if node.op == "Or" then
-				return canResolveBuiltinInitRec(ctx, node.left, visited)
-					or canResolveBuiltinInitRec(ctx, node.right, visited)
-			end
+		elseif k == K.AstExprBinary and nodes[cur].op == "Or" then
+			return canResolveBiInit(ctx, nodes[cur].left, vis) or canResolveBiInit(ctx, nodes[cur].right, vis)
 		end
 		return false
 	end
 	return false
 end
 
-@native
-local function canResolveBuiltinInit(ctx: CompilerCtx, initId: number): boolean
-	local visited = ctx.builtinInitVisited
-	if next(visited) ~= nil then
-		table.clear(visited)
-	end
-	return canResolveBuiltinInitRec(ctx, initId, visited)
-end
-
-@native
-local function setupInlinedCallFrame(
-	ctx: CompilerCtx,
-	funcId: number,
-	func: any,
-	fi: any,
-	argStart: number,
-	argEnd: number,
-	oldLocals: number,
-	target: number,
-	targetCount: number,
-	resultLocal: number,
-	alreadyFolded: boolean,
-	foldedExprTop: number,
-	foldedLocalTop: number
+local function compileInlinedCall(
+	ctx: Ctx,
+	eid: number,
+	fid: number,
+	tgt: number,
+	tc: number,
+	mr: boolean,
+	folded: boolean,
+	fET: number,
+	fLT: number
 )
-	local checkBuiltins = ctx.funcHasCalls[funcId] == true
-	local hasBuiltinInitArg = false
-	local hasConstArg = false
-	local addedVarInit = false
-	local argLocalIds = ctx.inlineArgLocalIds
-	local argRegs = ctx.inlineArgRegs
-	local argAllocPcs = ctx.inlineArgAllocPcs
-	local argInits = ctx.inlineArgInits
-	local argTypes = ctx.inlineArgTypes
-	local argVals = ctx.inlineArgVals
-	local varOwner = ctx.vars.owner
-	local varInit = ctx.vars.init
-	local locstantTypes = ctx.locstantTypes
-	local locstantVals = ctx.locstantVals
-
-	for idx = argStart + 1, argEnd do
-		local ctype = argTypes[idx]
-		local localId = argLocalIds[idx]
-		if ctype == ConstantType.Unknown then
-			pushLocal(ctx, localId, argRegs[idx], argAllocPcs[idx])
-			local argInit = argInits[idx]
-			if argInit ~= 0 then
-				if varOwner[localId] ~= nil then
-					varInit[localId] = argInit
-					addedVarInit = true
+	local oldTop, oldLocals, bc, fl = ctx.regTop, #ctx.localStack, ctx.bytecode, ctx.flags
+	assert(not mr, "inlined call cannot be multRet")
+	local expr, func, fi = ctx.nodes[eid], ctx.nodes[fid], assert(ctx.functions[fid], "missing function info")
+	local faf, fac = listSpan(ctx, func.args)
+	local caf, cac = listSpan(ctx, expr.args)
+	local origTgt = tgt
+	if fl.LuauCompileCapturedCallTarget then
+		for i = 0, tc - 1 do
+			if ctx.regCaptured[tgt + i] then
+				tgt = allocReg(ctx, eid, tc)
+				break
+			end
+		end
+	end
+	local noElide = fi.returnLocalCaptured or tc == 0 or ctx.regCaptured[tgt]
+	local argS, argE = prepArgs(ctx, eid, faf, fac, caf, cac, tgt, fi, noElide)
+	local chkBi, hasBiArg, hasC, addedInit = ctx.funcHasCalls[fid] == true, false, false, false
+	local vo, vi, lt, lvals = ctx.vars.owner, ctx.vars.init, ctx.locstantTypes, ctx.locstantVals
+	for idx = argS + 1, argE do
+		local ctype, lid = ctx.inlineArgTypes[idx], ctx.inlineArgLocalIds[idx]
+		if ctype == CT.Unknown then
+			pushLocal(ctx, lid, ctx.inlineArgRegs[idx], ctx.inlineArgAllocPcs[idx])
+			local ai = ctx.inlineArgInits[idx]
+			if ai ~= 0 then
+				if vo[lid] ~= nil then
+					vi[lid], addedInit = ai, true
 				end
-				if checkBuiltins and not hasBuiltinInitArg and canResolveBuiltinInit(ctx, argInit) then
-					hasBuiltinInitArg = true
+				if chkBi and not hasBiArg then
+					table.clear(ctx.builtinInitVisited)
+					hasBiArg = canResolveBiInit(ctx, ai, ctx.builtinInitVisited)
 				end
 			end
 		else
-			locstantTypes[localId] = ctype
-			locstantVals[localId] = argVals[idx]
-			hasConstArg = true
+			lt[lid], lvals[lid], hasC = ctype, ctx.inlineArgVals[idx], true
 		end
 	end
-	ctx.inlineArgTop = argStart
-
-	local oldBuiltinTop = ctx.inlineBuiltinTop
-	local addedNewBuiltin = false
-	if hasBuiltinInitArg then
+	ctx.inlineArgTop = argS
+	local oldBiTop, addedBi = ctx.inlineBuiltinTop, false
+	if hasBiArg then
 		table.clear(ctx.inlineBuiltins)
-		CompilerBuiltins.analyzeBuiltins(
-			ctx.inlineBuiltins,
-			ctx.globals,
-			ctx.vars,
-			ctx.opts,
-			func.body,
-			ctx.arena,
-			ctx.flags
-		)
-
+		CompilerBuiltins.analyzeBuiltins(ctx.inlineBuiltins, ctx.globals, ctx.vars, ctx.opts, func.body, ctx.arena, fl)
 		if next(ctx.inlineBuiltins) ~= nil then
-			local builtinsMap = ctx.builtins
-			local keys = ctx.inlineBuiltinKeys
-			local oldVals = ctx.inlineBuiltinOldVals
-			local bTop = oldBuiltinTop
-			for callExprId, bfid in ctx.inlineBuiltins do
-				local oldBuiltin = builtinsMap[callExprId] or Builtins.LBF_NONE
-				if bfid ~= oldBuiltin then
+			local bMap, keys, ov, bTop = ctx.builtins, ctx.inlineBuiltinKeys, ctx.inlineBuiltinOldVals, oldBiTop
+			for cid, bfid in ctx.inlineBuiltins do
+				local oldB = bMap[cid] or Builtins.LBF_NONE
+				if bfid ~= oldB then
 					bTop += 1
-					keys[bTop] = callExprId
-					oldVals[bTop] = oldBuiltin
-					builtinsMap[callExprId] = bfid
-					addedNewBuiltin = true
+					keys[bTop], ov[bTop], bMap[cid], addedBi = cid, oldB, bfid, true
 				end
 			end
 			ctx.inlineBuiltinTop = bTop
 			table.clear(ctx.inlineBuiltins)
 		end
 	end
-
-	local oldExprChangeTop = if alreadyFolded then foldedExprTop else ctx.exprChanges.top
-	local oldLocalChangeTop = if alreadyFolded then foldedLocalTop else ctx.localChanges.top
-
-	local framePool = ctx.inlineFramePool
-	local poolLen = #framePool
-	local frame: any
-	if poolLen > 0 then
-		frame = framePool[poolLen]
-		framePool[poolLen] = nil
-		frame.func = funcId
-		frame.oldLocals = oldLocals
-		frame.target = target
-		frame.targetCount = targetCount
-		frame.resultLocal = resultLocal
-		frame.returnJumps = acquireJumpList(ctx)
-		frame.oldBuiltinTop = oldBuiltinTop
-		frame.oldExprChangeTop = oldExprChangeTop
-		frame.oldLocalChangeTop = oldLocalChangeTop
-	else
-		frame = {
-			func = funcId,
-			oldLocals = oldLocals,
-			target = target,
-			targetCount = targetCount,
-			resultLocal = resultLocal,
-			returnJumps = acquireJumpList(ctx),
-			oldBuiltinTop = oldBuiltinTop,
-			oldExprChangeTop = oldExprChangeTop,
-			oldLocalChangeTop = oldLocalChangeTop,
-		}
-	end
-	local inlineFrames = ctx.inlineFrames
-	inlineFrames[#inlineFrames + 1] = frame
-
-	local needFold = if alreadyFolded
-		then (addedNewBuiltin or addedVarInit)
-		else (
-			hasConstArg
-			or addedNewBuiltin
-			or ctx.funcReadTableLocal[funcId]
-			or (#fi.upvals > 0 and (#inlineFrames > 1 or ctx.trialDepth > 0))
-		)
+	local fPool, frames = ctx.inlineFramePool, ctx.inlineFrames
+	local frame: any = table.remove(fPool) or {}
+	frame.func, frame.oldLocals, frame.target, frame.targetCount = fid, oldLocals, tgt, tc
+	frame.resultLocal = if fi.returnKind == 3 and not noElide then fi.returnLocal else 0
+	frame.returnJumps, frame.oldBuiltinTop = popPool(ctx.jumpListPool), oldBiTop
+	frame.oldExprChangeTop = if folded then fET else ctx.exprChanges.top
+	frame.oldLocalChangeTop = if folded then fLT else ctx.localChanges.top
+	frames[#frames + 1] = frame
+	local upvInl = #fi.upvals > 0 and (#frames > 1 or ctx.trialDepth > 0)
+	local needFold = if folded
+		then (addedBi or addedInit)
+		else (hasC or addedBi or ctx.funcReadTableLocal[fid] or upvInl)
 	if needFold then
-		CompilerFolding.foldConstants(
-			ctx.arena,
-			ctx.constTypes,
-			ctx.constVals,
-			ctx.vars,
-			locstantTypes,
-			locstantVals,
-			ctx.builtinsFold,
-			ctx.builtinsFoldLibraryK,
-			ctx.vectorPrecision == 1,
-			ctx.opts.libraryMemberConstantCb,
-			func.body,
-			ctx.tableConstants,
-			ctx.flags,
-			ctx.exprChanges,
-			ctx.localChanges
-		)
+		CompilerFolding.foldConstants(ctx, func.body, ctx.exprChanges, ctx.localChanges, nil)
 	end
-end
-
-@native
-local function teardownInlinedCallFrame(
-	ctx: CompilerCtx,
-	exprId: number,
-	funcArgFirst: number,
-	funcArgCount: number,
-	oldLocals: number
-)
-	popLocals(ctx, oldLocals)
-
-	local returnLabel = ctx.bytecode:emitLabel()
-	local inlineFrames = ctx.inlineFrames
-	local frameCount = #inlineFrames
-	local currFrame = inlineFrames[frameCount]
-	patchJumps(ctx, exprId, currFrame.returnJumps, returnLabel)
-	inlineFrames[frameCount] = nil
-
-	local oldBuiltinTop = currFrame.oldBuiltinTop
-	local oldExprChangeTop = currFrame.oldExprChangeTop
-	local oldLocalChangeTop = currFrame.oldLocalChangeTop
-	releaseJumpList(ctx, currFrame.returnJumps)
-	currFrame.returnJumps = EMPTY_JUMP_LIST
-	local framePool = ctx.inlineFramePool
-	framePool[#framePool + 1] = currFrame
-
-	local listValues = ctx.listValues
-	local locstantTypes = ctx.locstantTypes
-	local locstantVals = ctx.locstantVals
-	local varOwner = ctx.vars.owner
-	local varInit = ctx.vars.init
-	for i = 0, funcArgCount - 1 do
-		local localId = listValues[funcArgFirst + i]
-		if locstantTypes[localId] ~= nil then
-			locstantTypes[localId] = ConstantType.Unknown
-			locstantVals[localId] = nil
-		end
-		if varOwner[localId] ~= nil then
-			varInit[localId] = 0
-		end
-	end
-
-	if ctx.inlineBuiltinTop > oldBuiltinTop then
-		local builtinsMap = ctx.builtins
-		local keys = ctx.inlineBuiltinKeys
-		local oldVals = ctx.inlineBuiltinOldVals
-		for i = ctx.inlineBuiltinTop, oldBuiltinTop + 1, -1 do
-			builtinsMap[keys[i]] = oldVals[i]
-		end
-		ctx.inlineBuiltinTop = oldBuiltinTop
-	end
-
-	if ctx.exprChanges.top > oldExprChangeTop then
-		CompilerFolding.undoChanges(ctx.constTypes, ctx.constVals, ctx.exprChanges, oldExprChangeTop)
-	end
-	if ctx.localChanges.top > oldLocalChangeTop then
-		CompilerFolding.undoChanges(locstantTypes, locstantVals, ctx.localChanges, oldLocalChangeTop, ctx.vars)
-	end
-end
-
-@native
-local function compileInlinedCall(
-	ctx: CompilerCtx,
-	exprId: number,
-	funcId: number,
-	target: number,
-	targetCount: number,
-	multRet: boolean,
-	alreadyFolded: boolean,
-	foldedExprTop: number,
-	foldedLocalTop: number
-)
-	local oldTop = ctx.regTop
-	assert(not multRet, "inlined call cannot be multRet")
-	local oldLocals = #ctx.localStack
-
-	local expr = ctx.nodes[exprId]
-	local func = ctx.nodes[funcId]
-	local funcArgFirst = if func.args ~= 0 then ctx.listFirsts[func.args] else 0
-	local funcArgCount = if func.args ~= 0 then ctx.listCounts[func.args] else 0
-	local callArgFirst = if expr.args ~= 0 then ctx.listFirsts[expr.args] else 0
-	local callArgCount = if expr.args ~= 0 then ctx.listCounts[expr.args] else 0
-
-	local fi = ctx.functions[funcId]
-	assert(fi, "missing function info")
-
-	local originalTarget = target
-	if ctx.flags.LuauCompileCapturedCallTarget then
-		for i = 0, targetCount - 1 do
-			if ctx.regCaptured[target + i] then
-				target = allocReg(ctx, exprId, targetCount)
-				break
+	local term, callerCls = false, ctx.currClasses
+	ctx.currClasses = if ctx.flagDebugClasses and ctx.enclosingClasses[fid]
+		then ctx.enclosingClasses[fid]
+		else callerCls
+	local bf, bcCount = listSpan(ctx, ctx.nodes[func.body].body)
+	local lv, kinds, po, pb, plc, pmf = ctx.listValues, ctx.kinds, D.enterBlockLive(ctx, func.body)
+	for i = 0, bcCount - 1 do
+		local sid = lv[bf + i]
+		popStatLocals(ctx, sid)
+		compileStat(ctx, sid)
+		if TERM_K[kinds[sid]] and CompilerFolding.alwaysTerminates(ctx.arena, ctx.constTypes, ctx.constVals, sid) then
+			term = true
+			local rj = frame.returnJumps
+			if #rj > 0 and rj[#rj] == bc:emitLabel() - 1 then
+				bc:undoEmit(OP.LOP_JUMP)
+				rj[#rj] = nil
 			end
+			break
 		end
 	end
-
-	local noTargetMoveElision = fi.returnLocalCaptured or targetCount == 0 or ctx.regCaptured[target]
-
-	local argStart, argEnd = prepareInlinedCallArgs(
-		ctx,
-		exprId,
-		funcArgFirst,
-		funcArgCount,
-		callArgFirst,
-		callArgCount,
-		target,
-		fi,
-		noTargetMoveElision
-	)
-
-	local resultLocal: number = if fi.returnKind == ReturnKind.Local and not noTargetMoveElision
-		then fi.returnLocal
-		else 0
-
-	setupInlinedCallFrame(
-		ctx,
-		funcId,
-		func,
-		fi,
-		argStart,
-		argEnd,
-		oldLocals,
-		target,
-		targetCount,
-		resultLocal,
-		alreadyFolded,
-		foldedExprTop,
-		foldedLocalTop
-	)
-
-	local terminatesEarly = false
-	local callerClasses = ctx.currClasses
-	if ctx.flagDebugClasses then
-		local calleeClasses = ctx.enclosingClasses[funcId]
-		if calleeClasses then
-			ctx.currClasses = calleeClasses
-		end
-	end
-
-	local bodyNode = ctx.nodes[func.body]
-	local bodyFirst = if bodyNode.body ~= 0 then ctx.listFirsts[bodyNode.body] else 0
-	local bodyCount = if bodyNode.body ~= 0 then ctx.listCounts[bodyNode.body] else 0
-	local listValues = ctx.listValues
-
-	local prevOwner, prevBase, prevLiveCount, prevMinFinish = enterBlockLive(ctx, func.body)
-	local kinds = ctx.kinds
-	for i = 0, bodyCount - 1 do
-		local statId = listValues[bodyFirst + i]
-		popStatLocals(ctx, statId)
-		compileStat(ctx, statId)
-		local sk = kinds[statId]
-		if sk ~= nil then
-			if
-				sk == K.AstStatReturn
-				or sk == K.AstStatBreak
-				or sk == K.AstStatContinue
-				or (
-					(sk == K.AstStatBlock or sk == K.AstStatIf)
-					and CompilerFolding.alwaysTerminates(ctx.arena, ctx.constTypes, ctx.constVals, statId)
-				)
-			then
-				terminatesEarly = true
-				local currFrame = ctx.inlineFrames[#ctx.inlineFrames]
-				local rj = currFrame.returnJumps
-				if #rj > 0 and rj[#rj] == ctx.bytecode:emitLabel() - 1 then
-					ctx.bytecode:undoEmit(Opcodes.LOP_JUMP)
-					rj[#rj] = nil
-				end
-				break
-			end
-		end
-	end
-	leaveBlockLive(ctx, prevOwner, prevBase, prevLiveCount, prevMinFinish)
-
-	ctx.currClasses = callerClasses
-
-	if not terminatesEarly then
-		for i = 0, targetCount - 1 do
-			ctx.bytecode:emitABC(Opcodes.LOP_LOADNIL, target + i, 0, 0)
+	D.leaveBlockLive(ctx, po, pb, plc, pmf)
+	ctx.currClasses = callerCls
+	if not term then
+		for i = 0, tc - 1 do
+			bc:emitABC(OP.LOP_LOADNIL, tgt + i, 0, 0)
 		end
 		closeLocals(ctx, oldLocals)
 	end
-
-	teardownInlinedCallFrame(ctx, exprId, funcArgFirst, funcArgCount, oldLocals)
-
-	if ctx.flags.LuauCompileCapturedCallTarget and target ~= originalTarget then
-		for i = 0, targetCount - 1 do
-			ctx.bytecode:emitABC(Opcodes.LOP_MOVE, originalTarget + i, target + i, 0)
+	popLocals(ctx, oldLocals)
+	patchJumps(ctx, eid, frame.returnJumps, bc:emitLabel())
+	frames[#frames] = nil
+	pushPool(ctx.jumpListPool, frame.returnJumps)
+	frame.returnJumps = EMPTY_JUMP_LIST
+	fPool[#fPool + 1] = frame
+	if ctx.inlineBuiltinTop > frame.oldBuiltinTop then
+		local bMap, keys, ov = ctx.builtins, ctx.inlineBuiltinKeys, ctx.inlineBuiltinOldVals
+		for i = ctx.inlineBuiltinTop, frame.oldBuiltinTop + 1, -1 do
+			bMap[keys[i]] = ov[i]
+		end
+		ctx.inlineBuiltinTop = frame.oldBuiltinTop
+	end
+	undoFold(ctx, faf, fac, true, frame.oldExprChangeTop, frame.oldLocalChangeTop)
+	if fl.LuauCompileCapturedCallTarget and tgt ~= origTgt then
+		for i = 0, tc - 1 do
+			bc:emitABC(OP.LOP_MOVE, origTgt + i, tgt + i, 0)
 		end
 	end
-
 	ctx.regTop = oldTop
 end
-
-@native
-local function computeInlineProfit(
-	ctx: CompilerCtx,
-	exprId: number,
-	funcId: number,
-	fi: any,
-	thresholdMaxBoost: number,
-	keepFold: boolean
-): (number, number, boolean, number, number)
-	local expr = ctx.nodes[exprId]
-	local func = ctx.nodes[funcId]
-	local funcArgCount = if func.args ~= 0 then ctx.listCounts[func.args] else 0
-	local callArgFirst = if expr.args ~= 0 then ctx.listFirsts[expr.args] else 0
-	local callArgCount = if expr.args ~= 0 then ctx.listCounts[expr.args] else 0
-	local listValues = ctx.listValues
-
-	local varc = ctx.inlineVarc
-	local hasConstant = false
-	local limit = math.min(funcArgCount, callArgCount, 8)
-	for i = 0, limit - 1 do
-		if isConstant(ctx, listValues[callArgFirst + i]) then
-			if not hasConstant then
-				for idx = 1, 8 do
-					varc[idx] = false
-				end
-				hasConstant = true
-			end
-			varc[i + 1] = true
-		end
-	end
-
-	if callArgCount ~= 0 and not isExprMultRet(ctx, listValues[callArgFirst + callArgCount - 1]) then
-		for i = callArgCount, math.min(funcArgCount, 8) - 1 do
-			if not hasConstant then
-				for idx = 1, 8 do
-					varc[idx] = false
-				end
-				hasConstant = true
-			end
-			varc[i + 1] = true
-		end
-	end
-
-	local inlinedCost: number
-	local folded = false
-	local foldedExprTop = 0
-	local foldedLocalTop = 0
-	if hasConstant then
-		local callCostLo, callCostHi
-		callCostLo, callCostHi, folded, foldedExprTop, foldedLocalTop =
-			costModelInlinedCall(ctx, exprId, funcId, fi, keepFold)
-		inlinedCost = CompilerTypes.computeCost(callCostLo, callCostHi, varc, math.min(funcArgCount, 8))
-	else
-		inlinedCost = CompilerTypes.computeCost(fi.costLo, fi.costHi, nil, 0)
-	end
-	local baselineCost = CompilerTypes.computeCost(fi.costLo, fi.costHi, nil, 0) + 3
-	local inlineProfit = if inlinedCost == 0
-		then thresholdMaxBoost
-		else math.min(thresholdMaxBoost, math.floor(100 * baselineCost / inlinedCost))
-	return inlinedCost, inlineProfit, folded, foldedExprTop, foldedLocalTop
-end
-
-@native
-local function tryCompileInlinedCall(
-	ctx: CompilerCtx,
-	exprId: number,
-	funcId: number,
-	target: number,
-	targetCount: number,
-	multRet: boolean,
-	thresholdBase: number,
-	thresholdMaxBoost: number,
-	depthLimit: number
-): boolean
-	local fi = ctx.functions[funcId]
-	assert(fi, "missing function info")
-
+local function tryInline(ctx: Ctx, eid: number, fid: number, tgt: number, tc: number, mr: boolean): boolean
+	local fi, fl = assert(ctx.functions[fid], "missing function info"), ctx.flags
+	local tBase, tBoost, dLim =
+		fl.LuauCompileInlineThreshold, fl.LuauCompileInlineThresholdMaxBoost, fl.LuauCompileInlineDepth
 	if ctx.regTop > 128 or fi.stackSize > 32 then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("inlining failed: high register pressure")
-		end
+		remark(ctx, "inlining failed: high register pressure")
 		return false
-	end
-	if #ctx.inlineFrames >= depthLimit then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("inlining failed: too many inlined frames")
-		end
+	elseif #ctx.inlineFrames >= dLim then
+		remark(ctx, "inlining failed: too many inlined frames")
+		return false
+	elseif mr then
+		remark(ctx, "inlining failed: can't convert fixed returns to multret")
 		return false
 	end
 	for i = 1, #ctx.inlineFrames do
-		if ctx.inlineFrames[i].func == funcId then
-			if ctx.bytecode:needsDebugRemarks() then
-				ctx.bytecode:addDebugRemark("inlining failed: can't inline recursive calls")
-			end
+		if ctx.inlineFrames[i].func == fid then
+			remark(ctx, "inlining failed: can't inline recursive calls")
 			return false
 		end
 	end
-	if ctx.flagDebugClasses then
-		local calleeClasses = ctx.enclosingClasses[funcId]
-		if calleeClasses then
-			local callerClasses = ctx.currClasses
-			local mismatch = callerClasses == nil or #calleeClasses > #callerClasses
-			if not mismatch and callerClasses ~= nil then
-				for i = 1, #calleeClasses do
-					if calleeClasses[i] ~= callerClasses[i] then
-						mismatch = true
-						break
-					end
+	if ctx.flagDebugClasses and ctx.enclosingClasses[fid] then
+		local cc, caller = ctx.enclosingClasses[fid], ctx.currClasses
+		local mis = caller == nil or #cc > #caller
+		if not mis and caller ~= nil then
+			for i = 1, #cc do
+				if cc[i] ~= caller[i] then
+					mis = true
+					break
 				end
 			end
-			if mismatch then
-				if ctx.bytecode:needsDebugRemarks() then
-					ctx.bytecode:addDebugRemark("inlining failed: mismatched enclosing classes")
-				end
-				return false
+		end
+		if mis then
+			remark(ctx, "inlining failed: mismatched enclosing classes")
+			return false
+		end
+	end
+	local expr, func, lv = ctx.nodes[eid], ctx.nodes[fid], ctx.listValues
+	local _, fac = listSpan(ctx, func.args)
+	local caf, cac = listSpan(ctx, expr.args)
+	local varc, hasC, maxArgs = ctx.inlineVarc, false, math.min(fac, 8)
+	local function markC(idx: number)
+		if not hasC then
+			for j = 1, 8 do
+				varc[j] = false
 			end
+			hasC = true
+		end
+		varc[idx] = true
+	end
+	for i = 0, math.min(maxArgs, cac) - 1 do
+		if isConstant(ctx, lv[caf + i]) then
+			markC(i + 1)
 		end
 	end
-	if multRet then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("inlining failed: can't convert fixed returns to multret")
+	if cac ~= 0 and not isExprMultRet(ctx, lv[caf + cac - 1]) then
+		for i = cac, maxArgs - 1 do
+			markC(i + 1)
 		end
-		return false
 	end
-
-	local expr = ctx.nodes[exprId]
-	local func = ctx.nodes[funcId]
-	local keepFold = canDeferCostModelUndo(ctx, expr, func)
-	local inlinedCost, inlineProfit, folded, foldedExprTop, foldedLocalTop =
-		computeInlineProfit(ctx, exprId, funcId, fi, thresholdMaxBoost, keepFold)
-	local threshold = math.floor(thresholdBase * inlineProfit / 100)
+	local inlCost, folded, fET, fLT = 0, false, 0, 0
+	if hasC then
+		local lo, hi
+		lo, hi, folded, fET, fLT = costModelCall(ctx, eid, fid, fi, canDeferUndo(ctx, expr, func))
+		inlCost = CompilerTypes.computeCost(lo, hi, varc, maxArgs)
+	else
+		inlCost = CompilerTypes.computeCost(fi.costLo, fi.costHi, nil, 0)
+	end
+	local baseCost = CompilerTypes.computeCost(fi.costLo, fi.costHi, nil, 0) + 3
+	local profit = if inlCost == 0 then tBoost else math.min(tBoost, math.floor(100 * baseCost / inlCost))
 	local isIife = CompilerFolding.unwrapExprOfType(ctx.arena, expr.func, K.AstExprFunction) ~= 0
-	local remainingInsns = ctx.bytecode.maxInstructions - ctx.bytecode:getTotalInsnCount()
-
-	if (inlinedCost > threshold and not isIife) or inlinedCost > remainingInsns then
+	local maxLeft = ctx.bytecode.maxInstructions - ctx.bytecode:getTotalInsnCount()
+	if (inlCost > math.floor(tBase * profit / 100) and not isIife) or inlCost > maxLeft then
 		if folded then
-			undoCostModelFold(ctx, funcId, foldedExprTop, foldedLocalTop)
+			local faf2, fac2 = listSpan(ctx, func.args)
+			undoFold(ctx, faf2, fac2, false, fET, fLT)
 		end
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark(
-				string.format("inlining failed: too expensive (cost %d, profit %.2fx)", inlinedCost, inlineProfit / 100)
-			)
-		end
+		remark(ctx, "inlining failed: too expensive (cost %d, profit %.2fx)", inlCost, profit / 100)
 		return false
 	end
-
-	if ctx.bytecode:needsDebugRemarks() then
-		ctx.bytecode:addDebugRemark(
-			string.format(
-				"inlining succeeded (cost %d, profit %.2fx, depth %d)",
-				inlinedCost,
-				inlineProfit / 100,
-				#ctx.inlineFrames
-			)
-		)
-	end
-
-	compileInlinedCall(ctx, exprId, funcId, target, targetCount, multRet, folded, foldedExprTop, foldedLocalTop)
+	remark(ctx, "inlining succeeded (cost %d, profit %.2fx, depth %d)", inlCost, profit / 100, #ctx.inlineFrames)
+	compileInlinedCall(ctx, eid, fid, tgt, tc, mr, folded, fET, fLT)
 	return true
 end
-
-@native
-local function tryInlineCallExpr(
-	ctx: CompilerCtx,
-	exprId: number,
-	expr: any,
-	target: number,
-	targetCount: number,
-	isMultRet: boolean
-): boolean
+local function tryInlineCallExpr(ctx: Ctx, eid: number, expr: any, tgt: number, tc: number, isMR: boolean): boolean
 	if ctx.optimizationLevel >= 2 and not expr.self then
-		local funcId = getFunctionExpr(ctx, expr.func)
-		local fi = if funcId ~= 0 then ctx.functions[funcId] else nil
-		if
-			fi
-			and fi.canInline
-			and tryCompileInlinedCall(
-				ctx,
-				exprId,
-				funcId,
-				target,
-				targetCount,
-				isMultRet,
-				ctx.flags.LuauCompileInlineThreshold,
-				ctx.flags.LuauCompileInlineThresholdMaxBoost,
-				ctx.flags.LuauCompileInlineDepth
-			)
-		then
-			return true
-		end
-		if funcId ~= 0 and not (fi and fi.canInline) and ctx.bytecode:needsDebugRemarks() then
-			if ctx.nodes[funcId].vararg then
-				ctx.bytecode:addDebugRemark("inlining failed: function is variadic")
-			elseif not fi then
-				ctx.bytecode:addDebugRemark("inlining failed: can't inline recursive calls")
-			elseif ctx.getfenvUsed or ctx.setfenvUsed then
-				ctx.bytecode:addDebugRemark("inlining failed: module uses getfenv/setfenv")
+		local fid = getFunctionExpr(ctx, expr.func)
+		local fi = if fid ~= 0 then ctx.functions[fid] else nil
+		if fi and fi.canInline then
+			return tryInline(ctx, eid, fid, tgt, tc, isMR)
+		elseif fid ~= 0 and ctx.needsRemarks then
+			local why = if ctx.nodes[fid].vararg
+				then "function is variadic"
+				elseif not fi then "can't inline recursive calls"
+				elseif ctx.getfenvUsed or ctx.setfenvUsed then "module uses getfenv/setfenv"
+				else nil
+			if why then
+				remark(ctx, "inlining failed: " .. why)
 			end
 		end
 	end
 	return false
 end
-
-@native
-local function foldUnrolledForIteration(
-	ctx: CompilerCtx,
-	statId: number,
-	varId: number,
-	val: number,
-	recordChanges: boolean
-)
-	ctx.locstantTypes[varId] = ConstantType.Number
-	ctx.locstantVals[varId] = val
-
-	CompilerFolding.foldConstants(
-		ctx.arena,
-		ctx.constTypes,
-		ctx.constVals,
-		ctx.vars,
-		ctx.locstantTypes,
-		ctx.locstantVals,
-		ctx.builtinsFold,
-		ctx.builtinsFoldLibraryK,
-		ctx.vectorPrecision == 1,
-		ctx.opts.libraryMemberConstantCb,
-		statId,
-		ctx.tableConstants,
-		ctx.flags,
-		if recordChanges then ctx.exprChanges else nil,
-		if recordChanges then ctx.localChanges else nil
-	)
-end
-
-@native
-local function compileUnrolledFor(ctx: CompilerCtx, statId: number, tripCount: number, from: number, step: number)
-	local stat = ctx.nodes[statId]
-	local varId = stat.var
-	local oldLocals = #ctx.localStack
-	local oldJumps = ctx.loopJumpCount
-
-	local ld = ctx.loopDepth + 1
-	ctx.loopDepth = ld
-	ctx.loopLocalOffsets[ld] = oldLocals
-	ctx.loopLocalOffsetsContinue[ld] = oldLocals
-	ctx.loopContinueUsed[ld] = 0
-
-	ctx.exprChanges.top = 0
-	ctx.localChanges.top = 0
-	local inlineFrames = ctx.inlineFrames
-	for i = 1, #inlineFrames do
-		ctx.funcReadTableLocal[inlineFrames[i].func] = true
+local function tryCompileUnrolledFor(ctx: Ctx, statId: number, tBase: number, tBoost: number): boolean
+	local stat, ct, cv, bc = ctx.nodes[statId], ctx.constTypes, ctx.constVals, ctx.bytecode
+	if ct[stat.from] ~= CT.Number or ct[stat.to] ~= CT.Number or (stat.step ~= 0 and ct[stat.step] ~= CT.Number) then
+		remark(ctx, "loop unroll failed: invalid iteration count")
+		return false
 	end
-
+	local fromN, toN = cv[stat.from] :: number, cv[stat.to] :: number
+	local stepN = if stat.step ~= 0 then cv[stat.step] :: number else 1.0
+	local trips = CompilerTypes.getTripCount(fromN, toN, stepN)
+	if trips < 0 then
+		remark(ctx, "loop unroll failed: invalid iteration count")
+		return false
+	elseif trips == 0 then
+		remark(ctx, "loop unroll succeeded: empty loop")
+		return true
+	elseif trips > tBase then
+		remark(ctx, "loop unroll failed: too many iterations (%d)", trips)
+		return false
+	elseif ctx.vars.written[stat.var] then
+		remark(ctx, "loop unroll failed: mutable loop variable")
+		return false
+	end
+	local tc = if #ctx.inlineFrames == 0 and ctx.trialDepth == 0 then ctx.alwaysTermCache else nil
+	local cLo, cHi = CompilerTypes.modelCost(ctx, stat.body, 0, stat.var, tc)
+	local uCost = CompilerTypes.computeCost(cLo, cHi, SINGLE_TRUE_VARC, 1) * trips
+	local bCost = (CompilerTypes.computeCost(cLo, cHi, nil, 0) + 1) * trips
+	local profit = if uCost == 0 then tBoost else math.min(tBoost, math.floor(100 * bCost / uCost))
+	if uCost > math.floor(tBase * profit / 100) then
+		local fmt = "loop unroll failed: too expensive (iterations %d, cost %d, profit %.2fx)"
+		remark(ctx, fmt, trips, uCost, profit / 100)
+		return false
+	end
+	remark(ctx, "loop unroll succeeded (iterations %d, cost %d, profit %.2fx)", trips, uCost, profit / 100)
+	local vid, ol, oj, ld = stat.var, #ctx.localStack, ctx.loopJumpCount, ctx.loopDepth + 1
+	ctx.loopDepth, ctx.loopLocalOffsets[ld], ctx.loopLocalOffsetsContinue[ld], ctx.loopContinueUsed[ld] = ld, ol, ol, 0
+	local recFix = ctx.flags.LuauCompileConstantRecordFix == true
+	local oldET, oldLT = if recFix then ctx.exprChanges.top else 0, if recFix then ctx.localChanges.top else 0
+	if not recFix then
+		ctx.exprChanges.top, ctx.localChanges.top = 0, 0
+	end
+	for i = 1, #ctx.inlineFrames do
+		ctx.funcReadTableLocal[ctx.inlineFrames[i].func] = true
+	end
 	ctx.trialDepth += 1
-	local negZeroFlag = ctx.flags.LuauCompileLoopUnrollNegativeZero
-	local loopJumpTypes = ctx.loopJumpTypes
-	local loopJumpLabels = ctx.loopJumpLabels
-	for iv = 0, tripCount - 1 do
-		local val = if negZeroFlag and iv == 0 then from else from + iv * step
-		foldUnrolledForIteration(ctx, statId, varId, val, iv == 0)
-
-		local iterJumps = ctx.loopJumpCount
+	local negZ, ljT, ljL = ctx.flags.LuauCompileLoopUnrollNegativeZero, ctx.loopJumpTypes, ctx.loopJumpLabels
+	for iv = 0, trips - 1 do
+		ctx.locstantTypes[vid], ctx.locstantVals[vid] =
+			CT.Number, if negZ and iv == 0 then fromN else fromN + iv * stepN
+		local rec = recFix or iv == 0
+		local eCh, lCh = if rec then ctx.exprChanges else nil, if rec then ctx.localChanges else nil
+		CompilerFolding.foldConstants(ctx, statId, eCh, lCh, nil)
+		local ij = ctx.loopJumpCount
 		compileStat(ctx, stat.body)
-
-		local contLabel = ctx.bytecode:emitLabel()
-		for i = iterJumps + 1, ctx.loopJumpCount do
-			if loopJumpTypes[i] == LoopJumpType.Continue then
-				patchJump(ctx, statId, loopJumpLabels[i], contLabel)
+		local contL = bc:emitLabel()
+		for i = ij + 1, ctx.loopJumpCount do
+			if ljT[i] == 1 then
+				D.patchJump(ctx, statId, ljL[i], contL)
 			end
 		end
 	end
 	ctx.trialDepth -= 1
-
-	local endLabel = ctx.bytecode:emitLabel()
-	patchLoopJumps(ctx, statId, oldJumps, endLabel, -1)
+	D.patchLoopJumps(ctx, statId, oj, bc:emitLabel(), -1)
 	ctx.loopDepth = ld - 1
-
-	if ctx.locstantTypes[varId] ~= nil then
-		ctx.locstantTypes[varId] = ConstantType.Unknown
-		ctx.locstantVals[varId] = nil
+	if ctx.locstantTypes[vid] ~= nil then
+		ctx.locstantTypes[vid], ctx.locstantVals[vid] = CT.Unknown, nil
 	end
-
-	CompilerFolding.undoChanges(ctx.constTypes, ctx.constVals, ctx.exprChanges, 0)
-	CompilerFolding.undoChanges(ctx.locstantTypes, ctx.locstantVals, ctx.localChanges, 0, ctx.vars)
-end
-
-@native
-local function tryCompileUnrolledFor(
-	ctx: CompilerCtx,
-	statId: number,
-	thresholdBase: number,
-	thresholdMaxBoost: number
-): boolean
-	local stat = ctx.nodes[statId]
-	local constTypes = ctx.constTypes
-	local constVals = ctx.constVals
-	local fromT = constTypes[stat.from]
-	local toT = constTypes[stat.to]
-	local stepT = if stat.step ~= 0 then constTypes[stat.step] else ConstantType.Number
-
-	if fromT ~= ConstantType.Number or toT ~= ConstantType.Number or stepT ~= ConstantType.Number then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("loop unroll failed: invalid iteration count")
-		end
-		return false
-	end
-
-	local fromNum = constVals[stat.from] :: number
-	local toNum = constVals[stat.to] :: number
-	local stepNum = if stat.step ~= 0 then constVals[stat.step] :: number else 1.0
-	local tripCount = CompilerTypes.getTripCount(fromNum, toNum, stepNum)
-
-	if tripCount < 0 then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("loop unroll failed: invalid iteration count")
-		end
-		return false
-	end
-
-	if tripCount == 0 then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("loop unroll succeeded: empty loop")
-		end
-		return true
-	end
-
-	if tripCount > thresholdBase then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark(string.format("loop unroll failed: too many iterations (%d)", tripCount))
-		end
-		return false
-	end
-
-	if ctx.vars.written[stat.var] then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark("loop unroll failed: mutable loop variable")
-		end
-		return false
-	end
-
-	local termCache = if #ctx.inlineFrames == 0 and ctx.trialDepth == 0 then ctx.alwaysTermCache else nil
-	local costLo, costHi =
-		CompilerTypes.modelCostSingleVar(ctx.arena, stat.body, stat.var, ctx.builtins, constTypes, constVals, termCache)
-	local unrolledCost = CompilerTypes.computeCost(costLo, costHi, SINGLE_TRUE_VARC, 1) * tripCount
-	local baselineCost = (CompilerTypes.computeCost(costLo, costHi, nil, 0) + 1) * tripCount
-	local unrollProfit = if unrolledCost == 0
-		then thresholdMaxBoost
-		else math.min(thresholdMaxBoost, math.floor(100 * baselineCost / unrolledCost))
-
-	local threshold = math.floor(thresholdBase * unrollProfit / 100)
-	if unrolledCost > threshold then
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark(
-				string.format(
-					"loop unroll failed: too expensive (iterations %d, cost %d, profit %.2fx)",
-					tripCount,
-					unrolledCost,
-					unrollProfit / 100
-				)
-			)
-		end
-		return false
-	end
-
-	if ctx.bytecode:needsDebugRemarks() then
-		ctx.bytecode:addDebugRemark(
-			string.format(
-				"loop unroll succeeded (iterations %d, cost %d, profit %.2fx)",
-				tripCount,
-				unrolledCost,
-				unrollProfit / 100
-			)
-		)
-	end
-
-	compileUnrolledFor(ctx, statId, tripCount, fromNum, stepNum)
+	CompilerFolding.undoChanges(ct, cv, ctx.exprChanges, oldET)
+	CompilerFolding.undoChanges(ctx.locstantTypes, ctx.locstantVals, ctx.localChanges, oldLT, ctx.vars)
 	return true
 end
 

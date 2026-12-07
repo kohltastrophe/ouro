@@ -1,2274 +1,932 @@
 --!strict
--- Luau 0.748 Types and CostModel port.
+--!optimize 2
+--!native
+-- Luau 0.749 Types and CostModel port.
 -- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
 local Arena = require("./Arena")
 local BytecodeDefs = require("./BytecodeDefs")
 local CompilerBuiltins = require("./CompilerBuiltins")
 local CompilerFolding = require("./CompilerFolding")
 
-local K = Arena.Kinds
-local Types = BytecodeDefs.Types
-local Builtins = BytecodeDefs.Builtins
-local ConstantType = CompilerBuiltins.ConstantType
-local GlobalState = CompilerBuiltins.GlobalState
-
--- Compile-time integer constants so Luau -O2 folds AST kind/type checks into immediate JUMPXEQKN.
-local K_AstExprGroup = 2
-local K_AstExprConstantNil = 3
-local K_AstExprConstantBool = 4
-local K_AstExprConstantNumber = 5
-local K_AstExprConstantString = 6
-local K_AstExprLocal = 7
-local K_AstExprGlobal = 8
-local K_AstExprVarargs = 9
-local K_AstExprCall = 10
-local K_AstExprIndexName = 11
-local K_AstExprIndexExpr = 12
-local K_AstExprFunction = 13
-local K_AstExprTable = 14
-local K_AstExprUnary = 15
-local K_AstExprBinary = 16
-local K_AstExprTypeAssertion = 17
-local K_AstExprIfElse = 18
-local K_AstExprInterpString = 19
-local K_AstExprError = 20
-local K_AstExprInstantiate = 21
-local K_AstStatBlock = 22
-local K_AstStatIf = 23
-local K_AstStatWhile = 24
-local K_AstStatRepeat = 25
-local K_AstStatBreak = 26
-local K_AstStatContinue = 27
-local K_AstStatReturn = 28
-local K_AstStatExpr = 29
-local K_AstStatLocal = 30
-local K_AstStatFor = 31
-local K_AstStatForIn = 32
-local K_AstStatAssign = 33
-local K_AstStatCompoundAssign = 34
-local K_AstStatFunction = 35
-local K_AstStatLocalFunction = 36
-local K_AstStatTypeAlias = 37
-local K_AstStatTypeFunction = 38
-local K_AstStatDeclareGlobal = 39
-local K_AstStatDeclareFunction = 40
-local K_AstStatDeclareExternType = 41
-local K_AstStatClass = 42
-local K_AstTypePackExplicit = 57
-local K_AstClassMethod = 65
-
-local TY_BOOLEAN = 1
-local TY_NUMBER = 2
-local TY_STRING = 3
-local TY_VECTOR = 8
-local TY_ANY = 15
-local CT_Unknown = 0
-local CT_Nil = 1
-local CT_Boolean = 2
-local CT_Number = 3
-local LBF_NONE = 0
-
-assert(
-	K_AstExprGroup == K.AstExprGroup
-		and K_AstExprInstantiate == K.AstExprInstantiate
-		and K_AstStatBlock == K.AstStatBlock
-		and K_AstStatClass == K.AstStatClass
-		and K_AstTypePackExplicit == K.AstTypePackExplicit
-		and K_AstClassMethod == K.AstClassMethod
-		and TY_VECTOR == Types.LBC_TYPE_VECTOR
-		and TY_ANY == Types.LBC_TYPE_ANY
-		and CT_Number == ConstantType.Number
-		and LBF_NONE == Builtins.LBF_NONE,
-	"CompilerTypes constant mismatch"
-)
-
-export type Constant = CompilerBuiltins.Constant
-
--- Synthetic node IDs representing BuiltinAstTypes (never match AstStatTypeAlias by symbol ID).
-local BUILTIN_BOOLEAN = -1
-local BUILTIN_NUMBER = -2
-local BUILTIN_STRING = -4
-local BUILTIN_VECTOR = -5
-
-local BUILTIN_BYTECODE_TYPES: { number } = table.freeze({
-	Types.LBC_TYPE_BOOLEAN,
-	Types.LBC_TYPE_NUMBER,
-	Types.LBC_TYPE_ANY,
-	Types.LBC_TYPE_STRING,
-	Types.LBC_TYPE_VECTOR,
-})
-
-local PRIMITIVE_TYPES: { [string]: number } = table.freeze({
-	["nil"] = Types.LBC_TYPE_NIL,
-	["boolean"] = Types.LBC_TYPE_BOOLEAN,
-	["number"] = Types.LBC_TYPE_NUMBER,
-	["string"] = Types.LBC_TYPE_STRING,
-	["thread"] = Types.LBC_TYPE_THREAD,
-	["buffer"] = Types.LBC_TYPE_BUFFER,
-	["vector"] = Types.LBC_TYPE_VECTOR,
-	["any"] = Types.LBC_TYPE_ANY,
-	["unknown"] = Types.LBC_TYPE_ANY,
-} :: { [string]: number })
-
-local BINARY_COMPARISON_OPS: { [string]: boolean } = table.freeze({
-	["CompareNe"] = true,
-	["CompareEq"] = true,
-	["CompareLt"] = true,
-	["CompareLe"] = true,
-	["CompareGt"] = true,
-	["CompareGe"] = true,
-} :: { [string]: boolean })
-
-local BUILTIN_RETURN_TYPES: { [number]: number } = table.freeze({
-	[Builtins.LBF_MATH_ABS] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_ACOS] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_ASIN] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_ATAN2] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_ATAN] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_CEIL] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_COSH] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_COS] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_DEG] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_EXP] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_FLOOR] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_FMOD] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_FREXP] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_LDEXP] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_LOG10] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_LOG] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_MAX] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_MIN] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_MODF] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_POW] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_RAD] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_SINH] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_SIN] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_SQRT] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_TANH] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_TAN] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_ARSHIFT] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_BAND] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_BNOT] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_BOR] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_BXOR] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_BTEST] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_EXTRACT] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_LROTATE] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_LSHIFT] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_REPLACE] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_RROTATE] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_RSHIFT] = BUILTIN_NUMBER,
-	[Builtins.LBF_STRING_BYTE] = BUILTIN_NUMBER,
-	[Builtins.LBF_STRING_LEN] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_CLAMP] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_SIGN] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_ROUND] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_COUNTLZ] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_COUNTRZ] = BUILTIN_NUMBER,
-	[Builtins.LBF_RAWLEN] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_EXTRACTK] = BUILTIN_NUMBER,
-	[Builtins.LBF_TONUMBER] = BUILTIN_NUMBER,
-	[Builtins.LBF_BIT32_BYTESWAP] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READI8] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READU8] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READI16] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READU16] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READI32] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READU32] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READF32] = BUILTIN_NUMBER,
-	[Builtins.LBF_BUFFER_READF64] = BUILTIN_NUMBER,
-	[Builtins.LBF_VECTOR_MAGNITUDE] = BUILTIN_NUMBER,
-	[Builtins.LBF_VECTOR_DOT] = BUILTIN_NUMBER,
-	[Builtins.LBF_MATH_LERP] = BUILTIN_NUMBER,
-
-	[Builtins.LBF_TYPE] = BUILTIN_STRING,
-	[Builtins.LBF_STRING_CHAR] = BUILTIN_STRING,
-	[Builtins.LBF_TYPEOF] = BUILTIN_STRING,
-	[Builtins.LBF_STRING_SUB] = BUILTIN_STRING,
-	[Builtins.LBF_TOSTRING] = BUILTIN_STRING,
-
-	[Builtins.LBF_MATH_ISNAN] = BUILTIN_BOOLEAN,
-	[Builtins.LBF_MATH_ISINF] = BUILTIN_BOOLEAN,
-	[Builtins.LBF_MATH_ISFINITE] = BUILTIN_BOOLEAN,
-	[Builtins.LBF_RAWEQUAL] = BUILTIN_BOOLEAN,
-
-	[Builtins.LBF_VECTOR] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_NORMALIZE] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_CROSS] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_FLOOR] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_CEIL] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_ABS] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_SIGN] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_CLAMP] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_MIN] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_MAX] = BUILTIN_VECTOR,
-	[Builtins.LBF_VECTOR_LERP] = BUILTIN_VECTOR,
-	[Builtins.LBF_BUFFER_READVECTORF32X2] = BUILTIN_VECTOR,
-	[Builtins.LBF_BUFFER_READVECTORF32X3] = BUILTIN_VECTOR,
-	[Builtins.LBF_BUFFER_READVECTORF32X4] = BUILTIN_VECTOR,
-})
-
-type TypeMapCtx = {
-	arena: Arena.ArenaImpl,
-	nodes: { [number]: any },
-	kinds: { number },
-	listFirsts: { number },
-	listCounts: { number },
-	listValues: { [number]: any },
-	bindings: { [number]: any },
-	symbols: { [number]: string },
-	functionTypes: { [number]: string },
-	localTypes: { [number]: number },
-	exprTypes: { [number]: number },
-	hostVectorType: string?,
-	userdataTypes: { [string]: number },
-	builtinCalls: { [number]: number },
-	globals: { [number]: number },
-	libraryMemberTypeCb: ((string, string) -> number)?,
-	bytecode: any,
-	hasTypeAliases: boolean,
-	hasTypeAnnotations: boolean,
-	typeAliases: { [number]: number },
-	typeAliasStackNames: { number },
-	typeAliasStackPrev: { number },
-	resolvedLocals: { [number]: number },
-	resolvedExprs: { [number]: number },
-	resolvedTypeBcCache: { [number]: number },
-	typeBcMemo: { [number]: number },
-	aliasDepth: number,
-	functionReturnTypes: { [number]: number },
-	seenAliases: { [number]: number },
-	vectorSym: number?,
-	zeroSym: number?,
-	oneSym: number?,
-	ipairsSym: number?,
-	pairsSym: number?,
-	compX: number?,
-	compY: number?,
-	compZ: number?,
-	compXU: number?,
-	compYU: number?,
-	compZU: number?,
+local K, T, B = Arena.Kinds, BytecodeDefs.Types, BytecodeDefs.Builtins :: { [string]: number }
+local CT, GS_DEFAULT = CompilerBuiltins.ConstantType, CompilerBuiltins.GlobalState.Default
+local walkChildren, TERM_K = CompilerBuiltins.walkChildren, CompilerFolding.TERM_K
+local TY_BOOL, TY_NUM, TY_STR, TY_VEC, TY_ANY =
+	T.LBC_TYPE_BOOLEAN, T.LBC_TYPE_NUMBER, T.LBC_TYPE_STRING, T.LBC_TYPE_VECTOR, T.LBC_TYPE_ANY
+local CT_Unk, CT_Nil, CT_Bool, CT_Num = CT.Unknown, CT.Nil, CT.Boolean, CT.Number
+local K_Loc, K_Bin, K_IdxN, K_Call = K.AstExprLocal, K.AstExprBinary, K.AstExprIndexName, K.AstExprCall
+local K_Blk, K_SLoc, K_SIf, K_Glb = K.AstStatBlock, K.AstStatLocal, K.AstStatIf, K.AstExprGlobal
+local BI_BOOL, BI_NUM, BI_STR, BI_VEC = -1, -2, -4, -5
+local BI_BC: { number } = table.freeze({ TY_BOOL, TY_NUM, TY_ANY, TY_STR, TY_VEC })
+local PRIM: { [string]: number } = { ["nil"] = T.LBC_TYPE_NIL, boolean = TY_BOOL, number = TY_NUM, string = TY_STR }
+PRIM.thread, PRIM.buffer, PRIM.vector, PRIM.any, PRIM.unknown =
+	T.LBC_TYPE_THREAD, T.LBC_TYPE_BUFFER, TY_VEC, TY_ANY, TY_ANY
+table.freeze(PRIM)
+local SIMPLE_AST_TY: { [number]: number } =
+	{ [K.AstTypeTable] = T.LBC_TYPE_TABLE, [K.AstTypeFunction] = T.LBC_TYPE_FUNCTION }
+SIMPLE_AST_TY[K.AstTypeOptional], SIMPLE_AST_TY[K.AstTypeSingletonBool], SIMPLE_AST_TY[K.AstTypeSingletonString] =
+	T.LBC_TYPE_NIL, TY_BOOL, TY_STR
+table.freeze(SIMPLE_AST_TY)
+local LIT_BI: { [number]: number } = { [K.AstExprConstantNumber] = BI_NUM, [K.AstExprConstantString] = BI_STR }
+LIT_BI[K.AstExprConstantBool], LIT_BI[K.AstExprInterpString] = BI_BOOL, BI_STR
+table.freeze(LIT_BI)
+local CMP_OP: { [string]: boolean } = {}
+for op in string.gmatch("CompareNe CompareEq CompareLt CompareLe CompareGt CompareGe", "%S+") do
+	CMP_OP[op] = true
+end
+table.freeze(CMP_OP)
+local BC_TO_BI: { [number]: number } =
+	table.freeze({ [TY_BOOL] = BI_BOOL, [TY_NUM] = BI_NUM, [TY_STR] = BI_STR, [TY_VEC] = BI_VEC })
+local BUILTIN_RET: { [number]: number } = {}
+local S_BR_NUM =
+	"MATH_ABS MATH_ACOS MATH_ASIN MATH_ATAN2 MATH_ATAN MATH_CEIL MATH_COSH MATH_COS MATH_DEG MATH_EXP MATH_FLOOR MATH_FMOD MATH_FREXP MATH_LDEXP MATH_LOG10 MATH_LOG MATH_MAX MATH_MIN MATH_MODF MATH_POW MATH_RAD MATH_SINH MATH_SIN MATH_SQRT MATH_TANH MATH_TAN BIT32_ARSHIFT BIT32_BAND BIT32_BNOT BIT32_BOR BIT32_BXOR BIT32_BTEST BIT32_EXTRACT BIT32_LROTATE BIT32_LSHIFT BIT32_REPLACE BIT32_RROTATE BIT32_RSHIFT STRING_BYTE STRING_LEN MATH_CLAMP MATH_SIGN MATH_ROUND BIT32_COUNTLZ BIT32_COUNTRZ RAWLEN BIT32_EXTRACTK TONUMBER BIT32_BYTESWAP BUFFER_READI8 BUFFER_READU8 BUFFER_READI16 BUFFER_READU16 BUFFER_READI32 BUFFER_READU32 BUFFER_READF32 BUFFER_READF64 VECTOR_MAGNITUDE VECTOR_DOT MATH_LERP"
+local S_BR_VEC =
+	"VECTOR VECTOR_NORMALIZE VECTOR_CROSS VECTOR_FLOOR VECTOR_CEIL VECTOR_ABS VECTOR_SIGN VECTOR_CLAMP VECTOR_MIN VECTOR_MAX VECTOR_LERP BUFFER_READVECTORF32X2 BUFFER_READVECTORF32X3 BUFFER_READVECTORF32X4"
+local BI_GROUPS: { { any } } = {
+	{ BI_NUM, S_BR_NUM },
+	{ BI_STR, "TYPE STRING_CHAR TYPEOF STRING_SUB TOSTRING" },
+	{ BI_BOOL, "MATH_ISNAN MATH_ISINF MATH_ISFINITE RAWEQUAL" },
+	{ BI_VEC, S_BR_VEC },
 }
-
-@native
-local function resolveNonAliasTypeReference(ctx: TypeMapCtx, ty: any, genericsListId: number): number
-	if genericsListId ~= 0 and Arena.listHasProp(ctx.arena, genericsListId, "name", ty.name) then
-		return Types.LBC_TYPE_ANY
-	end
-
-	local nameStr = ctx.symbols[ty.name]
-	if ctx.hostVectorType and nameStr == ctx.hostVectorType then
-		return Types.LBC_TYPE_VECTOR
-	end
-
-	local prim = PRIMITIVE_TYPES[nameStr]
-	if prim ~= nil then
-		return prim
-	end
-
-	local userdataIndex = ctx.userdataTypes[nameStr]
-	if userdataIndex ~= nil then
-		ctx.bytecode:useUserdataType(userdataIndex)
-		return Types.LBC_TYPE_TAGGED_USERDATA_BASE + userdataIndex
-	end
-
-	return Types.LBC_TYPE_USERDATA
-end
-
-@native
-local function minNonZeroDepth(a: number, b: number): number
-	if a == 0 then
-		return b
-	elseif b == 0 then
-		return a
-	elseif a < b then
-		return a
-	else
-		return b
+for _, g in BI_GROUPS do
+	for name in string.gmatch(g[2], "%S+") do
+		BUILTIN_RET[B["LBF_" .. name]] = g[1]
 	end
 end
+table.freeze(BUILTIN_RET)
+local typeScratchBuf, typeScratchCap = buffer.create(64), 64
 
-@native
-local function getTypeImpl(
-	ctx: TypeMapCtx,
-	tyId: number,
-	genericsListId: number,
-	seenAliases: { [number]: number }
-): (number, number)
-	if tyId < 0 then
-		return BUILTIN_BYTECODE_TYPES[-tyId] or Types.LBC_TYPE_ANY, 0
-	elseif tyId == 0 then
-		return Types.LBC_TYPE_ANY, 0
-	end
+local function buildTypeMap(ctx: any, knownLibs: { [number]: boolean }?)
+	local arena, nodes, kinds, lf, lc, lv, bindings, symbols =
+		ctx.arena, ctx.nodes, ctx.kinds, ctx.listFirsts, ctx.listCounts, ctx.listValues, ctx.bindings, ctx.symbols
+	local functionTypes, localTypes, exprTypes = ctx.functionTypes, ctx.localTypes, ctx.exprTypes
+	local hostVec, udTypes, builtinCalls, globals, bytecode =
+		ctx.opts.vectorType, ctx.userdataTypes, ctx.builtins, ctx.globals, ctx.bytecode
+	local cb: ((string, string) -> number)? = ctx.opts.libraryMemberTypeCb
+	local hasAliases = if ctx.hasTypeAliases == nil then true else ctx.hasTypeAliases
+	local hasAnn, aliasDepth, sym = arena.hasTypeAnnotations, 0, ctx.symbolByName
+	local vecSym, zeroSym, oneSym, ipairsSym, pairsSym =
+		sym["vector"], sym["zero"], sym["one"], sym["ipairs"], sym["pairs"]
+	local cX, cY, cZ, cXU, cYU, cZU = sym["x"], sym["y"], sym["z"], sym["X"], sym["Y"], sym["Z"]
+	local typeAliases: { [number]: number }, aliasNames: { number }, aliasPrevs: { number } = {}, {}, {}
+	local resLoc: { [number]: number }, resExpr: { [number]: number } =
+		table.create(#bindings) :: any, table.create(#nodes) :: any
+	local bcMemo: { [number]: number }, fnRetTy: { [number]: number }, seen: { [number]: number } = {}, {}, {}
 
-	local canMemo = genericsListId == 0
-	if canMemo then
-		local cached = ctx.typeBcMemo[tyId]
-		if cached ~= nil then
-			return cached, 0
+	local function getTypeImpl(tyId: number, genList: number): (number, number)
+		if tyId <= 0 then
+			return if tyId < 0 then (BI_BC[-tyId] or TY_ANY) else TY_ANY, 0
 		end
-	end
-
-	local k = ctx.kinds[tyId]
-	if k == nil then
-		return Types.LBC_TYPE_ANY, 0
-	end
-	local nodes = ctx.nodes
-	local ty = nodes[tyId]
-	local res = Types.LBC_TYPE_ANY
-	local minBack = 0
-
-	if k == K.AstTypeReference then
-		if ty.prefix ~= 0 then
-			res = Types.LBC_TYPE_ANY
-		elseif ctx.hasTypeAliases then
-			local aliasId = ctx.typeAliases[ty.name]
-			if aliasId and aliasId ~= 0 then
-				local aliasNode = nodes[aliasId]
-				local backDepth = seenAliases[aliasNode.name]
-				if backDepth ~= nil then
-					return Types.LBC_TYPE_ANY, backDepth
+		local canMemo = genList == 0
+		if canMemo and bcMemo[tyId] ~= nil then
+			return bcMemo[tyId], 0
+		end
+		local k = kinds[tyId]
+		if k == nil then
+			return TY_ANY, 0
+		end
+		local ty, res, minBack = nodes[tyId], SIMPLE_AST_TY[k] or TY_ANY, 0
+		if k == K.AstTypeReference and ty.prefix == 0 then
+			local aid = if hasAliases then typeAliases[ty.name] else nil
+			if aid and aid ~= 0 then
+				local alias = nodes[aid]
+				if seen[alias.name] ~= nil then
+					return TY_ANY, seen[alias.name]
 				end
-				local nextDepth = ctx.aliasDepth + 1
-				ctx.aliasDepth = nextDepth
-				seenAliases[ty.name] = nextDepth
-				local resolved, subBack = getTypeImpl(ctx, aliasNode.type, aliasNode.generics, seenAliases)
-				seenAliases[ty.name] = nil
-				ctx.aliasDepth = nextDepth - 1
-				if canMemo and (subBack == 0 or subBack > ctx.aliasDepth) then
-					ctx.typeBcMemo[tyId] = resolved
+				aliasDepth += 1
+				seen[ty.name] = aliasDepth
+				res, minBack = getTypeImpl(alias.type, alias.generics)
+				seen[ty.name], aliasDepth = nil, aliasDepth - 1
+			elseif genList == 0 or not Arena.listHasProp(arena, genList, "name", ty.name) then
+				local ns = symbols[ty.name]
+				if hostVec and ns == hostVec then
+					res = TY_VEC
+				elseif PRIM[ns] ~= nil then
+					res = PRIM[ns]
+				elseif udTypes[ns] ~= nil then
+					bytecode:useUserdataType(udTypes[ns])
+					res = T.LBC_TYPE_TAGGED_USERDATA_BASE + udTypes[ns]
+				else
+					res = T.LBC_TYPE_USERDATA
 				end
-				return resolved, subBack
 			end
-			res = resolveNonAliasTypeReference(ctx, ty, genericsListId)
-		else
-			res = resolveNonAliasTypeReference(ctx, ty, genericsListId)
-		end
-	elseif k == K.AstTypeTable then
-		res = Types.LBC_TYPE_TABLE
-	elseif k == K.AstTypeFunction then
-		res = Types.LBC_TYPE_FUNCTION
-	elseif k == K.AstTypeUnion then
-		local optional = false
-		local resolvedType = Types.LBC_TYPE_INVALID
-		if ty.types ~= 0 then
-			local first = ctx.listFirsts[ty.types]
-			local count = ctx.listCounts[ty.types]
-			local listValues = ctx.listValues
-			for i = 0, count - 1 do
-				local et, subBack = getTypeImpl(ctx, listValues[first + i], genericsListId, seenAliases)
-				if subBack ~= 0 then
-					minBack = minNonZeroDepth(minBack, subBack)
-				end
-				if et == Types.LBC_TYPE_NIL then
-					optional = true
-				elseif resolvedType == Types.LBC_TYPE_INVALID then
-					resolvedType = et
-				elseif resolvedType ~= et then
-					res = Types.LBC_TYPE_ANY
-					if canMemo and (minBack == 0 or minBack > ctx.aliasDepth) then
-						ctx.typeBcMemo[tyId] = res
+		elseif k == K.AstTypeUnion then
+			local opt, rty = false, T.LBC_TYPE_INVALID
+			if ty.types ~= 0 then
+				for i = lf[ty.types], lf[ty.types] + lc[ty.types] - 1 do
+					local et, sb = getTypeImpl(lv[i], genList)
+					minBack = if sb ~= 0 and (minBack == 0 or sb < minBack) then sb else minBack
+					if et == T.LBC_TYPE_NIL then
+						opt = true
+					elseif rty == T.LBC_TYPE_INVALID then
+						rty = et
+					elseif rty ~= et then
+						rty = T.LBC_TYPE_INVALID
+						break
 					end
-					return res, minBack
 				end
 			end
+			if rty ~= T.LBC_TYPE_INVALID then
+				res = bit32.bor(rty, if opt and rty ~= TY_ANY then T.LBC_TYPE_OPTIONAL_BIT else 0)
+			end
+		elseif k == K.AstTypeGroup then
+			res, minBack = getTypeImpl(ty.type, genList)
 		end
-		if resolvedType == Types.LBC_TYPE_INVALID then
-			res = Types.LBC_TYPE_ANY
+		if canMemo and (minBack == 0 or minBack > aliasDepth) then
+			bcMemo[tyId] = res
+		end
+		return res, minBack
+	end
+	local function getFnType(fn: any): string
+		if fn.args == 0 or lc[fn.args] == 0 then
+			return ""
+		end
+		local af, ac, anyAnn = lf[fn.args], lc[fn.args], false
+		for i = 0, ac - 1 do
+			if bindings[lv[af + i]].annotation ~= 0 then
+				anyAnn = true
+				break
+			end
+		end
+		if not anyAnn then
+			return ""
+		end
+		local hasSelf = fn.self ~= 0
+		local need = ac + (if hasSelf then 3 else 2)
+		if need > typeScratchCap then
+			while need > typeScratchCap do
+				typeScratchCap *= 2
+			end
+			typeScratchBuf = buffer.create(typeScratchCap)
+		end
+		local buf, pos, nonAny = typeScratchBuf, 2, false
+		buffer.writeu8(buf, 0, T.LBC_TYPE_FUNCTION)
+		buffer.writeu8(buf, 1, bit32.band((if hasSelf then 1 else 0) + ac, 0xff))
+		if hasSelf then
+			buffer.writeu8(buf, 2, T.LBC_TYPE_TABLE)
+			pos = 3
+		end
+		for i = 0, ac - 1 do
+			local ann, ty = bindings[lv[af + i]].annotation, TY_ANY
+			if ann ~= 0 then
+				if hasAliases then
+					table.clear(seen)
+				end
+				ty = getTypeImpl(ann, fn.generics)
+			end
+			nonAny = nonAny or ty ~= TY_ANY
+			buffer.writeu8(buf, pos, ty)
+			pos += 1
+		end
+		return if nonAny then buffer.readstring(buf, 0, pos) else ""
+	end
+	local function recTy(rMap: any, tMap: any, id: number, tyId: number, wAny: boolean): number
+		if tyId == 0 then
+			return TY_ANY
+		end
+		local bty: number
+		if tyId < 0 then
+			bty, rMap[id] = BI_BC[-tyId] or TY_ANY, tyId
 		else
-			res = bit32.bor(
-				resolvedType,
-				if optional and resolvedType ~= Types.LBC_TYPE_ANY then Types.LBC_TYPE_OPTIONAL_BIT else 0
-			)
-		end
-	elseif k == K.AstTypeIntersection then
-		res = Types.LBC_TYPE_ANY
-	elseif k == K.AstTypeGroup then
-		res, minBack = getTypeImpl(ctx, ty.type, genericsListId, seenAliases)
-	elseif k == K.AstTypeOptional then
-		res = Types.LBC_TYPE_NIL
-	elseif k == K.AstTypeSingletonBool then
-		res = Types.LBC_TYPE_BOOLEAN
-	elseif k == K.AstTypeSingletonString then
-		res = Types.LBC_TYPE_STRING
-	end
-
-	if canMemo and (minBack == 0 or minBack > ctx.aliasDepth) then
-		ctx.typeBcMemo[tyId] = res
-	end
-	return res, minBack
-end
-
-@native
-local function getType(ctx: TypeMapCtx, tyId: number, genericsListId: number, seenAliases: { [number]: number }): number
-	local resolved = getTypeImpl(ctx, tyId, genericsListId, seenAliases)
-	return resolved
-end
-
-local typeScratchBuf = buffer.create(64)
-local typeScratchCap = 64
-
-@native
-local function getFunctionType(ctx: TypeMapCtx, funcNode: any): string
-	if not ctx.hasTypeAnnotations or funcNode.args == 0 then
-		return ""
-	end
-	local argsFirst = ctx.listFirsts[funcNode.args]
-	local argsCount = ctx.listCounts[funcNode.args]
-	if argsCount == 0 then
-		return ""
-	end
-	local listValues = ctx.listValues
-	local bindings = ctx.bindings
-	local anyAnnotated = false
-	for i = 0, argsCount - 1 do
-		if bindings[listValues[argsFirst + i]].annotation ~= 0 then
-			anyAnnotated = true
-			break
-		end
-	end
-	if not anyAnnotated then
-		return ""
-	end
-
-	local hasSelf = funcNode.self ~= 0
-	local totalBytes = argsCount + (if hasSelf then 3 else 2)
-	if totalBytes > typeScratchCap then
-		while totalBytes > typeScratchCap do
-			typeScratchCap *= 2
-		end
-		typeScratchBuf = buffer.create(typeScratchCap)
-	end
-
-	local buf = typeScratchBuf
-	buffer.writeu8(buf, 0, Types.LBC_TYPE_FUNCTION)
-	buffer.writeu8(buf, 1, bit32.band((if hasSelf then 1 else 0) + argsCount, 0xff))
-	local pos = 2
-	if hasSelf then
-		buffer.writeu8(buf, 2, Types.LBC_TYPE_TABLE)
-		pos = 3
-	end
-
-	local haveNonAnyParam = false
-	local seenAliases = ctx.seenAliases
-	local hasAliases = ctx.hasTypeAliases
-	for i = 0, argsCount - 1 do
-		local argBinding = bindings[listValues[argsFirst + i]]
-		local ty = Types.LBC_TYPE_ANY
-		if argBinding.annotation ~= 0 then
-			if hasAliases then
-				table.clear(seenAliases)
+			if hasAliases and kinds[tyId] == K.AstTypeReference and nodes[tyId].prefix == 0 then
+				local aid = typeAliases[nodes[tyId].name]
+				if aid and aid ~= 0 then
+					tyId = nodes[aid].type
+				end
 			end
-			ty = getType(ctx, argBinding.annotation, funcNode.generics, seenAliases)
-		end
-		if ty ~= Types.LBC_TYPE_ANY then
-			haveNonAnyParam = true
-		end
-		buffer.writeu8(buf, pos, ty)
-		pos += 1
-	end
-
-	if not haveNonAnyParam then
-		return ""
-	end
-	return buffer.readstring(buf, 0, pos)
-end
-
-@native
-local function pushTypeAliases(ctx: TypeMapCtx, blockId: number): number
-	local names = ctx.typeAliasStackNames
-	local prevs = ctx.typeAliasStackPrev
-	local typeAliases = ctx.typeAliases
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local aliasStackTop = #names
-	local blockNode = nodes[blockId]
-	if blockNode and blockNode.body ~= 0 then
-		local first = ctx.listFirsts[blockNode.body]
-		local count = ctx.listCounts[blockNode.body]
-		local listValues = ctx.listValues
-		for i = 0, count - 1 do
-			local statId = listValues[first + i]
-			if kinds[statId] == K.AstStatTypeAlias then
-				local stat = nodes[statId]
-				local prevAlias = typeAliases[stat.name] or 0
-				names[#names + 1] = stat.name
-				prevs[#prevs + 1] = prevAlias
-				typeAliases[stat.name] = statId
-			end
-		end
-		if #names > aliasStackTop and next(ctx.typeBcMemo) ~= nil then
-			table.clear(ctx.typeBcMemo)
-		end
-	end
-	return aliasStackTop
-end
-
-@native
-local function popTypeAliases(ctx: TypeMapCtx, aliasStackTop: number)
-	local names = ctx.typeAliasStackNames
-	local prevs = ctx.typeAliasStackPrev
-	local typeAliases = ctx.typeAliases
-	local popped = #names > aliasStackTop
-	while #names > aliasStackTop do
-		local topIdx = #names
-		local nameSym = names[topIdx]
-		local prevAlias = prevs[topIdx]
-		typeAliases[nameSym] = prevAlias
-		names[topIdx] = nil
-		prevs[topIdx] = nil
-	end
-	if popped and next(ctx.typeBcMemo) ~= nil then
-		table.clear(ctx.typeBcMemo)
-	end
-end
-
-@native
-local function resolveAliases_DEPRECATED(ctx: TypeMapCtx, tyId: number): number
-	if tyId <= 0 then
-		return tyId
-	end
-	if ctx.kinds[tyId] == K.AstTypeReference then
-		local nodes = ctx.nodes
-		local ty = nodes[tyId]
-		if ty.prefix ~= 0 then
-			return tyId
-		end
-		local aliasId = ctx.typeAliases[ty.name]
-		if aliasId and aliasId ~= 0 then
-			return nodes[aliasId].type
-		end
-	end
-	return tyId
-end
-
-@native
-local function tryGetTableIndexer(ctx: TypeMapCtx, exprId: number): any?
-	local resolvedTyId = ctx.resolvedExprs[exprId]
-	if resolvedTyId and resolvedTyId > 0 then
-		if ctx.kinds[resolvedTyId] == K.AstTypeTable then
-			local nodes = ctx.nodes
-			local tableTy = nodes[resolvedTyId]
-			if tableTy.indexer ~= 0 then
-				return nodes[tableTy.indexer]
-			end
-		end
-	end
-	return nil
-end
-
-@native
-local function recordResolvedType(
-	ctx: TypeMapCtx,
-	resolvedMap: { [number]: number },
-	typeMap: { [number]: number },
-	id: number,
-	tyId: number,
-	writeAny: boolean
-): number
-	if tyId == 0 then
-		return Types.LBC_TYPE_ANY
-	end
-	local bty: number
-	if tyId < 0 then
-		bty = BUILTIN_BYTECODE_TYPES[-tyId] or Types.LBC_TYPE_ANY
-		resolvedMap[id] = tyId
-	else
-		if ctx.hasTypeAliases then
-			tyId = resolveAliases_DEPRECATED(ctx, tyId)
-			resolvedMap[id] = tyId
-			local memo = ctx.typeBcMemo
-			local cached = memo[tyId]
-			if cached ~= nil then
-				bty = cached
+			rMap[id] = tyId
+			if bcMemo[tyId] ~= nil then
+				bty = bcMemo[tyId]
 			else
-				table.clear(ctx.seenAliases)
-				ctx.aliasDepth = 0
-				bty = getType(ctx, tyId, 0, ctx.seenAliases)
+				if hasAliases then
+					table.clear(seen)
+					aliasDepth = 0
+				end
+				bty = getTypeImpl(tyId, 0)
 			end
-		else
-			resolvedMap[id] = tyId
-			local cache = ctx.resolvedTypeBcCache
-			local cached = cache[tyId]
-			if cached ~= nil then
-				bty = cached
-			else
-				bty = getType(ctx, tyId, 0, ctx.seenAliases)
-				cache[tyId] = bty
+		end
+		if wAny or bty ~= TY_ANY then
+			tMap[id] = bty
+		end
+		return bty
+	end
+	local function tryIdx(eid: number): any?
+		local rty = resExpr[eid]
+		return if rty
+				and rty > 0
+				and kinds[rty] == K.AstTypeTable
+				and nodes[rty].indexer ~= 0
+			then nodes[nodes[rty].indexer]
+			else nil
+	end
+	local function pushAliases(blockId: number): number
+		local top, blk = #aliasNames, nodes[blockId]
+		if blk and blk.body ~= 0 then
+			for i = lf[blk.body], lf[blk.body] + lc[blk.body] - 1 do
+				local sid = lv[i]
+				if kinds[sid] == K.AstStatTypeAlias then
+					local s = nodes[sid].name
+					aliasNames[#aliasNames + 1], aliasPrevs[#aliasPrevs + 1], typeAliases[s] =
+						s, typeAliases[s] or 0, sid
+				end
+			end
+			if #aliasNames > top and next(bcMemo) ~= nil then
+				table.clear(bcMemo)
+			end
+		end
+		return top
+	end
+	local function popAliases(top: number)
+		local popped = #aliasNames > top
+		while #aliasNames > top do
+			local n = #aliasNames
+			typeAliases[aliasNames[n]], aliasNames[n], aliasPrevs[n] = aliasPrevs[n], nil, nil
+		end
+		if popped and next(bcMemo) ~= nil then
+			table.clear(bcMemo)
+		end
+	end
+
+	local visitStat: (number) -> ()
+	local visitExpr: (number) -> ()
+	local function visitList(lid: number)
+		if lid ~= 0 then
+			for i = lf[lid], lf[lid] + lc[lid] - 1 do
+				visitExpr(lv[i])
 			end
 		end
 	end
-	if writeAny or bty ~= Types.LBC_TYPE_ANY then
-		typeMap[id] = bty
-	end
-	return bty
-end
-
-@native
-local function recordResolvedExprType(ctx: TypeMapCtx, exprId: number, tyId: number): number
-	return recordResolvedType(ctx, ctx.resolvedExprs, ctx.exprTypes, exprId, tyId, true)
-end
-
-@native
-local function recordResolvedLocalType(ctx: TypeMapCtx, localId: number, tyId: number): number
-	return recordResolvedType(ctx, ctx.resolvedLocals, ctx.localTypes, localId, tyId, false)
-end
-
-@native
-local function recordConditionLocalType(ctx: TypeMapCtx, node: any)
-	if node.conditionLocal and node.conditionLocal ~= 0 and ctx.bindings[node.conditionLocal].annotation == 0 then
-		local condTyId = ctx.resolvedExprs[node.condition]
-		if condTyId ~= nil then
-			ctx.resolvedLocals[node.conditionLocal] = condTyId
+	local function bindCondLoc(node: any)
+		local cl = node.conditionLocal
+		if cl and cl ~= 0 and bindings[cl].annotation == 0 and resExpr[node.condition] ~= nil then
+			resLoc[cl] = resExpr[node.condition]
 		end
 	end
-end
 
-local visitTypeStat: (TypeMapCtx, number) -> ()
-local visitTypeExpr: (TypeMapCtx, number) -> ()
-
-@native
-local function visitTypeExprList(ctx: TypeMapCtx, listId: number)
-	if listId == 0 then
-		return
-	end
-	local first = ctx.listFirsts[listId]
-	local count = ctx.listCounts[listId]
-	local listValues = ctx.listValues
-	for i = 0, count - 1 do
-		visitTypeExpr(ctx, listValues[first + i])
-	end
-end
-
-local BYTECODE_TO_BUILTIN_TY: { [number]: number } = table.freeze({
-	[Types.LBC_TYPE_BOOLEAN] = BUILTIN_BOOLEAN,
-	[Types.LBC_TYPE_NUMBER] = BUILTIN_NUMBER,
-	[Types.LBC_TYPE_STRING] = BUILTIN_STRING,
-	[Types.LBC_TYPE_VECTOR] = BUILTIN_VECTOR,
-})
-
-@native
-local function visitTypeExprIndexName(ctx: TypeMapCtx, nodeId: number, node: any)
-	visitTypeExpr(ctx, node.expr)
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local symbols = ctx.symbols
-	local idxSym = node.index
-	local exprResolvedTyId = ctx.resolvedExprs[node.expr]
-	if exprResolvedTyId and exprResolvedTyId > 0 then
-		if kinds[exprResolvedTyId] == K.AstTypeTable then
-			local tableTy = nodes[exprResolvedTyId]
-			if tableTy.props ~= 0 then
-				local first = ctx.listFirsts[tableTy.props]
-				local count = ctx.listCounts[tableTy.props]
-				local listValues = ctx.listValues
-				for i = 0, count - 1 do
-					local prop = nodes[listValues[first + i]]
+	function visitExpr(nodeId: number)
+		if nodeId == 0 then
+			return
+		end
+		local k = kinds[nodeId]
+		if k == nil then
+			return
+		elseif LIT_BI[k] ~= nil then
+			local bt = LIT_BI[k]
+			resExpr[nodeId], exprTypes[nodeId] = bt, BI_BC[-bt]
+			return
+		elseif k == K_Loc then
+			local lid = nodes[nodeId]["local"]
+			if hasAnn then
+				local ann = bindings[lid].annotation
+				if ann ~= 0 then
+					local ty = if not hasAliases and bcMemo[ann] ~= nil
+						then bcMemo[ann]
+						else recTy(resExpr, exprTypes, nodeId, ann, true)
+					resExpr[nodeId], exprTypes[nodeId] = ann, ty
+					localTypes[lid] = if ty ~= TY_ANY then ty else localTypes[lid]
+					return
+				end
+			end
+			local resId = resLoc[lid]
+			if resId ~= nil then
+				if resId < 0 then
+					local bty = BI_BC[-resId] or TY_ANY
+					resExpr[nodeId], exprTypes[nodeId], localTypes[lid] = resId, bty, bty
+				else
+					localTypes[lid] = recTy(resExpr, exprTypes, nodeId, resId, true)
+				end
+			end
+			return
+		elseif k <= K.AstExprVarargs then
+			if k == K.AstExprGroup then
+				local inner = nodes[nodeId].expr
+				visitExpr(inner)
+				if resExpr[inner] ~= nil then
+					recTy(resExpr, exprTypes, nodeId, resExpr[inner], true)
+				end
+			end
+			return
+		end
+		local node = nodes[nodeId]
+		if k == K_Bin then
+			visitExpr(node.left)
+			visitExpr(node.right)
+			local op = node.op
+			if CMP_OP[op] then
+				resExpr[nodeId], exprTypes[nodeId] = BI_BOOL, TY_BOOL
+			elseif op ~= "Concat" and op ~= "And" and op ~= "Or" then
+				local lTy, lBc = resExpr[node.left], exprTypes[node.left]
+				local rTy, rBc = resExpr[node.right], exprTypes[node.right]
+				if lTy and lBc and rTy and rBc then
+					local useL = lBc == TY_VEC or (lBc == TY_NUM and rBc == TY_NUM)
+					local pTy = if useL then lTy elseif rBc == TY_VEC then rTy else nil
+					local pBc = if useL then lBc elseif rBc == TY_VEC then rBc else nil
+					if pTy ~= nil and pBc ~= nil then
+						if pTy < 0 then
+							resExpr[nodeId], exprTypes[nodeId] = pTy, pBc
+						else
+							recTy(resExpr, exprTypes, nodeId, pTy, true)
+						end
+					end
+				end
+			end
+		elseif k == K_IdxN then
+			visitExpr(node.expr)
+			local idxSym, ety = node.index, resExpr[node.expr]
+			if ety and ety > 0 and kinds[ety] == K.AstTypeTable and nodes[ety].props ~= 0 then
+				for i = lf[nodes[ety].props], lf[nodes[ety].props] + lc[nodes[ety].props] - 1 do
+					local prop = nodes[lv[i]]
 					if prop.name == idxSym then
-						recordResolvedExprType(ctx, nodeId, prop.type)
+						recTy(resExpr, exprTypes, nodeId, prop.type, true)
 						return
 					end
 				end
 			end
-		end
-	end
-
-	local exprBcType = ctx.exprTypes[node.expr]
-	if exprBcType == Types.LBC_TYPE_VECTOR then
-		if
-			idxSym == ctx.compX
-			or idxSym == ctx.compY
-			or idxSym == ctx.compZ
-			or idxSym == ctx.compXU
-			or idxSym == ctx.compYU
-			or idxSym == ctx.compZU
-		then
-			ctx.resolvedExprs[nodeId] = BUILTIN_NUMBER
-			ctx.exprTypes[nodeId] = Types.LBC_TYPE_NUMBER
-			return
-		end
-	end
-
-	local cb = ctx.libraryMemberTypeCb
-	if (cb ~= nil or ctx.vectorSym ~= nil) and kinds[node.expr] == K.AstExprGlobal then
-		local object = nodes[node.expr]
-		if
-			object.name == ctx.vectorSym
-			and (idxSym == ctx.zeroSym or idxSym == ctx.oneSym)
-			and (ctx.globals[object.name] or GlobalState.Default) == GlobalState.Default
-		then
-			ctx.resolvedExprs[nodeId] = BUILTIN_VECTOR
-			ctx.exprTypes[nodeId] = Types.LBC_TYPE_VECTOR
-			return
-		end
-		if cb and (ctx.globals[object.name] or GlobalState.Default) == GlobalState.Default then
-			local ty = cb(symbols[object.name], symbols[idxSym])
-			if type(ty) == "number" and ty >= 0 and ty <= 255 and math.floor(ty) == ty then
-				if ty ~= Types.LBC_TYPE_ANY and ty ~= Types.LBC_TYPE_INTEGER_DEPRECATED then
-					if
-						ty >= Types.LBC_TYPE_TAGGED_USERDATA_BASE
-						and ty < Types.LBC_TYPE_TAGGED_USERDATA_END
-						and ctx.bytecode
-					then
-						local udIdx = ty - Types.LBC_TYPE_TAGGED_USERDATA_BASE
-						if udIdx + 1 <= #ctx.bytecode.userdataTypes then
-							ctx.bytecode:useUserdataType(udIdx)
+			local isVecC = idxSym == cX
+				or idxSym == cY
+				or idxSym == cZ
+				or idxSym == cXU
+				or idxSym == cYU
+				or idxSym == cZU
+			if exprTypes[node.expr] == TY_VEC and isVecC then
+				resExpr[nodeId], exprTypes[nodeId] = BI_NUM, TY_NUM
+			elseif (cb ~= nil or vecSym ~= nil) and kinds[node.expr] == K_Glb then
+				local objName = nodes[node.expr].name
+				if (globals[objName] or GS_DEFAULT) == GS_DEFAULT then
+					if objName == vecSym and (idxSym == zeroSym or idxSym == oneSym) then
+						resExpr[nodeId], exprTypes[nodeId] = BI_VEC, TY_VEC
+					elseif cb and knownLibs ~= nil and knownLibs[objName] == true then
+						local ty = cb(symbols[objName], symbols[idxSym])
+						if
+							type(ty) == "number"
+							and ty >= 0
+							and ty <= 255
+							and math.floor(ty) == ty
+							and ty ~= TY_ANY
+							and ty ~= T.LBC_TYPE_INTEGER_DEPRECATED
+						then
+							if
+								ty >= T.LBC_TYPE_TAGGED_USERDATA_BASE
+								and ty < T.LBC_TYPE_TAGGED_USERDATA_END
+								and bytecode
+							then
+								local udIdx = ty - T.LBC_TYPE_TAGGED_USERDATA_BASE
+								if udIdx + 1 <= #bytecode.userdataTypes then
+									bytecode:useUserdataType(udIdx)
+								end
+							end
+							resExpr[nodeId], exprTypes[nodeId] = BC_TO_BI[ty] or resExpr[nodeId], ty
 						end
 					end
-					local builtinTy = BYTECODE_TO_BUILTIN_TY[ty]
-					if builtinTy then
-						ctx.resolvedExprs[nodeId] = builtinTy
+				end
+			end
+		elseif k == K_Call then
+			local bfid = builtinCalls[nodeId]
+			if bfid ~= nil and bfid ~= 0 then
+				local bt = BUILTIN_RET[bfid]
+				if bt ~= nil then
+					resExpr[nodeId], exprTypes[nodeId] = bt, BI_BC[-bt] or TY_ANY
+				end
+			elseif hasAnn and kinds[node.func] == K_Loc and fnRetTy[nodes[node.func]["local"]] ~= nil then
+				recTy(resExpr, exprTypes, nodeId, fnRetTy[nodes[node.func]["local"]], true)
+			end
+			visitExpr(node.func)
+			visitList(node.args)
+		elseif k == K.AstExprIndexExpr then
+			visitExpr(node.expr)
+			visitExpr(node.index)
+			local idx = tryIdx(node.expr)
+			if idx then
+				recTy(resExpr, exprTypes, nodeId, idx.resultType, true)
+			end
+		elseif k == K.AstExprTable then
+			if node.items ~= 0 then
+				for i = lf[node.items], lf[node.items] + lc[node.items] - 1 do
+					local it = lv[i]
+					if it.key ~= 0 then
+						visitExpr(it.key)
 					end
-					ctx.exprTypes[nodeId] = ty
-					return
+					visitExpr(it.value)
 				end
 			end
-		end
-	end
-end
-
-@native
-local function visitTypeExprBinary(ctx: TypeMapCtx, nodeId: number, node: any)
-	visitTypeExpr(ctx, node.left)
-	visitTypeExpr(ctx, node.right)
-	local op = node.op
-	if BINARY_COMPARISON_OPS[op] then
-		ctx.resolvedExprs[nodeId] = BUILTIN_BOOLEAN
-		ctx.exprTypes[nodeId] = TY_BOOLEAN
-		return
-	end
-	if op == "Concat" or op == "And" or op == "Or" then
-		return
-	end
-	local resolvedExprs = ctx.resolvedExprs
-	local exprTypes = ctx.exprTypes
-	local leftTyId = resolvedExprs[node.left]
-	if leftTyId == nil then
-		return
-	end
-	local leftBcTy = exprTypes[node.left]
-	if leftBcTy == nil then
-		return
-	end
-	local rightTyId = resolvedExprs[node.right]
-	if rightTyId == nil then
-		return
-	end
-	local rightBcTy = exprTypes[node.right]
-	if rightBcTy == nil then
-		return
-	end
-	if leftBcTy == TY_VECTOR or (leftBcTy == TY_NUMBER and rightBcTy == TY_NUMBER) then
-		if leftTyId < 0 then
-			resolvedExprs[nodeId] = leftTyId
-			exprTypes[nodeId] = leftBcTy
-		else
-			recordResolvedExprType(ctx, nodeId, leftTyId)
-		end
-	elseif rightBcTy == TY_VECTOR then
-		if rightTyId < 0 then
-			resolvedExprs[nodeId] = rightTyId
-			exprTypes[nodeId] = rightBcTy
-		else
-			recordResolvedExprType(ctx, nodeId, rightTyId)
-		end
-	end
-end
-
-@native
-local function visitTypeExprCall(ctx: TypeMapCtx, nodeId: number, node: any)
-	local bfid = ctx.builtinCalls[nodeId]
-	if bfid ~= nil and bfid ~= LBF_NONE then
-		local retTy = BUILTIN_RETURN_TYPES[bfid]
-		if retTy ~= nil then
-			recordResolvedExprType(ctx, nodeId, retTy)
-		end
-	elseif ctx.hasTypeAnnotations and ctx.kinds[node.func] == K_AstExprLocal then
-		local retTyId = ctx.functionReturnTypes[ctx.nodes[node.func]["local"]]
-		if retTyId ~= nil then
-			recordResolvedExprType(ctx, nodeId, retTyId)
-		end
-	end
-	visitTypeExpr(ctx, node.func)
-	visitTypeExprList(ctx, node.args)
-end
-
-@native
-local function visitTypeExprIfElseAndTable(ctx: TypeMapCtx, k: number, nodeId: number, node: any)
-	if k == K_AstExprIfElse then
-		visitTypeExpr(ctx, node.condition)
-		if node.conditionLocal and node.conditionLocal ~= 0 then
-			recordConditionLocalType(ctx, node)
-		end
-		visitTypeExpr(ctx, node.trueExpr)
-		visitTypeExpr(ctx, node.falseExpr)
-		local trueTyId = ctx.resolvedExprs[node.trueExpr]
-		local trueBcTy = ctx.exprTypes[node.trueExpr]
-		local falseBcTy = ctx.exprTypes[node.falseExpr]
-		if trueTyId ~= nil and trueBcTy ~= nil and trueBcTy == falseBcTy then
-			recordResolvedExprType(ctx, nodeId, trueTyId)
-		end
-	elseif k == K_AstExprTable then
-		if node.items ~= 0 then
-			local first = ctx.listFirsts[node.items]
-			local count = ctx.listCounts[node.items]
-			local listValues = ctx.listValues
-			for i = 0, count - 1 do
-				local item = listValues[first + i]
-				if item.key ~= 0 then
-					visitTypeExpr(ctx, item.key)
-				end
-				visitTypeExpr(ctx, item.value)
+		elseif k == K.AstExprIfElse then
+			visitExpr(node.condition)
+			bindCondLoc(node)
+			visitExpr(node.trueExpr)
+			visitExpr(node.falseExpr)
+			local tt, te = resExpr[node.trueExpr], exprTypes[node.trueExpr]
+			if tt ~= nil and te ~= nil and te == exprTypes[node.falseExpr] then
+				recTy(resExpr, exprTypes, nodeId, tt, true)
 			end
+		elseif k == K.AstExprUnary then
+			visitExpr(node.expr)
+			if node.op == "Not" then
+				resExpr[nodeId], exprTypes[nodeId] = BI_BOOL, TY_BOOL
+			elseif node.op == "Len" then
+				resExpr[nodeId], exprTypes[nodeId] = BI_NUM, TY_NUM
+			elseif
+				node.op == "Minus"
+				and resExpr[node.expr] ~= nil
+				and (exprTypes[node.expr] == TY_VEC or exprTypes[node.expr] == TY_NUM)
+			then
+				recTy(resExpr, exprTypes, nodeId, resExpr[node.expr], true)
+			end
+		elseif k == K.AstExprFunction then
+			local ft = if hasAnn then getFnType(node) else ""
+			functionTypes[nodeId] = if ft ~= "" then ft else functionTypes[nodeId]
+			visitStat(node.body)
+		elseif k == K.AstExprTypeAssertion then
+			visitExpr(node.expr)
+			recTy(resExpr, exprTypes, nodeId, node.annotation, true)
+		else
+			walkChildren(arena, k, node, visitExpr, visitStat)
 		end
 	end
-end
 
-@native
-function visitTypeExpr(ctx: TypeMapCtx, nodeId: number)
-	if nodeId == 0 then
-		return
-	end
-	local k = ctx.kinds[nodeId]
-	if k == nil then
-		return
-	end
-	if k <= K_AstExprVarargs then
-		if k == K_AstExprLocal then
-			local localId = ctx.nodes[nodeId]["local"]
-			if ctx.hasTypeAnnotations then
-				local b = ctx.bindings[localId]
-				if b.annotation ~= 0 then
-					local ty = recordResolvedExprType(ctx, nodeId, b.annotation)
-					if ty ~= TY_ANY then
-						ctx.localTypes[localId] = ty
+	function visitStat(nodeId: number)
+		if nodeId == 0 then
+			return
+		end
+		local k = kinds[nodeId]
+		if k == nil then
+			return
+		end
+		local node = nodes[nodeId]
+		if k == K_Blk then
+			local top = if hasAliases then pushAliases(nodeId) else 0
+			if node.body ~= 0 then
+				for i = lf[node.body], lf[node.body] + lc[node.body] - 1 do
+					visitStat(lv[i])
+				end
+			end
+			if hasAliases then
+				popAliases(top)
+			end
+		elseif k == K_SLoc then
+			visitList(node.values)
+			if node.vars ~= 0 and node.values ~= 0 then
+				local vf, ef = lf[node.vars], lf[node.values]
+				for i = 0, math.min(lc[node.vars], lc[node.values]) - 1 do
+					local vid, vty = lv[vf + i], resExpr[lv[ef + i]]
+					if vty ~= nil and (not hasAnn or bindings[vid].annotation == 0) then
+						resLoc[vid] = vty
 					end
-					return
 				end
 			end
-			local resolvedTyId = ctx.resolvedLocals[localId]
-			if resolvedTyId ~= nil then
-				if resolvedTyId < 0 then
-					local bty = BUILTIN_BYTECODE_TYPES[-resolvedTyId] or TY_ANY
-					ctx.resolvedExprs[nodeId] = resolvedTyId
-					ctx.exprTypes[nodeId] = bty
-					ctx.localTypes[localId] = bty
+		elseif k == K_SIf then
+			visitExpr(node.condition)
+			bindCondLoc(node)
+			visitStat(node.thenbody)
+			visitStat(node.elsebody)
+		elseif k == K.AstStatAssign or k == K.AstStatReturn then
+			if k == K.AstStatAssign then
+				visitList(node.vars)
+			end
+			visitList(node.values or node.list)
+		elseif k == K.AstStatExpr or k == K.AstStatTypeFunction then
+			visitExpr(node.expr or node.body)
+		elseif k == K.AstStatFor then
+			resLoc[node.var], localTypes[node.var] = BI_NUM, TY_NUM
+			walkChildren(arena, k, node, visitExpr, visitStat)
+		elseif k == K.AstStatLocalFunction then
+			if hasAnn then
+				local fn = nodes[node.func]
+				if fn and fn.returnAnnotation ~= 0 and kinds[fn.returnAnnotation] == K.AstTypePackExplicit then
+					local rp = nodes[fn.returnAnnotation]
+					if rp.types ~= 0 and lc[rp.types] >= 1 then
+						fnRetTy[node.name] = lv[lf[rp.types]]
+					end
+				end
+			end
+			visitExpr(node.func)
+		elseif k == K.AstStatForIn then
+			visitList(node.values)
+			local vf, vc = if node.vars ~= 0 then lf[node.vars] else 0, if node.vars ~= 0 then lc[node.vars] else 0
+			if vc == 2 and node.values ~= 0 and lc[node.values] == 1 then
+				local v0, idx, isIpairs = lv[lf[node.values]], nil :: any, false
+				if kinds[v0] == K_Call then
+					local call = nodes[v0]
+					if call.args ~= 0 and lc[call.args] == 1 and kinds[call.func] == K_Glb then
+						local fn = nodes[call.func].name
+						if (globals[fn] or GS_DEFAULT) == GS_DEFAULT and (fn == ipairsSym or fn == pairsSym) then
+							idx, isIpairs = tryIdx(lv[lf[call.args]]), fn == ipairsSym
+						end
+					end
 				else
-					ctx.localTypes[localId] = recordResolvedExprType(ctx, nodeId, resolvedTyId)
+					idx = tryIdx(v0)
+				end
+				if idx then
+					recTy(resLoc, localTypes, lv[vf], if isIpairs then BI_NUM else idx.indexType, false)
+					recTy(resLoc, localTypes, lv[vf + 1], idx.resultType, false)
 				end
 			end
-		elseif k == K_AstExprConstantNumber then
-			ctx.resolvedExprs[nodeId] = BUILTIN_NUMBER
-			ctx.exprTypes[nodeId] = TY_NUMBER
-		elseif k == K_AstExprConstantString then
-			ctx.resolvedExprs[nodeId] = BUILTIN_STRING
-			ctx.exprTypes[nodeId] = TY_STRING
-		elseif k == K_AstExprConstantBool then
-			ctx.resolvedExprs[nodeId] = BUILTIN_BOOLEAN
-			ctx.exprTypes[nodeId] = TY_BOOLEAN
-		elseif k == K_AstExprGroup then
-			local inner = ctx.nodes[nodeId].expr
-			visitTypeExpr(ctx, inner)
-			local innerTyId = ctx.resolvedExprs[inner]
-			if innerTyId ~= nil then
-				recordResolvedExprType(ctx, nodeId, innerTyId)
-			end
-		end
-		return
-	end
-	local node = ctx.nodes[nodeId]
-	if k == K_AstExprBinary then
-		visitTypeExprBinary(ctx, nodeId, node)
-	elseif k == K_AstExprIndexName then
-		visitTypeExprIndexName(ctx, nodeId, node)
-	elseif k == K_AstExprCall then
-		visitTypeExprCall(ctx, nodeId, node)
-	elseif k == K_AstExprIndexExpr then
-		visitTypeExpr(ctx, node.expr)
-		visitTypeExpr(ctx, node.index)
-		local indexer = tryGetTableIndexer(ctx, node.expr)
-		if indexer then
-			recordResolvedExprType(ctx, nodeId, indexer.resultType)
-		end
-	elseif k == K_AstExprTable or k == K_AstExprIfElse then
-		visitTypeExprIfElseAndTable(ctx, k, nodeId, node)
-	elseif k == K_AstExprUnary then
-		visitTypeExpr(ctx, node.expr)
-		local op = node.op
-		if op == "Not" then
-			ctx.resolvedExprs[nodeId] = BUILTIN_BOOLEAN
-			ctx.exprTypes[nodeId] = TY_BOOLEAN
-		elseif op == "Minus" then
-			local innerTyId = ctx.resolvedExprs[node.expr]
-			local innerBcTy = ctx.exprTypes[node.expr]
-			if innerTyId ~= nil and (innerBcTy == TY_VECTOR or innerBcTy == TY_NUMBER) then
-				recordResolvedExprType(ctx, nodeId, innerTyId)
-			end
-		elseif op == "Len" then
-			ctx.resolvedExprs[nodeId] = BUILTIN_NUMBER
-			ctx.exprTypes[nodeId] = TY_NUMBER
-		end
-	elseif k == K_AstExprFunction then
-		if ctx.hasTypeAnnotations then
-			local ft = getFunctionType(ctx, node)
-			if ft ~= "" then
-				ctx.functionTypes[nodeId] = ft
-			end
-		end
-		visitTypeStat(ctx, node.body)
-	elseif k == K_AstExprInterpString then
-		ctx.resolvedExprs[nodeId] = BUILTIN_STRING
-		ctx.exprTypes[nodeId] = TY_STRING
-	elseif k == K_AstExprTypeAssertion then
-		visitTypeExpr(ctx, node.expr)
-		recordResolvedExprType(ctx, nodeId, node.annotation)
-	elseif k == K_AstExprInstantiate then
-		visitTypeExpr(ctx, node.expr)
-	elseif k == K_AstExprError then
-		visitTypeExprList(ctx, node.expressions)
-	end
-end
-
-@native
-local function visitTypeStatForIn(ctx: TypeMapCtx, node: any)
-	visitTypeExprList(ctx, node.values)
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local varsFirst = if node.vars ~= 0 then listFirsts[node.vars] else 0
-	local varsCount = if node.vars ~= 0 then listCounts[node.vars] else 0
-	local valsFirst = if node.values ~= 0 then listFirsts[node.values] else 0
-	local valsCount = if node.values ~= 0 then listCounts[node.values] else 0
-
-	if varsCount == 2 and valsCount == 1 then
-		local val0Id = listValues[valsFirst]
-		if kinds[val0Id] == K.AstExprCall then
-			local val0 = nodes[val0Id]
-			if val0.args ~= 0 and listCounts[val0.args] == 1 then
-				local argId = listValues[listFirsts[val0.args]]
-				if kinds[val0.func] == K.AstExprGlobal then
-					local funcNode = nodes[val0.func]
-					if (ctx.globals[funcNode.name] or GlobalState.Default) == GlobalState.Default then
-						if funcNode.name == ctx.ipairsSym then
-							local indexer = tryGetTableIndexer(ctx, argId)
-							if indexer then
-								recordResolvedLocalType(ctx, listValues[varsFirst], BUILTIN_NUMBER)
-								recordResolvedLocalType(ctx, listValues[varsFirst + 1], indexer.resultType)
-							end
-						elseif funcNode.name == ctx.pairsSym then
-							local indexer = tryGetTableIndexer(ctx, argId)
-							if indexer then
-								recordResolvedLocalType(ctx, listValues[varsFirst], indexer.indexType)
-								recordResolvedLocalType(ctx, listValues[varsFirst + 1], indexer.resultType)
-							end
-						end
+			if vc > 0 and hasAnn then
+				for i = 0, vc - 1 do
+					local vid = lv[vf + i]
+					if bindings[vid].annotation ~= 0 then
+						recTy(resLoc, localTypes, vid, bindings[vid].annotation, false)
 					end
 				end
+			end
+			visitStat(node.body)
+		elseif k == K.AstStatRepeat then
+			local top = if hasAliases then pushAliases(node.body) else 0
+			local bn = nodes[node.body]
+			if bn and bn.body ~= 0 then
+				for i = lf[bn.body], lf[bn.body] + lc[bn.body] - 1 do
+					visitStat(lv[i])
+				end
+			end
+			visitExpr(node.condition)
+			if hasAliases then
+				popAliases(top)
 			end
 		else
-			local indexer = tryGetTableIndexer(ctx, val0Id)
-			if indexer then
-				recordResolvedLocalType(ctx, listValues[varsFirst], indexer.indexType)
-				recordResolvedLocalType(ctx, listValues[varsFirst + 1], indexer.resultType)
+			if k == K.AstStatClass and node.declModifier == "None" then
+				visitExpr(node.exprName)
 			end
+			walkChildren(arena, k, node, visitExpr, visitStat)
 		end
 	end
 
-	if varsCount > 0 and ctx.hasTypeAnnotations then
-		local bindings = ctx.bindings
-		for i = 0, varsCount - 1 do
-			local varId = listValues[varsFirst + i]
-			local b = bindings[varId]
-			if b.annotation ~= 0 then
-				recordResolvedLocalType(ctx, varId, b.annotation)
-			end
-		end
-	end
-
-	visitTypeStat(ctx, node.body)
-end
-
-@native
-local function visitTypeStatLocal(ctx: TypeMapCtx, node: any)
-	visitTypeExprList(ctx, node.values)
-	if node.vars == 0 or node.values == 0 then
-		return
-	end
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	local varsFirst = listFirsts[node.vars]
-	local varsCount = listCounts[node.vars]
-	local valsFirst = listFirsts[node.values]
-	local valsCount = listCounts[node.values]
-	local count = if varsCount < valsCount then varsCount else valsCount
-	local resolvedExprs = ctx.resolvedExprs
-	local resolvedLocals = ctx.resolvedLocals
-
-	if ctx.hasTypeAnnotations then
-		local bindings = ctx.bindings
-		for i = 0, count - 1 do
-			local varId = listValues[varsFirst + i]
-			if bindings[varId].annotation == 0 then
-				local valTyId = resolvedExprs[listValues[valsFirst + i]]
-				if valTyId ~= nil then
-					resolvedLocals[varId] = valTyId
-				end
-			end
-		end
-	else
-		for i = 0, count - 1 do
-			local valTyId = resolvedExprs[listValues[valsFirst + i]]
-			if valTyId ~= nil then
-				resolvedLocals[listValues[varsFirst + i]] = valTyId
-			end
-		end
+	if kinds[ctx.rootId] == K.AstExprFunction then
+		visitExpr(ctx.rootId)
+	elseif kinds[ctx.rootId] ~= nil then
+		visitStat(ctx.rootId)
 	end
 end
 
-@native
-function visitTypeStat(ctx: TypeMapCtx, nodeId: number)
-	if nodeId == 0 then
-		return
-	end
-	local k = ctx.kinds[nodeId]
-	if
-		k == nil
-		or k == K_AstStatBreak
-		or k == K_AstStatContinue
-		or k == K_AstStatTypeAlias
-		or k == K_AstStatDeclareGlobal
-		or k == K_AstStatDeclareFunction
-		or k == K_AstStatDeclareExternType
-	then
-		return
-	end
-	local nodes = ctx.nodes
-	local node = nodes[nodeId]
-	if not node then
-		return
-	end
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	if k == K_AstStatBlock then
-		local hasAliases = ctx.hasTypeAliases
-		local top = if hasAliases then pushTypeAliases(ctx, nodeId) else 0
-		if node.body ~= 0 then
-			local first = listFirsts[node.body]
-			local count = listCounts[node.body]
-			for i = 0, count - 1 do
-				visitTypeStat(ctx, listValues[first + i])
-			end
-		end
-		if hasAliases then
-			popTypeAliases(ctx, top)
-		end
-	elseif k == K_AstStatLocal then
-		visitTypeStatLocal(ctx, node)
-	elseif k == K_AstStatIf then
-		visitTypeExpr(ctx, node.condition)
-		if node.conditionLocal and node.conditionLocal ~= 0 then
-			recordConditionLocalType(ctx, node)
-		end
-		visitTypeStat(ctx, node.thenbody)
-		if node.elsebody ~= 0 then
-			visitTypeStat(ctx, node.elsebody)
-		end
-	elseif k == K_AstStatAssign then
-		visitTypeExprList(ctx, node.vars)
-		visitTypeExprList(ctx, node.values)
-	elseif k == K_AstStatExpr then
-		visitTypeExpr(ctx, node.expr)
-	elseif k == K_AstStatReturn then
-		visitTypeExprList(ctx, node.list)
-	elseif k == K_AstStatCompoundAssign then
-		visitTypeExpr(ctx, node.var)
-		visitTypeExpr(ctx, node.value)
-	elseif k == K_AstStatFor then
-		ctx.resolvedLocals[node.var] = BUILTIN_NUMBER
-		ctx.localTypes[node.var] = TY_NUMBER
-		visitTypeExpr(ctx, node.from)
-		visitTypeExpr(ctx, node.to)
-		if node.step ~= 0 then
-			visitTypeExpr(ctx, node.step)
-		end
-		visitTypeStat(ctx, node.body)
-	elseif k == K_AstStatLocalFunction then
-		if ctx.hasTypeAnnotations then
-			local funcNode = nodes[node.func]
-			if funcNode and funcNode.returnAnnotation ~= 0 then
-				local retId = funcNode.returnAnnotation
-				if ctx.kinds[retId] == K_AstTypePackExplicit then
-					local retPack = nodes[retId]
-					if retPack.types ~= 0 and listCounts[retPack.types] >= 1 then
-						ctx.functionReturnTypes[node.name] = listValues[listFirsts[retPack.types]]
-					end
-				end
-			end
-		end
-		visitTypeExpr(ctx, node.func)
-	elseif k == K_AstStatFunction then
-		visitTypeExpr(ctx, node.name)
-		visitTypeExpr(ctx, node.func)
-	elseif k == K_AstStatForIn then
-		visitTypeStatForIn(ctx, node)
-	elseif k == K_AstStatWhile then
-		visitTypeExpr(ctx, node.condition)
-		visitTypeStat(ctx, node.body)
-	elseif k == K_AstStatRepeat then
-		local hasAliases = ctx.hasTypeAliases
-		local top = if hasAliases then pushTypeAliases(ctx, node.body) else 0
-		local bodyNode = nodes[node.body]
-		if bodyNode and bodyNode.body ~= 0 then
-			local first = listFirsts[bodyNode.body]
-			local count = listCounts[bodyNode.body]
-			for i = 0, count - 1 do
-				visitTypeStat(ctx, listValues[first + i])
-			end
-		end
-		visitTypeExpr(ctx, node.condition)
-		if hasAliases then
-			popTypeAliases(ctx, top)
-		end
-	elseif k == K.AstStatTypeFunction then
-		if node.body ~= 0 then
-			visitTypeExpr(ctx, node.body)
-		end
-	elseif k == K.AstStatClass then
-		if node.declModifier == "None" and node.exprName ~= 0 then
-			visitTypeExpr(ctx, node.exprName)
-		end
-		if node.super ~= 0 then
-			visitTypeExpr(ctx, node.super)
-		end
-		if node.members ~= 0 then
-			local first = listFirsts[node.members]
-			local count = listCounts[node.members]
-			local kinds = ctx.kinds
-			for i = 0, count - 1 do
-				local memberId = listValues[first + i]
-				if kinds[memberId] == K.AstClassMethod then
-					local member = nodes[memberId]
-					if member["function"] ~= 0 then
-						visitTypeExpr(ctx, member["function"])
-					end
-				end
-			end
-		end
-	elseif k == K.AstStatError then
-		visitTypeExprList(ctx, node.expressions)
-		if node.statements ~= 0 then
-			local first = listFirsts[node.statements]
-			local count = listCounts[node.statements]
-			for i = 0, count - 1 do
-				visitTypeStat(ctx, listValues[first + i])
-			end
-		end
-	end
-end
-
-@native
-local function runTypeMapRoot(ctx: TypeMapCtx, rootId: number)
-	local rootKind = ctx.kinds[rootId]
-	if rootKind ~= nil then
-		if rootKind == K.AstExprFunction then
-			visitTypeExpr(ctx, rootId)
-		else
-			visitTypeStat(ctx, rootId)
-		end
-	end
-end
-
-local borrowedTypeCtx: TypeMapCtx? = nil
-local typeMapInUse = false
-local EMPTY_TYPE_ANY: any = table.freeze({})
-
-local function buildTypeMap(
-	arena: Arena.ArenaImpl,
-	functionTypes: { [number]: string },
-	localTypes: { [number]: number },
-	exprTypes: { [number]: number },
-	rootId: number,
-	hostVectorType: string?,
-	userdataTypes: { [string]: number },
-	builtinCalls: { [number]: number },
-	globals: { [number]: number },
-	libraryMemberTypeCb: ((string, string) -> number)?,
-	bytecode: any,
-	flags: { [string]: boolean }?,
-	hasTypeAliases: boolean?,
-	symbolByName: { [string]: number }?
-)
-	local symbolMap = symbolByName or arena.symbolMap
-	if symbolMap == nil then
-		local map: { [string]: number } = {}
-		for idx, str in arena.symbols do
-			map[str] = idx
-		end
-		symbolMap = map
-	end
-	local sm = symbolMap :: { [string]: number }
-	local resolvedAliases = if hasTypeAliases == nil then true else hasTypeAliases
-	local hasAnns = arena.hasTypeAnnotations
-	local borrow = not typeMapInUse
-	local ctx: TypeMapCtx
-	if borrow and borrowedTypeCtx ~= nil then
-		typeMapInUse = true
-		local c = borrowedTypeCtx
-		c.arena = arena
-		c.nodes = arena.nodes
-		c.kinds = arena.kinds
-		c.listFirsts = arena.listFirsts
-		c.listCounts = arena.listCounts
-		c.listValues = arena.listValues
-		c.bindings = arena.bindings
-		c.symbols = arena.symbols
-		c.functionTypes = functionTypes
-		c.localTypes = localTypes
-		c.exprTypes = exprTypes
-		c.hostVectorType = hostVectorType
-		c.userdataTypes = userdataTypes
-		c.builtinCalls = builtinCalls
-		c.globals = globals
-		c.libraryMemberTypeCb = libraryMemberTypeCb
-		c.bytecode = bytecode
-		c.hasTypeAliases = resolvedAliases
-		c.hasTypeAnnotations = hasAnns
-		c.aliasDepth = 0
-		if next(c.typeBcMemo) ~= nil then
-			table.clear(c.typeBcMemo)
-		end
-		c.vectorSym = sm["vector"]
-		c.zeroSym = sm["zero"]
-		c.oneSym = sm["one"]
-		c.ipairsSym = sm["ipairs"]
-		c.pairsSym = sm["pairs"]
-		c.compX = sm["x"]
-		c.compY = sm["y"]
-		c.compZ = sm["z"]
-		c.compXU = sm["X"]
-		c.compYU = sm["Y"]
-		c.compZU = sm["Z"]
-		ctx = c
-	else
-		if borrow then
-			typeMapInUse = true
-		end
-		local newCtx: TypeMapCtx = {
-			arena = arena,
-			nodes = arena.nodes,
-			kinds = arena.kinds,
-			listFirsts = arena.listFirsts,
-			listCounts = arena.listCounts,
-			listValues = arena.listValues,
-			bindings = arena.bindings,
-			symbols = arena.symbols,
-			functionTypes = functionTypes,
-			localTypes = localTypes,
-			exprTypes = exprTypes,
-			hostVectorType = hostVectorType,
-			userdataTypes = userdataTypes,
-			builtinCalls = builtinCalls,
-			globals = globals,
-			libraryMemberTypeCb = libraryMemberTypeCb,
-			bytecode = bytecode,
-			hasTypeAliases = resolvedAliases,
-			hasTypeAnnotations = hasAnns,
-			typeAliases = {},
-			typeAliasStackNames = {},
-			typeAliasStackPrev = {},
-			resolvedLocals = table.create(#arena.bindings) :: { [number]: number },
-			resolvedExprs = {},
-			resolvedTypeBcCache = {},
-			typeBcMemo = {},
-			aliasDepth = 0,
-			functionReturnTypes = {},
-			seenAliases = {},
-			vectorSym = sm["vector"],
-			zeroSym = sm["zero"],
-			oneSym = sm["one"],
-			ipairsSym = sm["ipairs"],
-			pairsSym = sm["pairs"],
-			compX = sm["x"],
-			compY = sm["y"],
-			compZ = sm["z"],
-			compXU = sm["X"],
-			compYU = sm["Y"],
-			compZU = sm["Z"],
-		}
-		if borrow then
-			borrowedTypeCtx = newCtx
-		end
-		ctx = newCtx
-	end
-
-	local okTypeMap, typeMapErr = pcall(runTypeMapRoot :: any, ctx, rootId)
-
-	if borrow then
-		table.clear(ctx.typeAliases)
-		table.clear(ctx.typeAliasStackNames)
-		table.clear(ctx.typeAliasStackPrev)
-		table.clear(ctx.resolvedLocals)
-		table.clear(ctx.resolvedExprs)
-		if next(ctx.resolvedTypeBcCache) ~= nil then
-			table.clear(ctx.resolvedTypeBcCache)
-		end
-		if next(ctx.typeBcMemo) ~= nil then
-			table.clear(ctx.typeBcMemo)
-		end
-		ctx.aliasDepth = 0
-		table.clear(ctx.functionReturnTypes)
-		table.clear(ctx.seenAliases)
-		ctx.arena = EMPTY_TYPE_ANY
-		ctx.nodes = EMPTY_TYPE_ANY
-		ctx.kinds = EMPTY_TYPE_ANY
-		ctx.listFirsts = EMPTY_TYPE_ANY
-		ctx.listCounts = EMPTY_TYPE_ANY
-		ctx.listValues = EMPTY_TYPE_ANY
-		ctx.bindings = EMPTY_TYPE_ANY
-		ctx.symbols = EMPTY_TYPE_ANY
-		ctx.functionTypes = EMPTY_TYPE_ANY
-		ctx.localTypes = EMPTY_TYPE_ANY
-		ctx.exprTypes = EMPTY_TYPE_ANY
-		ctx.userdataTypes = EMPTY_TYPE_ANY
-		ctx.builtinCalls = EMPTY_TYPE_ANY
-		ctx.globals = EMPTY_TYPE_ANY
-		ctx.libraryMemberTypeCb = nil
-		ctx.bytecode = nil
-		typeMapInUse = false
-	end
-	if not okTypeMap then
-		error(typeMapErr, 0)
-	end
-end
-
-local function releaseTypeScratch()
-	typeMapInUse = false
-	local c = borrowedTypeCtx :: any
-	if c ~= nil then
-		table.clear(c.typeAliases)
-		table.clear(c.typeAliasStackNames)
-		table.clear(c.typeAliasStackPrev)
-		table.clear(c.resolvedLocals)
-		table.clear(c.resolvedExprs)
-		if next(c.resolvedTypeBcCache) ~= nil then
-			table.clear(c.resolvedTypeBcCache)
-		end
-		if next(c.typeBcMemo) ~= nil then
-			table.clear(c.typeBcMemo)
-		end
-		c.aliasDepth = 0
-		table.clear(c.functionReturnTypes)
-		table.clear(c.seenAliases)
-		c.arena = EMPTY_TYPE_ANY
-		c.nodes = EMPTY_TYPE_ANY
-		c.kinds = EMPTY_TYPE_ANY
-		c.listFirsts = EMPTY_TYPE_ANY
-		c.listCounts = EMPTY_TYPE_ANY
-		c.listValues = EMPTY_TYPE_ANY
-		c.bindings = EMPTY_TYPE_ANY
-		c.symbols = EMPTY_TYPE_ANY
-		c.functionTypes = EMPTY_TYPE_ANY
-		c.localTypes = EMPTY_TYPE_ANY
-		c.exprTypes = EMPTY_TYPE_ANY
-		c.userdataTypes = EMPTY_TYPE_ANY
-		c.builtinCalls = EMPTY_TYPE_ANY
-		c.globals = EMPTY_TYPE_ANY
-		c.libraryMemberTypeCb = nil
-		c.bytecode = nil
-	end
-end
-
-local band = bit32.band
-local bor = bit32.bor
-local bxor = bit32.bxor
-local lshift = bit32.lshift
-local rshift = bit32.rshift
-local btest = bit32.btest
-
+-- Cost model (un-aliased bit32.* for native FASTCALL)
 local K_LITERAL = 0xff
-
-local EXTRA_LO: { number } = table.create(256, 0)
-local EXTRA_HI: { number } = table.create(256, 0)
+local EXTRA_LO: { number }, EXTRA_HI: { number } = table.create(256, 0), table.create(256, 0)
 for m = 0, 254 do
-	EXTRA_LO[m + 1] = 1
-		+ (if btest(m, 2) then 0x100 else 0)
-		+ (if btest(m, 4) then 0x10000 else 0)
-		+ (if btest(m, 8) then 0x1000000 else 0)
-	EXTRA_HI[m + 1] = (if btest(m, 16) then 1 else 0)
-		+ (if btest(m, 32) then 0x100 else 0)
-		+ (if btest(m, 64) then 0x10000 else 0)
-		+ (if btest(m, 128) then 0x1000000 else 0)
+	local lo, hi = 1, 0
+	for b = 1, 3 do
+		lo += if bit32.btest(m, bit32.lshift(1, b)) then bit32.lshift(1, b * 8) else 0
+	end
+	for b = 0, 3 do
+		hi += if bit32.btest(m, bit32.lshift(1, b + 4)) then bit32.lshift(1, b * 8) else 0
+	end
+	EXTRA_LO[m + 1], EXTRA_HI[m + 1] = lo, hi
 end
-EXTRA_LO[256] = 0
-EXTRA_HI[256] = 0
 table.freeze(EXTRA_LO)
 table.freeze(EXTRA_HI)
-
-@native
-local function parallelAddSat32(x: number, y: number): number
+local function pAdd32(x: number, y: number): number
 	local r = x + y
-	local s = band(r, 0x80808080)
-	return bor(bxor(r, s), s - rshift(s, 7))
+	local s = bit32.band(r, 0x80808080)
+	return bit32.bor(bit32.bxor(r, s), s - bit32.rshift(s, 7))
 end
-
-@native
-local function addCost(hasParams: boolean, x: number, y: number): number
-	if not hasParams then
-		local s = x + y
-		return if s > 0x7f then 0x7f else s
-	end
-	local r = x + y
-	local s = band(r, 0x80808080)
-	return bor(bxor(r, s), s - rshift(s, 7))
+local function addCost(hp: boolean, x: number, y: number): number
+	return if x == 0 or y == 0 then x + y elseif not hp then (if x + y > 0x7f then 0x7f else x + y) else pAdd32(x, y)
 end
-
-@native
-local function parallelMulSat32(a: number, b: number): number
+local function addHi(x: number, y: number): number
+	return if x == 0 or y == 0 then x + y else pAdd32(x, y)
+end
+local function addPair(hp: boolean, aLo: number, aHi: number, bLo: number, bHi: number): (number, number)
+	return addCost(hp, aLo, bLo), addHi(aHi, bHi)
+end
+local function pMul32(a: number, b: number): number
 	local bs = if b < 127 then b else 127
-	local l = bs * band(a, 0x007f007f)
-	local h = bs * band(rshift(a, 8), 0x007f007f)
-	local ls = l + 0x7f807f80
-	local hs = h + 0x7f807f80
-	local s = bor(band(hs, 0x80008000), rshift(band(ls, 0x80008000), 8))
-	local r = bor(lshift(band(h, 0x007f007f), 8), band(l, 0x007f007f))
-	return bor(r, s - rshift(s, 7))
+	local l, h = bs * bit32.band(a, 0x007f007f), bs * bit32.band(bit32.rshift(a, 8), 0x007f007f)
+	local s = bit32.bor(bit32.band(h + 0x7f807f80, 0x80008000), bit32.rshift(bit32.band(l + 0x7f807f80, 0x80008000), 8))
+	local m = bit32.bor(bit32.lshift(bit32.band(h, 0x007f007f), 8), bit32.band(l, 0x007f007f))
+	return bit32.bor(m, s - bit32.rshift(s, 7))
 end
-
-type CostCtx = {
-	arena: Arena.ArenaImpl,
-	nodes: { [number]: any },
-	kinds: { number },
-	listFirsts: { number },
-	listCounts: { number },
-	listValues: { [number]: any },
-	builtins: { [number]: number },
-	hasBuiltins: boolean,
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	hasConstants: boolean,
-	varMasks: { [number]: number },
-	hasParams: boolean,
-	resLo: number,
-	resHi: number,
-	termCache: { [number]: boolean }?,
-}
-
-local borrowedCostCtx: CostCtx? = nil
-local borrowedVarMasks: { [number]: number } = {}
-local costCtxInUse = false
-
-@native
+local function isInt16(v: number): boolean
+	return v >= -32767 and v <= 32767 and math.modf(v) == v
+end
 local function getTripCount(from: number, to: number, step: number): number
-	local fromi = if from >= -32767 and from <= 32767 and math.modf(from) == from then from else nil
-	local toi = if to >= -32767 and to <= 32767 and math.modf(to) == to then to else nil
-	local stepi = if step >= -32767 and step <= 32767 and math.modf(step) == step then step else nil
-
-	if fromi == nil or toi == nil or stepi == nil or stepi == 0 then
+	if not (isInt16(from) and isInt16(to) and isInt16(step) and step ~= 0) then
 		return -1
 	end
-
-	if (stepi < 0 and toi > fromi) or (stepi > 0 and toi < fromi) then
-		return 0
-	end
-
-	return math.modf((toi - fromi) / stepi) + 1
+	return if (step < 0 and to > from) or (step > 0 and to < from) then 0 else math.modf((to - from) / step) + 1
 end
-
-@native
-local function getCostNumber(ctx: CostCtx, nodeId: number): number?
-	if ctx.constTypes[nodeId] == CT_Number then
-		return ctx.constVals[nodeId] :: number
-	end
-	return nil
-end
-
-local visitCostStat: (CostCtx, number) -> ()
-
-@native
-local function modelExprCost(ctx: CostCtx, nodeId: number): (number, number, number)
-	if ctx.hasConstants and ctx.constTypes[nodeId] ~= nil then
-		return 0, 0, K_LITERAL
-	end
-
-	local k = ctx.kinds[nodeId]
-	if k == nil then
-		return 0, 0, 0
-	end
-
-	if k <= K_AstExprVarargs then
-		if k == K_AstExprLocal then
-			return 0, 0, ctx.varMasks[ctx.nodes[nodeId]["local"]] or 0
-		elseif k >= K_AstExprConstantNil and k <= K_AstExprConstantString then
-			return 0, 0, K_LITERAL
-		elseif k == K_AstExprGlobal then
-			return 1, 0, 0
-		elseif k == K_AstExprGroup then
-			return modelExprCost(ctx, ctx.nodes[nodeId].expr)
-		elseif k == K_AstExprVarargs then
-			return 3, 0, 0
+local function modelCost(
+	ctx: any,
+	rootId: number,
+	varsListId: number,
+	singleVarId: number,
+	termCache: any?
+): (number, number)
+	local arena, nodes, kinds, lf, lc, lv =
+		ctx.arena, ctx.nodes, ctx.kinds, ctx.listFirsts, ctx.listCounts, ctx.listValues
+	local builtins, cT, cV = ctx.builtins, ctx.constTypes, ctx.constVals
+	local hasBi, hasConst = ctx.hasBuiltins == true or ctx.inlineBuiltinTop > 0, ctx.foldedOnce == true
+	local fConstFix = ctx.flags ~= nil and ctx.flags.LuauCompileConstantRecordFix == true
+	local fIife = ctx.flags ~= nil and ctx.flags.LuauCompileConstantModelIife == true
+	local varMasks: { [number]: number }, hasParams, resLo, resHi = {}, false, 0, 0
+	if varsListId ~= 0 and lc[varsListId] > 0 then
+		hasParams = true
+		for i = 0, math.min(lc[varsListId], 7) - 1 do
+			varMasks[lv[lf[varsListId] + i]] = bit32.lshift(1, i + 1)
 		end
-		return 0, 0, 0
+	elseif singleVarId ~= 0 then
+		hasParams, varMasks[singleVarId] = true, 2
 	end
 
-	local hasParams = ctx.hasParams
-	local node = ctx.nodes[nodeId]
-	if k == K_AstExprBinary then
-		local lLo, lHi, lMask = modelExprCost(ctx, node.left)
-		local rLo, rHi, rMask = modelExprCost(ctx, node.right)
-		local newMask = band(lMask, rMask)
-		local oLo = if lLo == 0 then rLo elseif rLo == 0 then lLo else addCost(hasParams, lLo, rLo)
-		local oHi = if lHi == 0 then rHi elseif rHi == 0 then lHi else parallelAddSat32(lHi, rHi)
-		if newMask ~= K_LITERAL then
-			local exLo = EXTRA_LO[newMask + 1]
-			oLo = if oLo == 0 then exLo else addCost(hasParams, oLo, exLo)
-			if newMask >= 16 then
-				local exHi = EXTRA_HI[newMask + 1]
-				oHi = if oHi == 0 then exHi else parallelAddSat32(oHi, exHi)
+	local visitStat: (number) -> ()
+	local function span(id: number): (number, number)
+		return if id ~= 0 then lf[id] else 0, if id ~= 0 then lc[id] else 0
+	end
+	local function accRes(lo: number, hi: number, _: number?)
+		resLo, resHi = addCost(hasParams, resLo, lo), addHi(resHi, hi)
+	end
+	local function modelExpr(nodeId: number): (number, number, number)
+		if hasConst then
+			local ct = cT[nodeId]
+			if ct ~= nil and (not fConstFix or ct ~= CT_Unk) then
+				return 0, 0, K_LITERAL
 			end
 		end
-		return oLo, oHi, newMask
-	elseif k == K_AstExprIndexName then
-		local innerId = node.expr
-		if ctx.kinds[innerId] == K_AstExprLocal and not (ctx.hasConstants and ctx.constTypes[innerId] ~= nil) then
-			return 1, 0, 0
-		end
-		local eLo, eHi = modelExprCost(ctx, innerId)
-		return if eLo == 0 then 1 else addCost(hasParams, eLo, 1), eHi, 0
-	elseif k == K_AstExprCall then
-		local bfid = if ctx.hasBuiltins then ctx.builtins[nodeId] else nil
-		local isBuiltin = bfid ~= nil and bfid ~= LBF_NONE
-		local argsFirst = if node.args ~= 0 then ctx.listFirsts[node.args] else 0
-		local argsCount = if node.args ~= 0 then ctx.listCounts[node.args] else 0
-		local builtinShort = isBuiltin and argsCount <= 3
-
-		local cLo = if isBuiltin then 2 else 3
-		local cHi = 0
-		if not isBuiltin then
-			local fLo, fHi = modelExprCost(ctx, node.func)
-			if fLo ~= 0 then
-				cLo = addCost(hasParams, cLo, fLo)
+		local k = kinds[nodeId]
+		if k == nil then
+			return 0, 0, 0
+		elseif k <= K.AstExprVarargs then
+			if k == K_Loc then
+				return 0, 0, varMasks[nodes[nodeId]["local"]] or 0
+			elseif k >= K.AstExprConstantNil and k <= K.AstExprConstantString then
+				return 0, 0, K_LITERAL
+			elseif k == K_Glb then
+				return 1, 0, 0
+			elseif k == K.AstExprGroup then
+				return modelExpr(nodes[nodeId].expr)
 			end
-			if fHi ~= 0 then
-				cHi = parallelAddSat32(cHi, fHi)
-			end
+			return if k == K.AstExprVarargs then 3 else 0, 0, 0
 		end
-		if argsCount > 0 then
-			local listValues = ctx.listValues
-			for i = 0, argsCount - 1 do
-				local aLo, aHi = modelExprCost(ctx, listValues[argsFirst + i])
-				if aLo == 0 and aHi == 0 and not builtinShort then
-					cLo = addCost(hasParams, cLo, 1)
+		local hp, node = hasParams, nodes[nodeId]
+		if k == K_Bin then
+			local lLo, lHi, lM = modelExpr(node.left)
+			local rLo, rHi, rM = modelExpr(node.right)
+			local mask, oLo, oHi = bit32.band(lM, rM), addCost(hp, lLo, rLo), addHi(lHi, rHi)
+			if mask ~= K_LITERAL then
+				oLo = addCost(hp, oLo, EXTRA_LO[mask + 1])
+				if mask >= 16 then
+					oHi = addHi(oHi, EXTRA_HI[mask + 1])
+				end
+			end
+			return oLo, oHi, mask
+		elseif k == K_IdxN then
+			local inner = node.expr
+			if kinds[inner] == K_Loc then
+				local ct = if hasConst then cT[inner] else nil
+				if ct == nil or (fConstFix and ct == CT_Unk) then
+					return 1, 0, 0
+				end
+			end
+			local eLo, eHi = modelExpr(inner)
+			return addCost(hp, eLo, 1), eHi, 0
+		elseif k == K_Call then
+			local bfid = if hasBi then builtins[nodeId] else nil
+			local isBi = bfid ~= nil and bfid ~= 0
+			local af, ac = span(node.args)
+			local biShort, cLo: number, cHi: number = isBi and ac <= 3, if isBi then 2 else 3, 0
+			if not isBi then
+				local fLo, fHi = modelExpr(node.func)
+				cLo, cHi = addPair(hp, cLo, cHi, fLo, fHi)
+			end
+			for i = 0, ac - 1 do
+				local aLo, aHi = modelExpr(lv[af + i])
+				if aLo == 0 and aHi == 0 and not biShort then
+					cLo = addCost(hp, cLo, 1)
 				else
-					if aLo ~= 0 then
-						cLo = addCost(hasParams, cLo, aLo)
+					cLo, cHi = addPair(hp, cLo, cHi, aLo, aHi)
+				end
+			end
+			if fIife then
+				local fnId = CompilerFolding.unwrapExprOfType(arena, node.func, K.AstExprFunction)
+				if fnId ~= 0 then
+					local svM, svP, svL, svH = varMasks, hasParams, resLo, resHi
+					varMasks, hasParams, resLo, resHi = {}, false, 0, 0
+					visitStat(nodes[fnId].body)
+					local iLo, iHi = resLo, resHi
+					varMasks, hasParams, resLo, resHi = svM, svP, svL, svH
+					cLo, cHi = addPair(hp, cLo, cHi, iLo, iHi)
+				end
+			end
+			return cLo, cHi, 0
+		elseif k == K.AstExprIndexExpr then
+			local eLo, eHi = modelExpr(node.expr)
+			local iLo, iHi = modelExpr(node.index)
+			return addCost(hp, addCost(hp, eLo, iLo), 1), addHi(eHi, iHi), 0
+		elseif k == K.AstExprTable then
+			local cLo: number, cHi: number = 10, 0
+			if node.items ~= 0 then
+				for i = lf[node.items], lf[node.items] + lc[node.items] - 1 do
+					local it = lv[i]
+					if it.key ~= 0 then
+						local kLo, kHi = modelExpr(it.key)
+						cLo, cHi = addPair(hp, cLo, cHi, kLo, kHi)
 					end
-					if aHi ~= 0 then
-						cHi = parallelAddSat32(cHi, aHi)
-					end
+					local vLo, vHi = modelExpr(it.value)
+					cLo, cHi = addPair(hp, cLo, cHi, addCost(hp, vLo, 1), vHi)
 				end
 			end
-		end
-		return cLo, cHi, 0
-	elseif k == K_AstExprIndexExpr then
-		local eLo, eHi = modelExprCost(ctx, node.expr)
-		local iLo, iHi = modelExprCost(ctx, node.index)
-		local sLo = if eLo == 0 then iLo elseif iLo == 0 then eLo else addCost(hasParams, eLo, iLo)
-		return if sLo == 0 then 1 else addCost(hasParams, sLo, 1),
-			if eHi == 0 then iHi elseif iHi == 0 then eHi else parallelAddSat32(eHi, iHi),
-			0
-	elseif k == K_AstExprTable then
-		local cLo = 10
-		local cHi = 0
-		if node.items ~= 0 then
-			local first = ctx.listFirsts[node.items]
-			local count = ctx.listCounts[node.items]
-			local listValues = ctx.listValues
-			for i = 0, count - 1 do
-				local item = listValues[first + i]
-				if item.key ~= 0 then
-					local kLo, kHi = modelExprCost(ctx, item.key)
-					if kLo ~= 0 then
-						cLo = addCost(hasParams, cLo, kLo)
-					end
-					if kHi ~= 0 then
-						cHi = if cHi == 0 then kHi else parallelAddSat32(cHi, kHi)
-					end
-				end
-				local vLo, vHi = modelExprCost(ctx, item.value)
-				cLo = addCost(hasParams, cLo, if vLo == 0 then 1 else addCost(hasParams, vLo, 1))
-				if vHi ~= 0 then
-					cHi = if cHi == 0 then vHi else parallelAddSat32(cHi, vHi)
+			return cLo, cHi, 0
+		elseif k == K.AstExprUnary then
+			local eLo, eHi, eM = modelExpr(node.expr)
+			if eM == K_LITERAL then
+				return eLo, eHi, K_LITERAL
+			end
+			return addCost(hp, eLo, EXTRA_LO[eM + 1]), if eM >= 16 then addHi(eHi, EXTRA_HI[eM + 1]) else eHi, eM
+		elseif k == K.AstExprFunction then
+			return 10, 0, 0
+		elseif k == K.AstExprTypeAssertion or k == K.AstExprInstantiate then
+			return modelExpr(node.expr)
+		elseif k == K.AstExprIfElse then
+			local cLo, cHi, cM = modelExpr(node.condition)
+			local cl = node.conditionLocal
+			if cl and cl ~= 0 and cM ~= 0 then
+				varMasks[cl] = cM
+			end
+			local tLo, tHi = modelExpr(node.trueExpr)
+			local fLo, fHi = modelExpr(node.falseExpr)
+			return addCost(hp, addCost(hp, cLo, tLo), addCost(hp, fLo, 2)), addHi(addHi(cHi, tHi), fHi), 0
+		elseif k == K.AstExprInterpString then
+			local cLo: number, cHi: number = 3, 0
+			if node.expressions ~= 0 then
+				for i = lf[node.expressions], lf[node.expressions] + lc[node.expressions] - 1 do
+					local sLo, sHi = modelExpr(lv[i])
+					cLo, cHi = addPair(hp, cLo, cHi, sLo, sHi)
 				end
 			end
+			return cLo, cHi, 0
 		end
-		return cLo, cHi, 0
-	elseif k == K_AstExprUnary then
-		local eLo, eHi, eMask = modelExprCost(ctx, node.expr)
-		if eMask == K_LITERAL then
-			return eLo, eHi, K_LITERAL
-		end
-		local exLo = EXTRA_LO[eMask + 1]
-		return if eLo == 0 then exLo elseif exLo == 0 then eLo else addCost(hasParams, eLo, exLo),
-			if eMask >= 16 then parallelAddSat32(eHi, EXTRA_HI[eMask + 1]) else eHi,
-			eMask
-	elseif k == K_AstExprFunction then
-		return 10, 0, 0
-	elseif k == K_AstExprTypeAssertion or k == K_AstExprInstantiate then
-		return modelExprCost(ctx, node.expr)
-	elseif k == K_AstExprIfElse then
-		local cLo, cHi, cMask = modelExprCost(ctx, node.condition)
-		if node.conditionLocal and node.conditionLocal ~= 0 and cMask ~= 0 then
-			ctx.varMasks[node.conditionLocal] = cMask
-		end
-		local tLo, tHi = modelExprCost(ctx, node.trueExpr)
-		local fLo, fHi = modelExprCost(ctx, node.falseExpr)
-		local oLo = if cLo == 0 then tLo elseif tLo == 0 then cLo else addCost(hasParams, cLo, tLo)
-		local fPlus2 = if fLo == 0 then 2 else addCost(hasParams, fLo, 2)
-		oLo = if oLo == 0 then fPlus2 else addCost(hasParams, oLo, fPlus2)
-		local oHi = if cHi == 0 then tHi elseif tHi == 0 then cHi else parallelAddSat32(cHi, tHi)
-		if fHi ~= 0 then
-			oHi = if oHi == 0 then fHi else parallelAddSat32(oHi, fHi)
-		end
-		return oLo, oHi, 0
-	elseif k == K_AstExprInterpString then
-		local cLo = 3
-		local cHi = 0
-		if node.expressions ~= 0 then
-			local first = ctx.listFirsts[node.expressions]
-			local count = ctx.listCounts[node.expressions]
-			local listValues = ctx.listValues
-			for i = 0, count - 1 do
-				local sLo, sHi = modelExprCost(ctx, listValues[first + i])
-				if sLo ~= 0 then
-					cLo = addCost(hasParams, cLo, sLo)
-				end
-				if sHi ~= 0 then
-					cHi = if cHi == 0 then sHi else parallelAddSat32(cHi, sHi)
-				end
-			end
-		end
-		return cLo, cHi, 0
+		return 0, 0, 0
 	end
-
-	return 0, 0, 0
-end
-
-@native
-local function assignCostVar(ctx: CostCtx, exprId: number)
-	if ctx.kinds[exprId] == K_AstExprLocal then
-		local locId = ctx.nodes[exprId]["local"]
-		if ctx.varMasks[locId] ~= nil then
-			ctx.varMasks[locId] = 0
+	local function loopCost(bodyId: number, iterLo: number, iterHi: number, factor: number)
+		local svLo, svHi, hp = resLo, resHi, hasParams
+		resLo, resHi = 0, 0
+		visitStat(bodyId)
+		local sumLo, sumHi = addCost(hp, resLo, iterLo), addHi(resHi, iterHi)
+		local bodyLo = if sumLo == 0
+			then 0
+			elseif not hp then math.min(0x7f, sumLo * math.min(factor, 127))
+			else pMul32(sumLo, factor)
+		resLo, resHi = addCost(hp, svLo, bodyLo), if sumHi ~= 0 then addHi(svHi, pMul32(sumHi, factor)) else svHi
+	end
+	local function accExpr(id: number)
+		if id ~= 0 then
+			accRes(modelExpr(id))
 		end
 	end
-end
-
-@native
-local function loopCost(ctx: CostCtx, bodyId: number, iterLo: number, iterHi: number, factor: number?)
-	local savedLo = ctx.resLo
-	local savedHi = ctx.resHi
-	ctx.resLo = 0
-	ctx.resHi = 0
-
-	visitCostStat(ctx, bodyId)
-
-	local f = factor or 3
-	local hasParams = ctx.hasParams
-	local curLo = ctx.resLo
-	local sumLo = if curLo == 0 then iterLo elseif iterLo == 0 then curLo else addCost(hasParams, curLo, iterLo)
-	local bodyLo: number
-	if sumLo == 0 then
-		bodyLo = 0
-	elseif not hasParams then
-		local m = sumLo * (if f < 127 then f else 127)
-		bodyLo = if m > 0x7f then 0x7f else m
-	else
-		bodyLo = parallelMulSat32(sumLo, f)
-	end
-	ctx.resLo = if savedLo == 0 then bodyLo elseif bodyLo == 0 then savedLo else addCost(hasParams, savedLo, bodyLo)
-
-	local curHi = ctx.resHi
-	if curHi ~= 0 or iterHi ~= 0 then
-		local sumHi = if curHi == 0 then iterHi elseif iterHi == 0 then curHi else parallelAddSat32(curHi, iterHi)
-		local bodyHi = parallelMulSat32(sumHi, f)
-		ctx.resHi = if savedHi == 0 then bodyHi else parallelAddSat32(savedHi, bodyHi)
-	else
-		ctx.resHi = savedHi
-	end
-end
-
-@native
-local function visitCostStatAssign(ctx: CostCtx, node: any)
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	local varsFirst = if node.vars ~= 0 then listFirsts[node.vars] else 0
-	local varsCount = if node.vars ~= 0 then listCounts[node.vars] else 0
-	local valsFirst = if node.values ~= 0 then listFirsts[node.values] else 0
-	local valsCount = if node.values ~= 0 then listCounts[node.values] else 0
-	if varsCount > 0 then
-		for i = 0, varsCount - 1 do
-			assignCostVar(ctx, listValues[varsFirst + i])
-		end
-	end
-	local hasParams = ctx.hasParams
-	local resLo = ctx.resLo
-	local resHi = ctx.resHi
-	local maxCount = if varsCount > valsCount then varsCount else valsCount
-	for i = 0, maxCount - 1 do
-		local acLo = 0
-		local acHi = 0
-		if i < varsCount then
-			local vLo, vHi = modelExprCost(ctx, listValues[varsFirst + i])
-			acLo = vLo
-			acHi = vHi
-		end
-		if i < valsCount then
-			local eLo, eHi = modelExprCost(ctx, listValues[valsFirst + i])
-			if eLo ~= 0 then
-				acLo = if acLo == 0 then eLo else addCost(hasParams, acLo, eLo)
-			end
-			if eHi ~= 0 then
-				acHi = if acHi == 0 then eHi else parallelAddSat32(acHi, eHi)
-			end
-		end
-		if band(acLo, 0x7f) == 0 then
-			resLo = if resLo == 0 then 1 else addCost(hasParams, resLo, 1)
-		else
-			resLo = if resLo == 0 then acLo else addCost(hasParams, resLo, acLo)
-			if acHi ~= 0 then
-				resHi = if resHi == 0 then acHi else parallelAddSat32(resHi, acHi)
+	local function accList(listId: number)
+		if listId ~= 0 then
+			for i = lf[listId], lf[listId] + lc[listId] - 1 do
+				accRes(modelExpr(lv[i]))
 			end
 		end
 	end
-	ctx.resLo = resLo
-	ctx.resHi = resHi
-end
-
-@native
-local function visitCostStatIf(ctx: CostCtx, node: any)
-	local constTypes = ctx.constTypes
-	local constVals = ctx.constVals
-	local condId = node.condition
-	if node.conditionLocal and node.conditionLocal ~= 0 then
-		local _, _, argMask = modelExprCost(ctx, condId)
-		if argMask ~= 0 then
-			ctx.varMasks[node.conditionLocal] = argMask
+	function visitStat(nodeId: number)
+		local hp = hasParams
+		if nodeId == 0 or (not hp and resLo == 0x7f) or (resLo == 0x7f7f7f7f and resHi == 0x7f7f7f7f) then
+			return
 		end
-	end
-	if ctx.hasConstants then
-		local ct = constTypes[condId]
-		if ct ~= nil and ct ~= CT_Unknown then
-			if ct == CT_Nil or (ct == CT_Boolean and constVals[condId] == false) then
-				if node.elsebody ~= 0 then
-					visitCostStat(ctx, node.elsebody)
-				end
-				return
-			else
-				visitCostStat(ctx, node.thenbody)
-				return
-			end
+		local k = kinds[nodeId]
+		if k == nil then
+			return
+		elseif k == K.AstStatBreak or k == K.AstStatContinue then
+			resLo = addCost(hp, resLo, 1)
+			return
 		end
-	end
-	local hasParams = ctx.hasParams
-	local extra = 1 + (if node.elsebody ~= 0 and ctx.kinds[node.elsebody] ~= K_AstStatIf then 1 else 0)
-	local condLo, condHi = modelExprCost(ctx, condId)
-	local addLo = if condLo == 0 then extra else addCost(hasParams, condLo, extra)
-	ctx.resLo = if ctx.resLo == 0 then addLo else addCost(hasParams, ctx.resLo, addLo)
-	if condHi ~= 0 then
-		ctx.resHi = if ctx.resHi == 0 then condHi else parallelAddSat32(ctx.resHi, condHi)
-	end
-	visitCostStat(ctx, node.thenbody)
-	if node.elsebody ~= 0 then
-		visitCostStat(ctx, node.elsebody)
-	end
-end
-
-@native
-local function visitCostStatFor(ctx: CostCtx, node: any)
-	local hasParams = ctx.hasParams
-	local fLo, fHi = modelExprCost(ctx, node.from)
-	local tLo, tHi = modelExprCost(ctx, node.to)
-	local resLo = ctx.resLo
-	if fLo ~= 0 then
-		resLo = if resLo == 0 then fLo else addCost(hasParams, resLo, fLo)
-	end
-	if tLo ~= 0 then
-		resLo = if resLo == 0 then tLo else addCost(hasParams, resLo, tLo)
-	end
-	local resHi = ctx.resHi
-	if fHi ~= 0 then
-		resHi = if resHi == 0 then fHi else parallelAddSat32(resHi, fHi)
-	end
-	if tHi ~= 0 then
-		resHi = if resHi == 0 then tHi else parallelAddSat32(resHi, tHi)
-	end
-
-	if node.step ~= 0 then
-		local sLo, sHi = modelExprCost(ctx, node.step)
-		if sLo ~= 0 then
-			resLo = if resLo == 0 then sLo else addCost(hasParams, resLo, sLo)
-		end
-		if sHi ~= 0 then
-			resHi = if resHi == 0 then sHi else parallelAddSat32(resHi, sHi)
-		end
-	end
-	ctx.resLo = resLo
-	ctx.resHi = resHi
-
-	local tripCount = -1
-	local fromVal = getCostNumber(ctx, node.from)
-	local toVal = getCostNumber(ctx, node.to)
-	local stepVal = if node.step ~= 0 then getCostNumber(ctx, node.step) else 1
-	if fromVal ~= nil and toVal ~= nil and stepVal ~= nil then
-		tripCount = getTripCount(fromVal, toVal, stepVal)
-	end
-	loopCost(ctx, node.body, 1, 0, if tripCount < 0 then 3 else tripCount)
-end
-
-@native
-function visitCostStat(ctx: CostCtx, nodeId: number)
-	if nodeId == 0 then
-		return
-	end
-	local hasParams = ctx.hasParams
-	if (not hasParams and ctx.resLo == 0x7f) or (ctx.resLo == 0x7f7f7f7f and ctx.resHi == 0x7f7f7f7f) then
-		return
-	end
-	local kinds = ctx.kinds
-	local k = kinds[nodeId]
-	if k == nil then
-		return
-	end
-	if k == K_AstStatBreak or k == K_AstStatContinue then
-		ctx.resLo = if ctx.resLo == 0 then 1 else addCost(hasParams, ctx.resLo, 1)
-		return
-	end
-	local nodes = ctx.nodes
-	local node = nodes[nodeId]
-	if not node then
-		return
-	end
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	if k == K_AstStatBlock then
-		if node.body ~= 0 then
-			local first = listFirsts[node.body]
-			local count = listCounts[node.body]
-			local constTypes = ctx.constTypes
-			local constVals = ctx.constVals
-			local termCache = ctx.termCache
-			for i = 0, count - 1 do
-				if (not hasParams and ctx.resLo == 0x7f) or (ctx.resLo == 0x7f7f7f7f and ctx.resHi == 0x7f7f7f7f) then
-					break
-				end
-				local statId = listValues[first + i]
-				visitCostStat(ctx, statId)
-				if i < count - 1 then
-					local sk = kinds[statId]
-					if sk == K_AstStatReturn or sk == K_AstStatBreak or sk == K_AstStatContinue then
+		local node = nodes[nodeId]
+		if k == K_Blk then
+			if node.body ~= 0 then
+				local f, n = lf[node.body], lc[node.body]
+				for i = 0, n - 1 do
+					if (not hp and resLo == 0x7f) or (resLo == 0x7f7f7f7f and resHi == 0x7f7f7f7f) then
 						break
-					elseif
-						(sk == K_AstStatBlock or sk == K_AstStatIf)
-						and CompilerFolding.alwaysTerminates(ctx.arena, constTypes, constVals, statId, termCache)
+					end
+					local sid = lv[f + i]
+					visitStat(sid)
+					if
+						i < n - 1
+						and TERM_K[kinds[sid]]
+						and CompilerFolding.alwaysTerminates(arena, cT, cV, sid, termCache)
 					then
 						break
 					end
 				end
 			end
-		end
-	elseif k == K_AstStatLocal then
-		if node.values ~= 0 then
-			local valsFirst = listFirsts[node.values]
-			local valsCount = listCounts[node.values]
-			local varsFirst = if node.vars ~= 0 then listFirsts[node.vars] else 0
-			local varsCount = if node.vars ~= 0 then listCounts[node.vars] else 0
-			local resLo = ctx.resLo
-			local resHi = ctx.resHi
-			for i = 0, valsCount - 1 do
-				local aLo, aHi, aMask = modelExprCost(ctx, listValues[valsFirst + i])
-				if aMask ~= 0 and varsCount > 0 and i < varsCount then
-					ctx.varMasks[listValues[varsFirst + i]] = aMask
-				end
-				if aLo ~= 0 then
-					resLo = if resLo == 0 then aLo else addCost(hasParams, resLo, aLo)
-				end
-				if aHi ~= 0 then
-					resHi = if resHi == 0 then aHi else parallelAddSat32(resHi, aHi)
-				end
-			end
-			ctx.resLo = resLo
-			ctx.resHi = resHi
-		end
-	elseif k == K_AstStatIf then
-		visitCostStatIf(ctx, node)
-	elseif k == K_AstStatAssign then
-		visitCostStatAssign(ctx, node)
-	elseif k == K_AstStatExpr then
-		local eLo, eHi = modelExprCost(ctx, node.expr)
-		if eLo ~= 0 then
-			ctx.resLo = if ctx.resLo == 0 then eLo else addCost(hasParams, ctx.resLo, eLo)
-		end
-		if eHi ~= 0 then
-			ctx.resHi = if ctx.resHi == 0 then eHi else parallelAddSat32(ctx.resHi, eHi)
-		end
-	elseif k == K_AstStatReturn then
-		if node.list ~= 0 then
-			local first = listFirsts[node.list]
-			local count = listCounts[node.list]
-			local resLo = ctx.resLo
-			local resHi = ctx.resHi
-			for i = 0, count - 1 do
-				local eLo, eHi = modelExprCost(ctx, listValues[first + i])
-				if eLo ~= 0 then
-					resLo = if resLo == 0 then eLo else addCost(hasParams, resLo, eLo)
-				end
-				if eHi ~= 0 then
-					resHi = if resHi == 0 then eHi else parallelAddSat32(resHi, eHi)
-				end
-			end
-			ctx.resLo = resLo
-			ctx.resHi = resHi
-		end
-	elseif k == K_AstStatCompoundAssign then
-		assignCostVar(ctx, node.var)
-		local extra = if kinds[node.var] == K_AstExprLocal then 1 else 2
-		local varLo, varHi = modelExprCost(ctx, node.var)
-		local valLo, valHi = modelExprCost(ctx, node.value)
-		local resLo = if ctx.resLo == 0 then extra else addCost(hasParams, ctx.resLo, extra)
-		if varLo ~= 0 then
-			resLo = addCost(hasParams, resLo, varLo)
-		end
-		if valLo ~= 0 then
-			resLo = addCost(hasParams, resLo, valLo)
-		end
-		ctx.resLo = resLo
-		if varHi ~= 0 or valHi ~= 0 then
-			local resHi = ctx.resHi
-			if varHi ~= 0 then
-				resHi = if resHi == 0 then varHi else parallelAddSat32(resHi, varHi)
-			end
-			if valHi ~= 0 then
-				resHi = if resHi == 0 then valHi else parallelAddSat32(resHi, valHi)
-			end
-			ctx.resHi = resHi
-		end
-	elseif k == K_AstStatFor then
-		visitCostStatFor(ctx, node)
-	elseif k == K_AstStatLocalFunction then
-		local fLo, fHi = modelExprCost(ctx, node.func)
-		if fLo ~= 0 then
-			ctx.resLo = if ctx.resLo == 0 then fLo else addCost(hasParams, ctx.resLo, fLo)
-		end
-		if fHi ~= 0 then
-			ctx.resHi = if ctx.resHi == 0 then fHi else parallelAddSat32(ctx.resHi, fHi)
-		end
-	elseif k == K_AstStatFunction then
-		local nLo, nHi = modelExprCost(ctx, node.name)
-		local fLo, fHi = modelExprCost(ctx, node.func)
-		local resLo = ctx.resLo
-		if nLo ~= 0 then
-			resLo = if resLo == 0 then nLo else addCost(hasParams, resLo, nLo)
-		end
-		if fLo ~= 0 then
-			resLo = if resLo == 0 then fLo else addCost(hasParams, resLo, fLo)
-		end
-		ctx.resLo = resLo
-		if nHi ~= 0 or fHi ~= 0 then
-			local resHi = ctx.resHi
-			if nHi ~= 0 then
-				resHi = if resHi == 0 then nHi else parallelAddSat32(resHi, nHi)
-			end
-			if fHi ~= 0 then
-				resHi = if resHi == 0 then fHi else parallelAddSat32(resHi, fHi)
-			end
-			ctx.resHi = resHi
-		end
-	elseif k == K_AstStatForIn then
-		if node.values ~= 0 then
-			local first = listFirsts[node.values]
-			local count = listCounts[node.values]
-			local resLo = ctx.resLo
-			local resHi = ctx.resHi
-			for i = 0, count - 1 do
-				local vLo, vHi = modelExprCost(ctx, listValues[first + i])
-				if vLo ~= 0 then
-					resLo = if resLo == 0 then vLo else addCost(hasParams, resLo, vLo)
-				end
-				if vHi ~= 0 then
-					resHi = if resHi == 0 then vHi else parallelAddSat32(resHi, vHi)
-				end
-			end
-			ctx.resLo = resLo
-			ctx.resHi = resHi
-		end
-		loopCost(ctx, node.body, 1, 0, 3)
-	elseif k == K_AstStatWhile then
-		local condLo, condHi, condMask = modelExprCost(ctx, node.condition)
-		if node.conditionLocal and node.conditionLocal ~= 0 and condMask ~= 0 then
-			ctx.varMasks[node.conditionLocal] = condMask
-		end
-		loopCost(ctx, node.body, condLo, condHi, 3)
-	elseif k == K_AstStatRepeat then
-		local condLo, condHi = modelExprCost(ctx, node.condition)
-		loopCost(ctx, node.body, condLo, condHi, 3)
-	elseif k == K_AstStatTypeFunction then
-		if node.body ~= 0 then
-			local fLo, fHi = modelExprCost(ctx, node.body)
-			if fLo ~= 0 then
-				ctx.resLo = if ctx.resLo == 0 then fLo else addCost(hasParams, ctx.resLo, fLo)
-			end
-			if fHi ~= 0 then
-				ctx.resHi = if ctx.resHi == 0 then fHi else parallelAddSat32(ctx.resHi, fHi)
-			end
-		end
-	elseif k == K_AstStatClass then
-		local resLo = ctx.resLo
-		local resHi = ctx.resHi
-		if node.declModifier == "None" and node.exprName ~= 0 then
-			local nLo, nHi = modelExprCost(ctx, node.exprName)
-			resLo = addCost(hasParams, resLo, nLo)
-			resHi = parallelAddSat32(resHi, nHi)
-		end
-		if node.super ~= 0 then
-			local sLo, sHi = modelExprCost(ctx, node.super)
-			resLo = addCost(hasParams, resLo, sLo)
-			resHi = parallelAddSat32(resHi, sHi)
-		end
-		if node.members ~= 0 then
-			local first = listFirsts[node.members]
-			local count = listCounts[node.members]
-			for i = 0, count - 1 do
-				local memberId = listValues[first + i]
-				if kinds[memberId] == K_AstClassMethod then
-					local member = nodes[memberId]
-					if member["function"] ~= 0 then
-						local fLo, fHi = modelExprCost(ctx, member["function"])
-						resLo = addCost(hasParams, resLo, fLo)
-						resHi = parallelAddSat32(resHi, fHi)
+		elseif k == K_SLoc then
+			if node.values ~= 0 then
+				local ef, ec = lf[node.values], lc[node.values]
+				local vf, vc = span(node.vars)
+				for i = 0, ec - 1 do
+					local lo, hi, mask = modelExpr(lv[ef + i])
+					if mask ~= 0 and i < vc then
+						varMasks[lv[vf + i]] = mask
 					end
+					accRes(lo, hi)
 				end
 			end
-		end
-		ctx.resLo = resLo
-		ctx.resHi = resHi
-	end
-end
-
-@native
-local function runCostModelWithMasks(
-	arena: Arena.ArenaImpl,
-	rootId: number,
-	varMasks: { [number]: number },
-	hasParams: boolean,
-	builtins: { [number]: number },
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	termCache: { [number]: boolean }?,
-	borrowed: boolean
-): (number, number)
-	local ctx: CostCtx
-	local hasConst = next(constTypes) ~= nil
-	if borrowed then
-		costCtxInUse = true
-		local c = borrowedCostCtx
-		if c == nil then
-			local newCtx: CostCtx = {
-				arena = arena,
-				nodes = arena.nodes,
-				kinds = arena.kinds,
-				listFirsts = arena.listFirsts,
-				listCounts = arena.listCounts,
-				listValues = arena.listValues,
-				builtins = builtins,
-				hasBuiltins = next(builtins) ~= nil,
-				constTypes = constTypes,
-				constVals = constVals,
-				hasConstants = hasConst,
-				varMasks = varMasks,
-				hasParams = hasParams,
-				resLo = 0,
-				resHi = 0,
-				termCache = termCache,
-			}
-			borrowedCostCtx = newCtx
-			ctx = newCtx
-		else
-			c.arena = arena
-			c.nodes = arena.nodes
-			c.kinds = arena.kinds
-			c.listFirsts = arena.listFirsts
-			c.listCounts = arena.listCounts
-			c.listValues = arena.listValues
-			c.builtins = builtins
-			c.hasBuiltins = next(builtins) ~= nil
-			c.constTypes = constTypes
-			c.constVals = constVals
-			c.hasConstants = hasConst
-			c.varMasks = varMasks
-			c.hasParams = hasParams
-			c.resLo = 0
-			c.resHi = 0
-			c.termCache = termCache
-			ctx = c
-		end
-	else
-		ctx = {
-			arena = arena,
-			nodes = arena.nodes,
-			kinds = arena.kinds,
-			listFirsts = arena.listFirsts,
-			listCounts = arena.listCounts,
-			listValues = arena.listValues,
-			builtins = builtins,
-			hasBuiltins = next(builtins) ~= nil,
-			constTypes = constTypes,
-			constVals = constVals,
-			hasConstants = hasConst,
-			varMasks = varMasks,
-			hasParams = hasParams,
-			resLo = 0,
-			resHi = 0,
-			termCache = termCache,
-		}
-	end
-	visitCostStat(ctx, rootId)
-	local lo, hi = ctx.resLo, ctx.resHi
-	if borrowed then
-		costCtxInUse = false
-	end
-	return lo, hi
-end
-
-@native
-local function modelCostList(
-	arena: Arena.ArenaImpl,
-	rootId: number,
-	varsListId: number,
-	builtins: { [number]: number },
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	termCache: { [number]: boolean }?
-): (number, number)
-	local borrowed = not costCtxInUse
-	local varMasks: { [number]: number }
-	if borrowed then
-		varMasks = borrowedVarMasks
-	else
-		varMasks = {}
-	end
-	local hasParams = false
-	if varsListId ~= 0 then
-		local count = arena.listCounts[varsListId]
-		if count > 0 then
-			hasParams = true
-			local listValues = arena.listValues
-			local first = arena.listFirsts[varsListId]
-			local limit = if count < 7 then count else 7
-			for i = 0, limit - 1 do
-				varMasks[listValues[first + i]] = lshift(1, i + 1)
+		elseif k == K_SIf then
+			local cid = node.condition
+			if node.conditionLocal and node.conditionLocal ~= 0 then
+				local _, _, m = modelExpr(cid)
+				if m ~= 0 then
+					varMasks[node.conditionLocal] = m
+				end
 			end
+			if hasConst then
+				local ct = cT[cid]
+				if ct ~= nil and ct ~= CT_Unk then
+					local br = if ct == CT_Nil or (ct == CT_Bool and cV[cid] == false)
+						then node.elsebody
+						else node.thenbody
+					visitStat(br)
+					return
+				end
+			end
+			local cLo, cHi = modelExpr(cid)
+			accRes(addCost(hp, cLo, if node.elsebody ~= 0 and kinds[node.elsebody] ~= K_SIf then 2 else 1), cHi)
+			visitStat(node.thenbody)
+			visitStat(node.elsebody)
+		elseif k == K.AstStatAssign then
+			local vf, vc = span(node.vars)
+			local ef, ec = span(node.values)
+			for i = 0, vc - 1 do
+				local vid = lv[vf + i]
+				local lid = if kinds[vid] == K_Loc then nodes[vid]["local"] else nil
+				if lid ~= nil and varMasks[lid] ~= nil then
+					varMasks[lid] = 0
+				end
+			end
+			for i = 0, math.max(vc, ec) - 1 do
+				local acLo: number, acHi: number = 0, 0
+				if i < vc then
+					acLo, acHi = modelExpr(lv[vf + i])
+				end
+				if i < ec then
+					local eLo, eHi = modelExpr(lv[ef + i])
+					acLo, acHi = addPair(hp, acLo, acHi, eLo, eHi)
+				end
+				if bit32.band(acLo, 0x7f) == 0 then
+					resLo = addCost(hp, resLo, 1)
+				else
+					accRes(acLo, acHi)
+				end
+			end
+		elseif k == K.AstStatExpr or k == K.AstStatLocalFunction or k == K.AstStatTypeFunction then
+			accExpr(node.expr or node.func or node.body)
+		elseif k == K.AstStatReturn then
+			accList(node.list)
+		elseif k == K.AstStatCompoundAssign then
+			local isLoc = kinds[node.var] == K_Loc
+			if isLoc and varMasks[nodes[node.var]["local"]] ~= nil then
+				varMasks[nodes[node.var]["local"]] = 0
+			end
+			local vLo, vHi = modelExpr(node.var)
+			local eLo, eHi = modelExpr(node.value)
+			accRes(addCost(hp, addCost(hp, if isLoc then 1 else 2, vLo), eLo), addHi(vHi, eHi))
+		elseif k == K.AstStatFor then
+			accExpr(node.from)
+			accExpr(node.to)
+			accExpr(node.step)
+			local tc = -1
+			if cT[node.from] == CT_Num and cT[node.to] == CT_Num and (node.step == 0 or cT[node.step] == CT_Num) then
+				tc = getTripCount(cV[node.from], cV[node.to], if node.step ~= 0 then cV[node.step] else 1)
+			end
+			loopCost(node.body, 1, 0, if tc < 0 then 3 else tc)
+		elseif k == K.AstStatFunction then
+			accExpr(node.name)
+			accExpr(node.func)
+		elseif k == K.AstStatForIn then
+			accList(node.values)
+			loopCost(node.body, 1, 0, 3)
+		elseif k == K.AstStatWhile or k == K.AstStatRepeat then
+			local cLo, cHi, cM = modelExpr(node.condition)
+			if k == K.AstStatWhile and node.conditionLocal and node.conditionLocal ~= 0 and cM ~= 0 then
+				varMasks[node.conditionLocal] = cM
+			end
+			loopCost(node.body, cLo, cHi, 3)
+		elseif k == K.AstStatClass then
+			if node.declModifier == "None" then
+				accExpr(node.exprName)
+			end
+			walkChildren(arena, k, node, accExpr, visitStat)
 		end
 	end
-	local lo, hi =
-		runCostModelWithMasks(arena, rootId, varMasks, hasParams, builtins, constTypes, constVals, termCache, borrowed)
-	if borrowed then
-		table.clear(borrowedVarMasks)
-	end
-	return lo, hi
+
+	visitStat(rootId)
+	return resLo, resHi
 end
 
-@native
-local function modelCostSingleVar(
-	arena: Arena.ArenaImpl,
-	rootId: number,
-	varId: number,
-	builtins: { [number]: number },
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	termCache: { [number]: boolean }?
-): (number, number)
-	local borrowed = not costCtxInUse
-	local varMasks: { [number]: number }
-	if borrowed then
-		varMasks = borrowedVarMasks
-	else
-		varMasks = {}
-	end
-	local hasParams = varId ~= 0
-	if hasParams then
-		varMasks[varId] = 2
-	end
-	local lo, hi =
-		runCostModelWithMasks(arena, rootId, varMasks, hasParams, builtins, constTypes, constVals, termCache, borrowed)
-	if borrowed then
-		table.clear(borrowedVarMasks)
-	end
-	return lo, hi
-end
-
-local function releaseCostScratch()
-	costCtxInUse = false
-	table.clear(borrowedVarMasks)
-	local c = borrowedCostCtx :: any
-	if c ~= nil then
-		c.arena = EMPTY_TYPE_ANY
-		c.nodes = EMPTY_TYPE_ANY
-		c.kinds = EMPTY_TYPE_ANY
-		c.listFirsts = EMPTY_TYPE_ANY
-		c.listCounts = EMPTY_TYPE_ANY
-		c.listValues = EMPTY_TYPE_ANY
-		c.builtins = EMPTY_TYPE_ANY
-		c.constTypes = EMPTY_TYPE_ANY
-		c.constVals = EMPTY_TYPE_ANY
-		c.varMasks = EMPTY_TYPE_ANY
-		c.termCache = nil
-	end
-end
-
-@native
 local function computeCost(lo: number, hi: number, varsConst: { boolean }?, varCount: number): number
-	local cost = band(lo, 0x7f)
+	local cost = bit32.band(lo, 0x7f)
 	if cost == 0x7f or not varsConst then
 		return cost
 	end
-	local limit = if varCount < 7 then varCount else 7
-	if limit >= 1 and varsConst[1] then
-		cost -= band(rshift(lo, 8), 0x7f)
-	end
-	if limit >= 2 and varsConst[2] then
-		cost -= band(rshift(lo, 16), 0x7f)
-	end
-	if limit >= 3 and varsConst[3] then
-		cost -= band(rshift(lo, 24), 0x7f)
-	end
-	if limit >= 4 and varsConst[4] then
-		cost -= band(hi, 0x7f)
-	end
-	if limit >= 5 and varsConst[5] then
-		cost -= band(rshift(hi, 8), 0x7f)
-	end
-	if limit >= 6 and varsConst[6] then
-		cost -= band(rshift(hi, 16), 0x7f)
-	end
-	if limit >= 7 and varsConst[7] then
-		cost -= band(rshift(hi, 24), 0x7f)
+	for i = 1, math.min(varCount, 7) do
+		if varsConst[i] then
+			cost -= bit32.band(bit32.rshift(if i <= 3 then lo else hi, if i <= 3 then i * 8 else (i - 4) * 8), 0x7f)
+		end
 	end
 	return cost
 end
 
 return table.freeze({
 	buildTypeMap = buildTypeMap,
-	modelCostList = modelCostList,
-	modelCostSingleVar = modelCostSingleVar,
+	modelCost = modelCost,
 	computeCost = computeCost,
 	getTripCount = getTripCount,
-	releaseCostScratch = releaseCostScratch,
-	releaseTypeScratch = releaseTypeScratch,
 })
