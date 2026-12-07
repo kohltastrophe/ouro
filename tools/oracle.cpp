@@ -26,13 +26,14 @@ static const std::unordered_set<std::string> kGrammarFlags = {
     "LuauSolverV2",
     "DebugLuauReportReturnTypeVariadicWithTypeSuffix",
     "LuauExportValueSyntax",
-    "DebugLuauNoInline",
+    "LuauNoInline",
     "DebugLuauUserDefinedClasses",
     "LuauAllowGlobalDeclarationToBeCalledClass",
     "LuauSingleTypeOptionalPackReturnsAttributeParens",
     "LuauExperimentalIfLocalSyntax",
     "LuauExperimentalWhileLocalSyntax",
     "LuauDeclarationFixCrashOnBadUnicode",
+    "LuauTypeGroupInTypeArgumentsLocation",
 };
 static std::string toHex(const std::string& bytes) {
     std::ostringstream out;
@@ -173,14 +174,25 @@ struct Sidebands: Luau::AstVisitor {
     bool visit(Luau::AstStatError* n)override{errorNodes.push_back({n->location,"AstStatError",n->messageIndex});return true;}
     bool visit(Luau::AstTypeError* n)override{errorNodes.push_back({n->location,"AstTypeError",n->messageIndex});return true;}
 };
-static int runCompileMode(const std::string& source,const std::string& bytecode,uint32_t dumpFlags,const Luau::CompileOptions& copts,const Luau::ParseOptions& options){
-    Luau::BytecodeBuilder bcb;bcb.setDumpFlags(dumpFlags);bcb.setDumpSource(source);
-    std::string status="ok",errMsg,dump,remarks,typeInfo;std::vector<std::string> funcDumps;
+static int runCompileMode(const std::string& source,uint32_t dumpFlags,bool bytecodeOnly,const Luau::CompileOptions& copts,const Luau::ParseOptions& options){
+    Luau::BytecodeBuilder bcb;
+    if(!bytecodeOnly){bcb.setDumpFlags(dumpFlags);bcb.setDumpSource(source);}
+    std::string status="ok",errMsg,bytecode,dump,remarks,typeInfo;std::vector<std::string> funcDumps;
     try{
         Luau::compileOrThrow(bcb,source,copts,options);
-        dump=bcb.dumpEverything();remarks=bcb.dumpSourceRemarks();typeInfo=bcb.dumpTypeInfo();
-        for(uint32_t i=0;i<bcb.getFunctionCount();++i)funcDumps.push_back(bcb.dumpFunction(i));
-    }catch(const Luau::ParseErrors& e){status="parseError";errMsg=e.what();}catch(const Luau::CompileError& e){status="compileError";errMsg=e.what();}
+        bytecode=bcb.getBytecode();
+        if(!bytecodeOnly){
+            dump=bcb.dumpEverything();remarks=bcb.dumpSourceRemarks();typeInfo=bcb.dumpTypeInfo();
+            for(uint32_t i=0;i<bcb.getFunctionCount();++i)funcDumps.push_back(bcb.dumpFunction(i));
+        }
+    }catch(const Luau::ParseErrors& e){
+        status="parseError";errMsg=e.what();
+        const Luau::ParseError& pe=e.getErrors().front();
+        bytecode=Luau::BytecodeBuilder::getError(":"+std::to_string(pe.getLocation().begin.line+1)+": "+pe.what());
+    }catch(const Luau::CompileError& e){
+        status="compileError";errMsg=e.what();
+        bytecode=Luau::BytecodeBuilder::getError(":"+std::to_string(e.getLocation().begin.line+1)+": "+e.what());
+    }
     std::cout<<",\"status\":"<<quoteSafe(status)<<",\"bytecodeHex\":"<<quoteSafe(toHex(bytecode))<<",\"error\":"<<quoteSafe(errMsg)<<",\"dump\":"<<quoteSafe(dump)<<",\"remarks\":"<<quoteSafe(remarks)<<",\"typeInfo\":"<<quoteSafe(typeInfo)<<",\"functions\":[";
     for(size_t i=0;i<funcDumps.size();++i){if(i)std::cout<<',';std::cout<<quoteSafe(funcDumps[i]);}
     std::cout<<"]}\n";return 0;
@@ -206,7 +218,7 @@ static int runVmMode(const std::string& bytecode){
     std::cout<<"]}\n";return 0;
 }
 int main(int argc,char** argv){
-    std::string profile="upstream",file="-",mode="chunk";bool lex=false;bool compileMode=false;bool vmMode=false;bool declarationOverride=false;
+    std::string profile="upstream",file="-",mode="chunk";bool lex=false;bool compileMode=false;bool bytecodeOnly=false;bool vmMode=false;bool declarationOverride=false;
     int optLevel=1,debugLevel=1,typeInfoLevel=0,coverageLevel=0,vectorPrecision=0;
     uint32_t dumpFlags=Luau::BytecodeBuilder::Dump_Code|Luau::BytecodeBuilder::Dump_Lines|Luau::BytecodeBuilder::Dump_Locals|Luau::BytecodeBuilder::Dump_Remarks|Luau::BytecodeBuilder::Dump_Types|Luau::BytecodeBuilder::Dump_Constants;
     std::string vectorLib,vectorCtor,vectorType;
@@ -218,6 +230,7 @@ int main(int argc,char** argv){
         else if(a=="--mode"&&i+1<argc)mode=argv[++i];
         else if(a=="--lex")lex=true;
         else if(a=="--compile")compileMode=true;
+        else if(a=="--bytecode-only")bytecodeOnly=true;
         else if(a=="--vm")vmMode=true;
         else if(a=="--declarations")declarationOverride=true;
         else if(a=="--opt"&&i+1<argc)optLevel=std::stoi(argv[++i]);
@@ -266,9 +279,8 @@ int main(int argc,char** argv){
         if(!disabledBuiltins.empty()){for(auto& s:disabledBuiltins)disabledPtrs.push_back(s.c_str());disabledPtrs.push_back(nullptr);copts.disabledBuiltins=disabledPtrs.data();}
         static const char* kTestLibs[]={"vector","Vector3","test",nullptr};
         if(testLibConstants){copts.librariesWithKnownMembers=kTestLibs;copts.libraryMemberConstantCb=testLibraryConstantLookup;}
-        std::string bytecode=Luau::compile(source,copts,options);
-        if(compileMode)return runCompileMode(source,bytecode,dumpFlags,copts,options);
-        if(vmMode)return runVmMode(bytecode);
+        if(compileMode)return runCompileMode(source,dumpFlags,bytecodeOnly,copts,options);
+        if(vmMode)return runVmMode(Luau::compile(source,copts,options));
     }
     Luau::AstNode* root=nullptr;
     std::vector<Luau::ParseError> errors;

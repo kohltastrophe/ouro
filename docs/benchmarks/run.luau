@@ -1,6 +1,6 @@
 --!optimize 2
 -- Portable comparative benchmark suite for Ouro (pipeline, O2 compilation, cold startup,
--- and 13 warm VM workloads across Host Luau, Ouro unbounded, Ouro guarded, and optional Fiu / LuauCeption).
+-- and 13 warm VM workloads across Host Luau, Ouro unbounded, Ouro guarded, and optional Finu / Fiu / LuauCeption).
 -- Run directly with `luau --codegen -O2 docs/benchmarks/run.luau` for human tables,
 -- or pass `--json` (used by `docs/benchmarks/bench.py`) for structured JSON output.
 
@@ -18,6 +18,7 @@ local Compiler = Ouro.Compiler
 local LexerOk, Lexer = tryRequire("@ouro/src/Lexer")
 local ParserOk, Parser = tryRequire("@ouro/src/Parser")
 local CodecOk, BytecodeCodec = tryRequire("@ouro/src/BytecodeCodec")
+local DefsOk, BytecodeDefs = tryRequire("@ouro/src/BytecodeDefs")
 if not LexerOk then
 	Lexer = require("../../src/Lexer")
 end
@@ -27,9 +28,13 @@ end
 if not CodecOk then
 	BytecodeCodec = require("../../src/BytecodeCodec")
 end
+if not DefsOk then
+	BytecodeDefs = require("../../src/BytecodeDefs")
+end
 
 local okLc, LC: any = tryRequire("@lc/Full")
 local okFiu, Fiu: any = tryRequire("@fiu")
+local okFinu, Finu: any = tryRequire("@finu")
 
 local cliArgs = { ... }
 local jsonMode = false
@@ -127,8 +132,10 @@ for _, c in compileCases do
 	end)
 	local lexP50 = bench(c.iters, 1, function()
 		local l = Lexer.new(c.src)
-		repeat
-		until l:next() == 0
+		local tok = l:next()
+		while tok ~= 0 do
+			tok = l:next()
+		end
 	end)
 	local parseP50 = bench(c.iters, 1, function()
 		Parser.parse(c.src)
@@ -167,11 +174,11 @@ for _, kib in { 10, 50, 250 } do
 	local iters = if kib >= 250 then 5 else 9
 	local deserP50, deserMin = bench(iters, 2, function()
 		local pm = assert(BytecodeCodec.deserialize(bc))
-		assert(#pm.protos > 0)
+		assert(#pm.protos > 0, "deserialize protos empty")
 	end)
 	local loadP50, loadMin = bench(iters, 2, function()
 		local fn = assert(VM.loadBytecode(bc))
-		assert(type(fn) == "function")
+		assert(type(fn) == "function", "loadBytecode did not return function")
 	end)
 	table.insert(deserializeResults, {
 		name = "runtime-" .. tostring(kib) .. "KiB",
@@ -346,6 +353,45 @@ local function makeFiuSettings(fast: boolean, staticEnv: { [any]: any }?)
 	return s
 end
 
+local LOP_NOP = BytecodeDefs.Opcodes.LOP_NOP
+local LOP_CALL = BytecodeDefs.Opcodes.LOP_CALL
+local LOP_CALLFB = BytecodeDefs.Opcodes.LOP_CALLFB
+local LOP_FASTPCALL = BytecodeDefs.Opcodes.LOP_FASTPCALL
+local OP_LENGTHS = BytecodeDefs.opLengths
+
+-- Lower Ouro's v14 bytecode to Luau v9 for Finu (`BYTECODE_VERSION = 9`, `TYPE_VERSION = 3`).
+-- Replaces v11+ CALLFB (+aux) and v13+ FASTPCALL with CALL + NOP and NOP so instruction offsets
+-- stay unchanged and Finu elides the NOPs during translation with zero runtime overhead.
+local function toFinuBuffer(bc: string): buffer
+	local pm = assert(BytecodeCodec.deserialize(bc))
+	local v9Protos = table.create(#pm.protos)
+	for pi, proto in pm.protos do
+		local code = table.clone(proto.code)
+		local i = 1
+		local n = #code
+		while i <= n do
+			local word = code[i]
+			local op = bit32.band(word, 0xff)
+			local step = OP_LENGTHS[op] or 1
+			if op == LOP_CALLFB then
+				code[i] = bit32.bor(bit32.band(word, 0xffffff00), LOP_CALL)
+				code[i + 1] = LOP_NOP
+			elseif op == LOP_FASTPCALL then
+				code[i] = LOP_NOP
+			end
+			i += step
+		end
+		local v9Proto = table.clone(proto)
+		v9Proto.code = code
+		v9Protos[pi] = v9Proto
+	end
+	local v9Mod = table.clone(pm)
+	v9Mod.version = 9
+	v9Mod.protos = v9Protos
+	local v9Bc = assert(BytecodeCodec.serialize(v9Mod))
+	return buffer.fromstring(v9Bc)
+end
+
 local function encodeJson(val: any): string
 	local t = type(val)
 	if t == "nil" then
@@ -380,9 +426,7 @@ local function encodeJson(val: any): string
 		for _ in val do
 			count += 1
 		end
-		if count ~= n then
-			isArray = false
-		elseif n == 0 then
+		if count ~= n or n == 0 then
 			isArray = false
 		end
 		if isArray then
@@ -450,6 +494,13 @@ if verifyMode then
 			assert(fiuFastFn() == expected, w.name .. " Fiu fast mismatch")
 		end
 
+		if okFinu then
+			local finuBuf = toFinuBuffer(bc)
+			local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
+			local finuFn = finuChunk()
+			assert(finuFn() == expected, w.name .. " Finu mismatch")
+		end
+
 		if okLc then
 			local okRun, lcErr = pcall(function()
 				local lbc = LC.luau_compile(w.src, 2, 1, 0, 0)
@@ -462,12 +513,12 @@ if verifyMode then
 					cfns.luaL_sandbox(L)
 				end
 				local bPtr, cPtr = cstr(lbc), cstr("=" .. w.name)
-				assert(cfns.luau_load(L, cPtr, bPtr, #lbc, 0) == 0)
+				assert(cfns.luau_load(L, cPtr, bPtr, #lbc, 0) == 0, "LC luau_load failed")
 				cfns.free(bPtr)
 				cfns.free(cPtr)
-				assert(cfns.lua_pcall(L, 0, 1, 0) == 0)
+				assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC chunk init failed")
 				cfns.lua_pushvalue(L, 1)
-				assert(cfns.lua_pcall(L, 0, 1, 0) == 0)
+				assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC workload call failed")
 				local v = macros.lua_tonumberx(L, -1)
 				macros.lua_pop(L, 1)
 				cfns.lua_close(L)
@@ -504,6 +555,10 @@ if verifyMode then
 		local env = makeStdEnv()
 		assert(Fiu.luau_load(coldBc, env, makeFiuSettings(true, env))() == 500500, "cold Fiu fast mismatch")
 	end
+	if okFinu then
+		local coldV9Buf = toFinuBuffer(coldBc)
+		assert(Finu.translate(Finu.deserialize(coldV9Buf), makeStdEnv())() == 500500, "cold Finu mismatch")
+	end
 	if okLc then
 		local coldLbc = LC.luau_compile(coldSrc, 2, 1, 0, 0)
 		assert(LC.luau_run(coldLbc, "=cold", true))
@@ -512,7 +567,7 @@ if verifyMode then
 	if jsonMode then
 		print(encodeJson({
 			status = "ok",
-			competitors = { fiu = okFiu, luauception = okLc },
+			competitors = { fiu = okFiu, finu = okFinu, luauception = okLc },
 			checked = {
 				compile = #compileCases,
 				deserialize = 1,
@@ -590,6 +645,23 @@ for _, w in vmWorkloads do
 		row.fiu_fast = { status = "ok", p50Ms = fiuFastP50, minMs = fiuFastMin }
 	end
 
+	if okFinu then
+		local finuBuf = toFinuBuffer(bc)
+		local okRun, finuP50OrErr, finuMin = pcall(function(): (number, number)
+			local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
+			local finuFn = finuChunk()
+			assert(finuFn() == expected, w.name .. " Finu mismatch")
+			return bench(w.iters, 1, function()
+				finuFn()
+			end)
+		end)
+		if okRun then
+			row.finu = { status = "ok", p50Ms = finuP50OrErr, minMs = finuMin }
+		else
+			row.finu = { status = "error", error = firstLine(finuP50OrErr) }
+		end
+	end
+
 	if okLc then
 		local okRun, lcP50OrErr, lcMin = pcall(function(): (number, number)
 			local lbc = LC.luau_compile(w.src, 2, 1, 0, 0)
@@ -602,13 +674,13 @@ for _, w in vmWorkloads do
 				cfns.luaL_sandbox(L)
 			end
 			local bPtr, cPtr = cstr(lbc), cstr("=" .. w.name)
-			assert(cfns.luau_load(L, cPtr, bPtr, #lbc, 0) == 0)
+			assert(cfns.luau_load(L, cPtr, bPtr, #lbc, 0) == 0, "LC luau_load failed")
 			cfns.free(bPtr)
 			cfns.free(cPtr)
-			assert(cfns.lua_pcall(L, 0, 1, 0) == 0)
+			assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC chunk init failed")
 			local function callLc(): any
 				cfns.lua_pushvalue(L, 1)
-				assert(cfns.lua_pcall(L, 0, 1, 0) == 0)
+				assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC workload call failed")
 				local v = macros.lua_tonumberx(L, -1)
 				macros.lua_pop(L, 1)
 				return v
@@ -636,7 +708,7 @@ local coldBc = assert(Ouro.compile(coldSrc, { optimizationLevel = 2 }))
 local coldBuf = buffer.fromstring(coldBc)
 local coldOuroP50, coldOuroMin = bench(9, 2, function()
 	local fn = assert(VM.loadBytecode(coldBc, { name = "=cold" }))
-	assert((fn :: any)() == 500500)
+	assert((fn :: any)() == 500500, "cold Ouro mismatch")
 end)
 local coldResults: { [string]: any } = {
 	name = "cold-load-run",
@@ -647,15 +719,23 @@ if okFiu then
 	local coldFiuDefOpts = makeFiuSettings(false, nil)
 	local coldFiuDefP50, coldFiuDefMin = bench(9, 2, function()
 		local fn = Fiu.luau_load(coldBc, makeStdEnv(), coldFiuDefOpts)
-		assert(fn() == 500500)
+		assert(fn() == 500500, "cold Fiu default mismatch")
 	end)
 	local coldFiuFastP50, coldFiuFastMin = bench(9, 2, function()
 		local env = makeStdEnv()
 		local fn = Fiu.luau_load(coldBc, env, makeFiuSettings(true, env))
-		assert(fn() == 500500)
+		assert(fn() == 500500, "cold Fiu fast mismatch")
 	end)
 	coldResults.fiu_default = { status = "ok", p50Ms = coldFiuDefP50, minMs = coldFiuDefMin }
 	coldResults.fiu_fast = { status = "ok", p50Ms = coldFiuFastP50, minMs = coldFiuFastMin }
+end
+if okFinu then
+	local coldV9Buf = toFinuBuffer(coldBc)
+	local coldFinuP50, coldFinuMin = bench(9, 2, function()
+		local fn = Finu.translate(Finu.deserialize(coldV9Buf), makeStdEnv())
+		assert(fn() == 500500, "cold Finu mismatch")
+	end)
+	coldResults.finu = { status = "ok", p50Ms = coldFinuP50, minMs = coldFinuMin }
 end
 if okLc then
 	local coldLbc = LC.luau_compile(coldSrc, 2, 1, 0, 0)
@@ -668,25 +748,25 @@ end
 -- 5. High-level Sandbox Cold Load (`Ouro.run`, `Ouro.sandbox`, `sandbox:fork`)
 local runSrcP50, runSrcMin = bench(9, 2, function()
 	local ok, val = Ouro.run(coldSrc)
-	assert(ok and val == 500500)
+	assert(ok and val == 500500, "cold Ouro.run(src) mismatch")
 end)
 local runBinP50, runBinMin = bench(9, 2, function()
 	local ok, val = Ouro.run(coldBuf)
-	assert(ok and val == 500500)
+	assert(ok and val == 500500, "cold Ouro.run(buf) mismatch")
 end)
 local sbNewP50, sbNewMin = bench(9, 2, function()
 	local sb = Ouro.sandbox()
-	assert(sb.preset == "balanced")
+	assert(sb.preset == "balanced", "unexpected default preset")
 end)
 local basePolicy = Ouro.sandbox()
 local sbForkP50, sbForkMin = bench(9, 2, function()
 	local child = basePolicy:fork()
-	assert(child.preset == "balanced")
+	assert(child.preset == "balanced", "unexpected forked preset")
 end)
 local sbForkRunP50, sbForkRunMin = bench(9, 2, function()
 	local child = basePolicy:fork()
 	local ok, val = child:run(coldBuf)
-	assert(ok and val == 500500)
+	assert(ok and val == 500500, "cold sandbox:fork():run(buf) mismatch")
 end)
 local sandboxColdResults = {
 	ouro_run_source = { status = "ok", p50Ms = runSrcP50, minMs = runSrcMin },
@@ -698,7 +778,7 @@ local sandboxColdResults = {
 
 if jsonMode then
 	print(encodeJson({
-		competitors = { fiu = okFiu, luauception = okLc },
+		competitors = { fiu = okFiu, finu = okFinu, luauception = okLc },
 		compile = compileResults,
 		deserialize = deserializeResults,
 		vm = vmResults,
@@ -745,6 +825,13 @@ else
 			r.ouro.p50Ms,
 			r.ouro_guarded.p50Ms
 		)
+		if r.finu then
+			if r.finu.status == "ok" then
+				line ..= string.format(" | Finu %7.3f", r.finu.p50Ms)
+			else
+				line ..= " | Finu   ERROR"
+			end
+		end
 		if r.fiu_fast then
 			line ..= string.format(" | FiuFast %7.3f", r.fiu_fast.p50Ms)
 		end
@@ -760,6 +847,9 @@ else
 
 	print("\n=== COLD LOAD + RUN (1k loop, p50 ms) ===")
 	local coldLine = string.format("Ouro %6.3f ms", coldResults.ouro.p50Ms)
+	if coldResults.finu then
+		coldLine ..= string.format(" | Finu %6.3f ms", coldResults.finu.p50Ms)
+	end
 	if coldResults.fiu_fast then
 		coldLine ..= string.format(" | FiuFast %6.3f ms", coldResults.fiu_fast.p50Ms)
 	end

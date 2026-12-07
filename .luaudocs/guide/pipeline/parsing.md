@@ -98,8 +98,8 @@ assert(studioResult.status == "ok" and customResult.status == "ok")
 
 | Profile | Behavior |
 | :--- | :--- |
-| `upstream` | Pinned official C++ `0.748` parser boolean defaults from `UPSTREAM.json` (default). |
-| `studio` | Enables shipping Studio flags (`LuauSolverV2`, `LuauSingleTypeOptionalPackReturnsAttributeParens`, and `LuauAllowGlobalDeclarationToBeCalledClass`) verified on Studio `0.748.0.7481526`. |
+| `upstream` | Pinned official C++ `0.749` parser boolean defaults from `UPSTREAM.json` (default). |
+| `studio` | Enables shipping Studio flags (`LuauSolverV2`, `LuauSingleTypeOptionalPackReturnsAttributeParens`, and `LuauAllowGlobalDeclarationToBeCalledClass`; last verified on Studio `0.748.0.7481526`). |
 | `experimental` | Enables every ported boolean grammar flag in `src/Grammar.luau`. Does not imply Studio support. |
 
 ## Lossless Reconstruction

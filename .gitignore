@@ -22,6 +22,3 @@ __pycache__/
 /release-notes.md
 node_modules/
 sourcemap.json
-/pesde.lock
-/*_packages/
-/package.tar.gz

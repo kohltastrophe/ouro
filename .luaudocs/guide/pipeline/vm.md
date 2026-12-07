@@ -64,7 +64,7 @@ assert(fn(6) == 9)
 
 ### Built-In Safety Presets (`Ouro.PRESETS`)
 
-Every preset definition is frozen and inspectable at runtime via [`Ouro.PRESETS`](/api/Ouro#presets):
+Every preset definition is frozen and inspectable at runtime via [`Ouro.PRESETS`](/api/VM#presets):
 
 | Preset | Libraries | `allowDirectives` | `instructionLimit` | `callLimit` | `timeout` | `maxInstructions` | `resourceLimits` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -83,6 +83,8 @@ Pass any individual field in `SandboxOptions` or `RunOptions` to override the pr
 | `sandbox.readOnly` | `true` when guest global writes and `sandbox:set` are blocked. |
 | `sandbox.allowDirectives` | `true` when `--!optimize`/`--!native`/`@native` escalation is permitted. |
 | `sandbox:run(chunk, ...args)` | Loads and executes `chunk` (source, binary `buffer`, or `ProtoModule`) with `...args`, returning `(ok, ...resultsOrErr)`. |
+| `sandbox:runWith(chunk, options?, ...args)` | Loads and executes `chunk` with per-call `SandboxLoadOptions` overrides (such as chunk `name`, `timeout`, or debug hooks), returning `(ok, ...resultsOrErr)`. |
+| `sandbox:eval(expression, options?, ...args)` | Evaluates a Luau expression string (`return <expression>`) inside `sandbox.env` with optional per-call `SandboxLoadOptions`, returning `(ok, ...resultsOrErr)`. |
 | `sandbox:load(chunk, options?)` | Loads `chunk` into a reusable callable closure `(fn?, err?)` with optional per-chunk overrides (`SandboxLoadOptions`). |
 | `sandbox:compile(source, options?)` | Compiles source or a `ParseResult` under the sandbox's compile policy (`allowDirectives`, `maxInstructions`), returning `(bytecode?, err?)`. |
 | `sandbox:fork(overrides?)` | Creates a child `Sandbox` inheriting this policy and globals, backed by a fresh writable overlay and independent `PCG32` `math.random` state. |

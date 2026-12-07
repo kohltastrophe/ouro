@@ -82,6 +82,6 @@ assert(#listing > 0)
 
 ## Run fast <span>in pure Luau</span>
 
-Dual `@native` fast and guarded dispatch loops keep unguarded execution at full speed while enforcing budgets and debug hooks only when configured, paired with lazy submodule loading on startup. See [Benchmarks](/guide/benchmarks) for `--codegen -O2` and `-O2` breakdowns against Fiu and LuauCeption.
+Dual `@native` fast and guarded dispatch loops keep unguarded execution at full speed while enforcing budgets and debug hooks only when configured, paired with lazy submodule loading on startup. See [Benchmarks](/guide/benchmarks) for `--codegen -O2` and `-O2` breakdowns against Finu, Fiu, and LuauCeption.
 
-<a href="/guide/benchmarks"><img src="https://raw.githubusercontent.com/kohltastrophe/ouro/assets/chart-small.svg" width="100%" alt="Ouro vs Fiu vs LuauCeption comparison benchmark"></a>
+<a href="/guide/benchmarks"><img src="https://raw.githubusercontent.com/kohltastrophe/ouro/assets/chart-small.svg" width="100%" alt="Ouro vs Finu vs Fiu vs LuauCeption comparison benchmark"></a>

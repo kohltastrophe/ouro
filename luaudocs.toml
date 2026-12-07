@@ -1,5 +1,5 @@
 title = "Ouro"
-description = "Self-hosted Luau 0.748 parser, bytecode compiler, and sandboxed register VM in pure Luau."
+description = "Self-hosted Luau 0.749 parser, bytecode compiler, and sandboxed register VM in pure Luau."
 
 [source]
 entries = ["src"]
@@ -10,6 +10,7 @@ exclude = [
 	"src/BytecodeDefs.luau",
 	"src/BytecodeDisassembler.luau",
 	"src/CallerError.luau",
+	"src/CompilerBuiltinFolding.luau",
 	"src/CompilerBuiltins.luau",
 	"src/CompilerClass.luau",
 	"src/CompilerExpr.luau",
@@ -25,12 +26,14 @@ exclude = [
 	"src/RuntimeParser.luau",
 	"src/Schema.luau",
 	"src/State.luau",
+	"src/Suggest.luau",
 	"src/TypeParser.luau",
 	"src/VM/Dispatch.luau",
 	"src/VM/DispatchGuarded.luau",
 	"src/VM/Fastcalls.luau",
 	"src/VM/HostEnv.luau",
 	"src/VM/PatternMatch.luau",
+	"src/VM/ResourceLimits.luau",
 	"src/VM/RuntimeEnv.luau",
 	"src/VM/Sandbox.luau",
 	"src/VM/Verifier.luau",

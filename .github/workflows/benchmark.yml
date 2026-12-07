@@ -19,10 +19,6 @@ on:
       - docs/benchmarks/**
   workflow_dispatch:
 
-env:
-  FIU_SHA: "fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b"
-  LUAUCEPTION_VERSION: "0.654"
-
 concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
@@ -59,22 +55,9 @@ jobs:
           sudo mv /tmp/luau-bin/luau /usr/local/bin/luau
           rm -rf /tmp/luau.zip /tmp/luau-bin
 
-      - name: Download pinned Fiu and LuauCeption
+      - name: Fetch pinned deps and verify correctness
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/fiu" "$RUNNER_TEMP/luauception"
-          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/fiu/Source.lua" \
-            "https://raw.githubusercontent.com/rce-incorporated/Fiu/${FIU_SHA}/Source.lua"
-          for part in Full Compiler VM; do
-            curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/luauception/${part}.luau" \
-              "https://github.com/RadiatedExodus/LuauCeption/releases/download/${LUAUCEPTION_VERSION}/Luau.LuauCeption.${part}.${LUAUCEPTION_VERSION}.luau"
-          done
-
-      - name: Verify correctness
-        run: |
-          python3 docs/benchmarks/bench.py --verify \
-            --fiu "$RUNNER_TEMP/fiu/Source.lua" \
-            --luauception "$RUNNER_TEMP/luauception"
+          python3 docs/benchmarks/bench.py --fetch-deps "$RUNNER_TEMP/bench-deps" --verify
 
   benchmark:
     needs: verify
@@ -102,25 +85,11 @@ jobs:
           sudo mv /tmp/luau-bin/luau /usr/local/bin/luau
           rm -rf /tmp/luau.zip /tmp/luau-bin
 
-      - name: Download pinned Fiu and LuauCeption
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/fiu" "$RUNNER_TEMP/luauception"
-          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/fiu/Source.lua" \
-            "https://raw.githubusercontent.com/rce-incorporated/Fiu/${FIU_SHA}/Source.lua"
-          for part in Full Compiler VM; do
-            curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/luauception/${part}.luau" \
-              "https://github.com/RadiatedExodus/LuauCeption/releases/download/${LUAUCEPTION_VERSION}/Luau.LuauCeption.${part}.${LUAUCEPTION_VERSION}.luau"
-          done
-
-      - name: Run benchmarks and render charts
+      - name: Fetch pinned deps, run benchmarks, and render charts
         run: |
           mkdir -p "$RUNNER_TEMP/bench"
           python3 docs/benchmarks/bench.py \
-            --fiu "$RUNNER_TEMP/fiu/Source.lua" \
-            --luauception "$RUNNER_TEMP/luauception" \
-            --fiu-ref "${FIU_SHA:0:7}" \
-            --lc-version "$LUAUCEPTION_VERSION" \
+            --fetch-deps "$RUNNER_TEMP/bench-deps" \
             --out "$RUNNER_TEMP/bench/results.json" \
             --out-dir "$RUNNER_TEMP/bench"
 

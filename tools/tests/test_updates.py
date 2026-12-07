@@ -48,9 +48,9 @@ class Updates(unittest.TestCase):
             root = pathlib.Path(temp) / 'library'
             root.mkdir()
             for name in ('Ast/src/Parser.cpp', 'Common/src/Example.cpp', 'Bytecode/src/BytecodeBuilder.cpp',
-                         'Compiler/src/Compiler.cpp', 'CMakeLists.txt', 'Sources.cmake',
+                         'Compiler/src/Compiler.cpp', 'VM/src/lvmexecute.cpp', 'CMakeLists.txt', 'Sources.cmake',
                          'LICENSE.txt', 'lua_LICENSE.txt', 'Analysis/src/AstJsonEncoder.cpp',
-                         'tests/Parser.test.cpp', 'tests/Compiler.test.cpp'):
+                         'tests/Parser.test.cpp', 'tests/Compiler.test.cpp', 'tests/conformance/basic.luau'):
                 path = source / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('original')
@@ -61,6 +61,14 @@ class Updates(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Parser.cpp'):
                 generate.verify(source, root)
             (source / 'Ast/src/Parser.cpp').write_text('original')
+            (source / 'VM/src/lvmexecute.cpp').write_text('modified')
+            with self.assertRaisesRegex(ValueError, 'lvmexecute.cpp'):
+                generate.verify(source, root)
+            (source / 'VM/src/lvmexecute.cpp').write_text('original')
+            (source / 'tests/conformance/basic.luau').write_text('modified')
+            with self.assertRaisesRegex(ValueError, 'basic.luau'):
+                generate.verify(source, root)
+            (source / 'tests/conformance/basic.luau').write_text('original')
             (source / 'Ast/src/New.cpp').write_text('new')
             with self.assertRaisesRegex(ValueError, 'New.cpp'):
                 generate.verify(source, root)
@@ -217,6 +225,31 @@ class Updates(unittest.TestCase):
             self.assertTrue(cand_res['conformancePassed'])
             self.assertTrue((output / 'candidate').is_dir())
             self.assertFalse((output / 'candidate/benchmarks').exists())
+
+    def test_daily_classifies_vm_as_needs_port_and_conformance_as_data_only(self):
+        baseline = json.loads((daily.ROOT / 'UPSTREAM.json').read_text())
+
+        vm_hashes = dict(baseline['files'])
+        vm_hashes['VM/src/lvmexecute.cpp'] = 'changed-vm'
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(generate, 'snapshot', return_value=vm_hashes), \
+             mock.patch.object(generate, 'generated', return_value={}), \
+             mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            output = pathlib.Path(temp)
+            vm_res = daily.evaluate(output, {'version': '0.750', 'commit': 'd' * 40}, output, 'luau')
+            self.assertEqual(vm_res['status'], 'needs-port')
+            self.assertEqual(vm_res['changedFiles'], ['VM/src/lvmexecute.cpp'])
+
+        conf_hashes = dict(baseline['files'])
+        conf_hashes['tests/conformance/basic.luau'] = 'changed-conformance'
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(generate, 'snapshot', return_value=conf_hashes), \
+             mock.patch.object(generate, 'generated', return_value={}), \
+             mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            output = pathlib.Path(temp)
+            conf_res = daily.evaluate(output, {'version': '0.750', 'commit': 'e' * 40}, output, 'luau')
+            self.assertEqual(conf_res['status'], 'candidate-passed')
+            self.assertEqual(conf_res['changedFiles'], ['tests/conformance/basic.luau'])
 
 
 if __name__ == '__main__':

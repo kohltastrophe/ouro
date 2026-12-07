@@ -1,6 +1,6 @@
-# Release Ouro. kohltastrophe/release keeps a release PR open on main that bumps wally.toml, pesde.toml, and src/init.luau;
+# Release Ouro. kohltastrophe/release keeps a release PR open on main that bumps wally.toml and src/init.luau;
 # merging it tags v<version>, builds the .rbxm and package assets, creates the GitHub release, updates the `dist`
-# branch, and publishes to Wally and pesde.
+# branch, and publishes to Wally.
 name: Release
 
 on:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build and package only; no GitHub release, Wally, or pesde publish
+        description: Build and package only; no GitHub release or Wally publish
         type: boolean
         default: true
 
@@ -34,8 +34,6 @@ jobs:
       wally: true
       wally-package: true
       wally-package-output: dist/Ouro-{version}-package.zip
-      pesde: true
-      pesde-command: python3 .github/scripts/publish_pesde.py
       title: Ouro {version}
       checksums: dist/SHA256SUMS
       artifact-name: release

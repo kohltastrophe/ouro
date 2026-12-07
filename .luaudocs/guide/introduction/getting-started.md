@@ -22,22 +22,13 @@ Ouro = "kohltastrophe/ouro@0.1.1"
 
 Ouro installs as a `shared` dependency in `Packages`, available on both the Roblox server and client.
 
-### pesde
+### pesde (Roblox)
 
-Install Ouro with the pesde CLI:
+pesde Roblox projects can install the Wally package directly:
 
 ```sh
-pesde add kohltastrophe/ouro
+pesde add wally#kohltastrophe/ouro
 ```
-
-Or add it directly to `[dependencies]` in `pesde.toml` and run `pesde install`:
-
-```toml
-[dependencies]
-ouro = { name = "kohltastrophe/ouro", version = "^0.1.1" }
-```
-
-Ouro publishes both `roblox` and `luau` targets under the same version, so `pesde add` picks the matching build automatically.
 
 ### GitHub Releases (`.rbxm`)
 

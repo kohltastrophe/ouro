@@ -1,6 +1,6 @@
 ---
 title: Choosing an Entrypoint
-description: Pick the right Ouro API for your workload and compare trade-offs against Roblox loadstring, Fiu, and LuauCeption.
+description: Pick the right Ouro API for your workload and compare trade-offs against Roblox loadstring, Finu, Fiu, and LuauCeption.
 outline: deep
 sidebar_position: 5
 ---
@@ -28,12 +28,13 @@ Each runtime makes a different engineering trade-off:
 | Tool | Runs on Roblox Client? | Built-in Compiler? | Sandbox Limits (`insn` / `timeout` / `memory` / `pattern`)? | Warm Execution Speed |
 | :--- | :--- | :--- | :--- | :--- |
 | **Roblox `loadstring`** | Server only (disabled by default; requires `ServerScriptService.LoadStringEnabled`) | Native C++ Luau | None (runs directly in engine; infinite loops or memory bombs hit script timeout / server OOM) | Native C++ engine (fastest) |
-| **Ouro** | Server and client (pure Luau) | Full Luau `0.748` `O0`–`O2` + lossless AST + verifier | Built-in presets (`strict` / `balanced` / `trusted`), per-env `PCG32` RNG, non-swallowable budgets, step-budgeted patterns | Dual `@native` fast & guarded loops |
+| **Ouro** | Server and client (pure Luau) | Full Luau `0.749` `O0`–`O2` + lossless AST + verifier | Built-in presets (`strict` / `balanced` / `trusted`), per-env `PCG32` RNG, non-swallowable budgets, step-budgeted patterns | Dual `@native` fast & guarded loops |
+| **Finu** | Server and client (pure Luau, AGPL-3.0) | No (requires external Luau `v9` bytecode compiler) | Custom environment table only | `@native` closure-threaded translator |
 | **Fiu** | Server and client (pure Luau) | No (requires external bytecode compiler) | Manual hook/env wiring | Pure-Luau interpreter |
 | **LuauCeption** | Server and client (WASM compiled to Luau) | Embedded C++ Luau `0.654` via WASM | Manual C API wiring (`lua_State`); `pcall` unwinding throws in WASM C++ exceptions | Emscripten WASM VM in Luau |
 
 ### When Not to Use Ouro
 
 - **Trusted server-only code where native speed is required:** If you control the code and don't need sandboxing, deploy normal Luau `ModuleScript`s instead of an embedded VM.
-- **Full static type checking:** Ouro parses all Luau `0.748` type annotations and `.d.luau` declarations, and emits compiler `typeinfo`, but does not include Luau's type checker (`Luau.Analysis`).
+- **Full static type checking:** Ouro parses all Luau `0.749` type annotations and `.d.luau` declarations, and emits compiler `typeinfo`, but does not include Luau's type checker (`Luau.Analysis`).
 - **Experimental `v100` class execution:** Ouro parses, compiles, and decodes experimental class syntax/bytecode (`v100`), while the VM rejects `v100` execution until upstream stabilizes class runtime semantics.

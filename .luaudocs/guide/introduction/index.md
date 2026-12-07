@@ -1,13 +1,13 @@
 ---
 title: Overview
-description: An introduction to Ouro, a self-hosted Luau 0.748 parser, compiler, and sandboxed register VM in pure Luau.
+description: An introduction to Ouro, a self-hosted Luau 0.749 parser, compiler, and sandboxed register VM in pure Luau.
 outline: deep
 sidebar_position: 1
 ---
 
 # Overview
 
-Ouro is a self-hosted Luau `0.748` lexer, lossless parser, bytecode compiler, and sandboxed register VM written in pure `--!strict` Luau. It runs in Roblox and standalone Luau without `loadstring`, FFI, or native plugins.
+Ouro is a self-hosted Luau `0.749` lexer, lossless parser, bytecode compiler, and sandboxed register VM written in pure `--!strict` Luau. It runs in Roblox and standalone Luau without `loadstring`, FFI, or native plugins.
 
 ```luau
 --!strict
@@ -41,21 +41,21 @@ Each stage can be used independently. Precompiled bytecode never loads the parse
 | Run multiple scripts under one policy | [`Ouro.sandbox`](/api/Ouro#sandbox) | Safe by default, reusable `:run` / `:load` / `:fork` / `:reset` |
 | Load trusted or custom-guarded chunks | [`Ouro.load`](/api/Ouro#load) | Isolated env, fast `@native` loop unless budgets/hooks set |
 | Run precompiled binary or IR | [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode) / [`loadProto`](/api/VM#loadproto) | Skips parser and compiler completely |
-| Compile source or AST to bytecode | [`Ouro.compile`](/api/Ouro#compile) / [`Ouro.compileResult`](/api/Ouro#compileresult-1) | O0–O2 compiler matching Luau `0.748` |
+| Compile source or AST to bytecode | [`Ouro.compile`](/api/Ouro#compile) / [`Ouro.compileResult`](/api/Ouro#compileresult-1) | O0–O2 compiler matching Luau `0.749` |
 | Parse, lint, or rewrite source | [`Ouro.parse`](/api/Ouro#parse) / [`parseExpression`](/api/Ouro#parseexpression) / [`parseType`](/api/Ouro#parsetype) | Flat numeric arena, `:text()`, `:formatDiagnostics()`, `:reconstruct()` |
 | Verify, decode, or disassemble bytecode | [`Ouro.Bytecode`](/api/Bytecode) | Uniform `(okOrValue?, err?)` contract across `v3`–`v14` |
 
-See [Choosing an Entrypoint](/guide/cookbook/choosing-an-entrypoint) for side-by-side trade-offs against Roblox `loadstring`, Fiu, and LuauCeption.
+See [Choosing an Entrypoint](/guide/cookbook/choosing-an-entrypoint) for side-by-side trade-offs against Roblox `loadstring`, Finu, Fiu, and LuauCeption.
 
 ## Core Principles
 
 ### 1. Pure & Portable Luau
 
-Every stage from lexing through VM execution runs in standard `--!strict` Luau on both Roblox and standalone Luau hosts. Differential conformance suites verify parser, compiler, bytecode, and VM parity against pinned upstream C++ `0.748`. Type inference, incremental reparsing, and native machine code generation stay outside this package.
+Every stage from lexing through VM execution runs in standard `--!strict` Luau on both Roblox and standalone Luau hosts. Differential conformance suites verify parser, compiler, bytecode, and VM parity against pinned upstream C++ `0.749`. Type inference, incremental reparsing, and native machine code generation stay outside this package.
 
 ### 2. Safe High-Level Defaults, Uncoupled Low-Level Primitives
 
-[`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox) apply explicit named presets (`"strict"`, `"balanced"`, `"trusted"` in [`Ouro.PRESETS`](/api/Ouro#presets)) so untrusted execution has budgets, allocation limits, and directive clamping without boilerplate. Low-level [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), and [`VM.loadProto`](/api/VM#loadproto) stay uncoupled and run on the unguarded `@native` dispatch loop unless you explicitly configure limits or hooks.
+[`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox) apply explicit named presets (`"strict"`, `"balanced"`, `"trusted"` in [`Ouro.PRESETS`](/api/VM#presets)) so untrusted execution has budgets, allocation limits, and directive clamping without boilerplate. Low-level [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), and [`VM.loadProto`](/api/VM#loadproto) stay uncoupled and run on the unguarded `@native` dispatch loop unless you explicitly configure limits or hooks.
 
 ### 3. Flat Arenas & Lossless Reconstruction
 

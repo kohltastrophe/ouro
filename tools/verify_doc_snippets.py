@@ -241,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
                     "--platform=standard",
                     *[str(p) for _, p in snippet_files],
                 ]
-                proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True)
+                proc = subprocess.run(cmd, cwd=repo_root, capture_output=True, text=True, timeout=120)
                 if proc.returncode != 0:
                     output = (proc.stdout + "\n" + proc.stderr).strip()
                     failures.append(f"luau-lsp ({solver_name} solver) failed:\n{output}")
@@ -252,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
             if snip.parse_only:
                 continue
             executed += 1
-            proc = subprocess.run([luau_bin, str(path)], cwd=repo_root, capture_output=True, text=True)
+            proc = subprocess.run([luau_bin, str(path)], cwd=repo_root, capture_output=True, text=True, timeout=60)
             if proc.returncode != 0:
                 rel = snip.source_file.relative_to(repo_root)
                 output = (proc.stdout + "\n" + proc.stderr).strip()

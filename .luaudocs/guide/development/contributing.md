@@ -13,7 +13,7 @@ Bug reports and pull requests are welcome. Open an issue before starting large a
 
 ## Setup
 
-- [Rokit](https://github.com/rojo-rbx/rokit): Run `rokit install` to install the tools pinned in `rokit.toml` (`luau`, `rojo`, `stylua`, `luau-lsp`, `wally`, `pesde`).
+- [Rokit](https://github.com/rojo-rbx/rokit): Run `rokit install` to install the tools pinned in `rokit.toml` (`luau`, `rojo`, `stylua`, `luau-lsp`, `wally`).
 - Python `3.11+`: Run `python3 tools/sert.py fetch` to populate `.sert/` with the pinned [sert](https://github.com/kohltastrophe/sert) test runner and engine definitions locked in `sert.lock`.
 - Node.js `22.12+`: Needed only if you preview or rebuild the [LuauDocs](https://github.com/kohltastrophe/luaudocs) documentation site.
 
@@ -37,7 +37,7 @@ tests/                   unit, differential, coverage, fuzz, and Roblox Studio/C
 docs/
   benchmarks/            reproducible comparative suite (`run.luau`, `bench.py`, `chart.py`)
 .luaudocs/               VitePress guides, landing page, custom CSS, and static logo
-.github/                 workflows, pesde publish script, image assets, and GitHub doc stubs
+.github/                 workflows, image assets, and GitHub doc stubs
 tools/                   upstream sync, codegen (`generate.py`), C++ oracle build, and `sert.py`
 ```
 
@@ -61,7 +61,7 @@ python3 -m unittest discover -s tools/tests -v
 
 ### C++ Differential, Conformance & Fuzz Oracle
 
-To build the checksum-guarded upstream C++ reference oracle (`Luau 0.748`) and verify parser, compiler, VM, and fuzzer parity:
+To build the checksum-guarded upstream C++ reference oracle (`Luau 0.749`) and verify parser, compiler, VM, and fuzzer parity:
 
 ```sh
 python3 tools/fetch_upstream.py --output /tmp/luau-upstream
@@ -81,12 +81,12 @@ Validate Studio grammar profile flags locally with `tests/studio/profile.luau`.
 
 ## Benchmarks
 
-Verify parity or run the comparative suite locally (`--fiu` and `--luauception` are optional):
+Verify parity or run the comparative suite locally (`--finu`, `--fiu`, and `--luauception` are optional):
 
 ```sh
 python3 docs/benchmarks/bench.py --verify
 luau --codegen -O2 docs/benchmarks/run.luau
-python3 docs/benchmarks/bench.py --fiu /path/to/Fiu/Source.lua --luauception /path/to/luauception
+python3 docs/benchmarks/bench.py --finu /path/to/Fin/Finu/Source.luau --fiu /path/to/Fiu/Source.lua --luauception /path/to/luauception
 python3 docs/benchmarks/chart.py
 ```
 
@@ -109,12 +109,11 @@ After changing any public API signature, doc comment, or guide page, run `npx --
 
 ## Releasing
 
-[`.github/workflows/release.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/release.yml) uses `kohltastrophe/release` to maintain a release PR on `main` that bumps `wally.toml`, `pesde.toml`, `src/init.luau`, and `.luaudocs/guide/introduction/getting-started.md` from Conventional Commits. Merging the release PR tags `v<version>`, verifies CI, builds `Ouro.rbxm` and `Ouro-<version>-package.zip` with `SHA256SUMS`, updates the runtime-only `dist` branch, and publishes to Wally and pesde (`roblox` and `luau` targets via [`.github/scripts/publish_pesde.py`](https://github.com/kohltastrophe/ouro/blob/main/.github/scripts/publish_pesde.py)).
+[`.github/workflows/release.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/release.yml) uses `kohltastrophe/release` to maintain a release PR on `main` that bumps `wally.toml`, `src/init.luau`, and `.luaudocs/guide/introduction/getting-started.md` from Conventional Commits. Merging the release PR tags `v<version>`, verifies CI, builds `Ouro.rbxm` and `Ouro-<version>-package.zip` with `SHA256SUMS`, updates the runtime-only `dist` branch, and publishes to Wally.
 
 To validate packaging locally without publishing:
 
 ```sh
 rojo build default.project.json --output build/Ouro.rbxm
 wally package --list
-python3 .github/scripts/publish_pesde.py
 ```

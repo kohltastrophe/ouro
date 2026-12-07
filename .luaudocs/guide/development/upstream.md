@@ -19,7 +19,7 @@ is used only during development and conformance checks.
 - `src/Token.luau`: native token IDs and names, plus lossless tape sentinels.
 - `src/Confusables.luau`: upstream confusable replacements.
 - `src/BytecodeDefs.luau`: upstream bytecode opcodes, operand lengths, builtin IDs, constant/type tags, capture kinds, proto flags, and compiler flags.
-- `UPSTREAM.json`: release, immutable commit, license, and source checksums across `Ast`, `Common`, `Bytecode`, and `Compiler`.
+- `UPSTREAM.json`: release, immutable commit, license, and source checksums across `Ast`, `Common`, `Bytecode`, `Compiler`, `VM`, and `tests/conformance`.
 
 Upstream differential fixtures (`differential-all-literals.json`) are extracted on demand by `tools/check.py --upstream` or `tools/extract_fixtures.py` and gitignored locally.
 
@@ -35,7 +35,7 @@ python3 tools/check.py --upstream /tmp/luau-source --report-dir /tmp/ouro-report
 ```
 
 Python 3.12+, CMake 3.20+, Ninja, and a C++17 compiler are required alongside the
-tools pinned in `rokit.toml`. CI and scheduled checks install the pinned `luau@0.748`
+tools pinned in `rokit.toml`. CI and scheduled checks install the pinned `luau@0.749`
 CLI and toolchain via `kohltastrophe/sert/actions/setup` instead of downloading an
 unpinned binary.
 
@@ -43,7 +43,7 @@ unpinned binary.
 
 `.github/workflows/upstream.yml` runs daily at 13:17 UTC and can be started manually.
 It reads GitHub's latest stable official release, resolves its tag to an immutable
-commit, and downloads that source using the pinned `luau@0.748` runtime.
+commit, and downloads that source using the pinned `luau@0.749` runtime.
 
 When a new release exists, the workflow copies this repository into a candidate and
 regenerates the tracked data above. It then builds and tests the candidate against that release's
@@ -56,7 +56,7 @@ Statuses:
 | :--- | :--- |
 | `up-to-date` | Official release already matches the pin, and source checksums are verified. |
 | `candidate-passed` | Generated data and the existing implementation passed the corpus, and upstream changes were limited to data, tests, or licenses. Review before adoption. |
-| `needs-port` | `Ast`, `Common`, `Bytecode`, or `Compiler` implementation/header/build/encoder changes, an unsupported generator format, a native build failure, or any lexer/parser/compiler/VM conformance mismatch requires port work. Job fails visibly. |
+| `needs-port` | `Ast`, `Common`, `Bytecode`, `Compiler`, or `VM` implementation/header/build/encoder changes, an unsupported generator format, a native build failure, or any lexer/parser/compiler/VM conformance mismatch requires port work. Job fails visibly. |
 | `failed` | Release discovery/download or baseline validation failed. Job fails visibly. |
 
 The workflow has read-only repository permissions and never pushes, merges, or
@@ -85,7 +85,7 @@ supported source format.
 
 Corpus conformance is evidence, not a proof of language equivalence. The fixture
 extractor excludes composed C++ inputs and does not reproduce every test's full
-setup. Upstream implementation changes in `Ast`, `Common`, `Bytecode`, or `Compiler`
+setup. Upstream implementation changes in `Ast`, `Common`, `Bytecode`, `Compiler`, or `VM`
 are always marked `needs-port`, including changes whose new syntax or bytecode
 behavior is absent from extracted fixtures.
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run every portable test suite and all pinned differential fixtures. MIT."""
-import argparse,pathlib,subprocess,sys,tempfile,time
+import argparse,json,pathlib,subprocess,sys,tempfile,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
+UPSTREAM_VERSION=json.loads((ROOT/'UPSTREAM.json').read_text())['version']
 DEFAULT_BUILD_DIR=pathlib.Path(tempfile.gettempdir())/'ouro-build'
-DEFAULT_UPSTREAM_DIR=pathlib.Path(tempfile.gettempdir())/'luau-src-0.748'
+DEFAULT_UPSTREAM_DIR=pathlib.Path(tempfile.gettempdir())/f'luau-src-{UPSTREAM_VERSION}'
 
 def run(command):
     print('+ '+' '.join(map(str,command)),flush=True)
@@ -64,7 +65,7 @@ def main():
         run(conformance)
         ran_conformance=True
     else:
-        print('Note: skipping upstream conformance suite (pass --upstream or populate /tmp/luau-src-0.748)',flush=True)
+        print(f'Note: skipping upstream conformance suite (pass --upstream or populate {DEFAULT_UPSTREAM_DIR})',flush=True)
     conf_note='conformance, ' if ran_conformance else ''
     print(f'PASS: {len(suites)} portable suites, {len(modes)} differential modes, {conf_note}and seeded lex/vm fuzz in {time.monotonic()-started:.2f}s')
 

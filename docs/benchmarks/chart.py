@@ -22,25 +22,30 @@ BENCH_DIR = Path(__file__).resolve().parent
 DEFAULT_RESULTS = BENCH_DIR / "results.json"
 
 W = 960
-M_T_TRANS = 8
+M_T_TRANS = 10
 M_L_TRANS = 0
-M_R_TRANS = 8
+M_R_TRANS = 10
 M_T_OPAQUE = 24
 M_L_OPAQUE = 24
 M_R_OPAQUE = 24
-GUTTER = 232
+GUTTER = 238
 
+# Piecewise x-axis: expand the competitive 0-3x zone across 70% of plot width
+# so 1.00x bars hold inline labels cleanly and 1x-2.5x deltas stay legible,
+# while compressing the 3x-10x+ outlier tail into the remaining 30%.
+BREAK_REL = 3.0
+BREAK_FRAC = 0.70
 MAX_REL = 10.0
-TICKS = (1, 2, 4, 6, 8, 10)
+TICKS: tuple[float, ...] = (1.0, 1.5, 2.0, 3.0, 6.0, 10.0)
 
-BAR_H = 14
+BAR_H = 15
 BAR_GAP = 4
-GROUP_PAD = 10
-SECTION_HEAD = 28
-HERO_BAR_H = 22
+GROUP_PAD = 11
+SECTION_HEAD = 30
+HERO_BAR_H = 23
 HERO_GAP = 7
 
-PARTICIPANT_ORDER = ("ouro", "ouro_guarded", "fiu_fast", "luauception")
+PARTICIPANT_ORDER = ("ouro", "ouro_guarded", "finu", "fiu_fast", "luauception")
 COMPILE_ORDER = ("ouro", "luauception")
 
 
@@ -55,7 +60,12 @@ class Layout:
     plot_w: int
 
     def xrel(self, v: float) -> float:
-        return self.x0 + min(max(v, 0.0), MAX_REL) / MAX_REL * self.plot_w
+        clamped = min(max(v, 0.0), MAX_REL)
+        if clamped <= BREAK_REL:
+            frac = (clamped / BREAK_REL) * BREAK_FRAC
+        else:
+            frac = BREAK_FRAC + ((clamped - BREAK_REL) / (MAX_REL - BREAK_REL)) * (1.0 - BREAK_FRAC)
+        return self.x0 + frac * self.plot_w
 
 
 @dataclass(frozen=True)
@@ -113,8 +123,29 @@ def rainbow(n: int, L: float = 0.52, C: float = 0.17) -> list[str]:
     return [_oklch_to_hex(L, C, 360.0 * (i / denom)) for i in range(n)]
 
 
+_BASE_PALETTE = rainbow(5)
+# Stable per-participant semantic colors: never flip between codegen and interpreter charts.
+PARTICIPANT_COLORS: dict[str, str] = {
+    "ouro": _BASE_PALETTE[0],          # #B13065 crimson-magenta
+    "ouro_guarded": _BASE_PALETTE[2],  # #008016 emerald
+    "finu": _BASE_PALETTE[1],          # #A25100 amber
+    "fiu_fast": _BASE_PALETTE[3],      # #007CA6 cerulean
+    "luauception": _BASE_PALETTE[4],   # #6851C3 violet
+}
+
+
+def participant_colors(keys: Sequence[str]) -> dict[str, str]:
+    """Return stable per-participant colors across all modes and sections."""
+    out: dict[str, str] = {}
+    fallback = rainbow(max(len(keys), 5))
+    for i, k in enumerate(keys):
+        out[k] = PARTICIPANT_COLORS.get(k, fallback[i % len(fallback)])
+    return out
+
+
 def build_participants(meta: dict[str, Any]) -> dict[str, ParticipantMeta]:
-    ouro_ver = str(meta.get("ouro_version") or "0.1.0")
+    ouro_ver = str(meta.get("ouro_version") or "0.1.1")
+    finu_ref = str(meta.get("finu_ref") or "7ff8432")
     fiu_label = str(meta.get("fiu_label") or "fast")
     lc_ver = str(meta.get("luauception_version") or "0.654")
     return {
@@ -133,6 +164,14 @@ def build_participants(meta: dict[str, Any]) -> dict[str, ParticipantMeta]:
             repo_name="ouro (guarded)",
             tag="50M cap",
             url="https://ouro.kohl.gg/guide/pipeline/vm#execution-guards",
+        ),
+        "finu": ParticipantMeta(
+            key="finu",
+            short_name="Finu",
+            scope="SovereignSatellite/",
+            repo_name="Finu",
+            tag=finu_ref,
+            url="https://github.com/SovereignSatellite/Fin",
         ),
         "fiu_fast": ParticipantMeta(
             key="fiu_fast",
@@ -155,6 +194,10 @@ def build_participants(meta: dict[str, Any]) -> dict[str, ParticipantMeta]:
 
 def esc(val: object) -> str:
     return html.escape(str(val), quote=True)
+
+
+def fmt_tick(t: float) -> str:
+    return f"{int(t)}×" if float(t).is_integer() else f"{t:g}×"
 
 
 def fmt_mult(v: float) -> str:
@@ -202,28 +245,32 @@ def make_defs(opaque: bool) -> str:
     style = (
         "<style>"
         "text{font-family:'Inter','Segoe UI',system-ui,-apple-system,sans-serif;"
-        "-webkit-font-smoothing:antialiased}"
+        "-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}"
         ".mono{font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace}"
         f"{bg_light}"
-        ".tt{fill:#11181c}.tm{fill:#697177}.tl{fill:#3a4248}.tw{fill:#fff}"
+        ".tt{fill:#11181c}.tm{fill:#646d75}.tl{fill:#3a4248}.tw{fill:#fff}"
         ".grid{stroke:#e6e9ed;stroke-width:1;stroke-dasharray:2 4}"
-        ".gridkey{stroke:#c3cbd2;stroke-width:1}"
+        ".gridkey{stroke:#b8c2cc;stroke-width:1.1}"
+        ".gridbrk{stroke:#cfd7df;stroke-width:1.1;stroke-dasharray:4 3}"
+        ".secrule{stroke:#e4e8ec;stroke-width:1}"
+        ".tailbg{fill:#11181c;opacity:.018}"
         ".zebra{fill:#11181c;opacity:.022}"
         ".b{font-weight:700}.b6{font-weight:600}"
         ".e{text-anchor:end}.m{text-anchor:middle}"
-        ".o9{opacity:.9}.o7{opacity:.72}"
+        ".o9{opacity:.92}.o7{opacity:.78}"
         ".lnk{text-decoration:none;text-decoration-thickness:.6px}"
         ".lnk:hover{fill:#11181c}"
         ".s95{font-size:9.5px}.s93{font-size:9.3px}.s85{font-size:8.5px}"
         ".s83{font-size:8.3px}.s10{font-size:10px}.s11{font-size:11px}"
-        ".s125{font-size:12.5px}.s13{font-size:13px}"
+        ".s12{font-size:12px}.s125{font-size:12.5px}.s13{font-size:13px}"
         ".dnfbg{fill:#f6e4e3}.dnfln{stroke:#d99b98;stroke-width:2}"
         ".dnfr{fill:url(#dnf);stroke:#d99b98;stroke-width:.8px}"
         ".dnf{fill:#9b1c1c;font-weight:700;paint-order:stroke;stroke:#f6e4e3;"
         "stroke-width:2.6px;stroke-linejoin:round}"
         "@media (prefers-color-scheme:dark){"
         ".tt{fill:#e6edf3}.tm{fill:#8b949e}.tl{fill:#c3cbd6}"
-        ".grid{stroke:#21262d}.gridkey{stroke:#3a434d}"
+        ".grid{stroke:#21262d}.gridkey{stroke:#3e4854}.gridbrk{stroke:#36404a}"
+        ".secrule{stroke:#21262d}.tailbg{fill:#ffffff;opacity:.022}"
         ".zebra{fill:#ffffff;opacity:.025}"
         ".lnk:hover{fill:#e6edf3}"
         ".dnfbg{fill:#2b1517}.dnfln{stroke:#6e2c30}"
@@ -263,21 +310,24 @@ def document(body: str, h: int, opaque: bool, aria_label: str) -> str:
 def compute_geomeans(
     rows: Sequence[dict[str, Any]],
     keys: Sequence[str],
-) -> tuple[dict[str, float | None], dict[str, int], dict[str, int]]:
-    """Compute geometric mean of per-row relative time (normalized to fastest in row)."""
+) -> tuple[dict[str, float | None], dict[str, int], dict[str, int], dict[str, int]]:
+    """Compute geometric mean of per-row relative time plus per-participant win counts."""
     logs: dict[str, list[float]] = {k: [] for k in keys}
     completed: dict[str, int] = {k: 0 for k in keys}
     dnfs: dict[str, int] = {k: 0 for k in keys}
+    wins: dict[str, int] = {k: 0 for k in keys}
 
     for row in rows:
-        ok_vals = [
-            float(row[k]["p50Ms"])
+        ok_pairs = [
+            (k, float(row[k]["p50Ms"]))
             for k in keys
             if isinstance(row.get(k), dict) and row[k].get("status") == "ok"
         ]
-        if not ok_vals:
+        if not ok_pairs:
             continue
-        best = min(ok_vals)
+        best = min(v for _, v in ok_pairs)
+        winner_key = min(ok_pairs, key=lambda kv: (kv[1], PARTICIPANT_ORDER.index(kv[0])))[0]
+        wins[winner_key] += 1
         for k in keys:
             cell = row.get(k)
             if not isinstance(cell, dict):
@@ -290,7 +340,7 @@ def compute_geomeans(
                 dnfs[k] += 1
 
     geos = {k: math.exp(sum(xs) / len(xs)) if xs else None for k, xs in logs.items()}
-    return geos, completed, dnfs
+    return geos, completed, dnfs, wins
 
 
 def _format_hero_label(meta: ParticipantMeta) -> str:
@@ -331,9 +381,9 @@ def _draw_bar_label(
     w: float,
     extra: str = "",
 ) -> None:
-    cy = by + BAR_H / 2 + 3.3
+    cy = by + BAR_H / 2 + 3.4
     full = f"{name} {mult} {amount}{extra}"
-    inside = w > 18 + 5.5 * len(full)
+    inside = w > 18 + 5.6 * len(full)
     if inside:
         canvas.front.append(
             f'<text x="{layout.x0 + 9}" y="{cy:.1f}" class="tw s93">'
@@ -352,21 +402,27 @@ def _draw_bar_label(
 
 def _render_header(canvas: Canvas, layout: Layout, title: str, meta: dict[str, Any], flag_label: str) -> float:
     canvas.front.append(
-        f'<text x="{layout.m_l}" y="{16 + layout.m_t}" font-size="23" font-weight="800" class="tt">{esc(title)}</text>'
+        f'<text x="{layout.m_l}" y="{18 + layout.m_t}" font-size="22" font-weight="800" class="tt">{esc(title)}</text>'
     )
     cpu = format_cpu(str(meta.get("cpu", "")))
-    luau_ver = meta.get("luau_version", "0.748")
-    cpu_seg = f" · {esc(cpu)}" if cpu else ""
+    luau_ver = meta.get("luau_version", "0.749")
+    cpu_seg = f"  |  {esc(cpu)}" if cpu else ""
     canvas.front.append(
-        f'<text x="{layout.m_l}" y="{37 + layout.m_t}" class="tm s125">headless luau {esc(luau_ver)} '
-        f'<tspan class="mono">{esc(flag_label)}</tspan>'
-        f"{cpu_seg} · normalized per row to fastest (shorter = faster)</text>"
+        f'<text x="{layout.m_l}" y="{38 + layout.m_t}" class="tm s12">Headless Luau {esc(luau_ver)} '
+        f'<tspan class="mono tl">{esc(flag_label)}</tspan>'
+        f"{cpu_seg}  |  Normalized per row to fastest (lower is faster)</text>"
     )
-    y = 60 + layout.m_t
+    y = 62 + layout.m_t
     for t in TICKS:
-        canvas.front.append(f'<text x="{layout.xrel(t):.1f}" y="{y}" class="tm mono m s95">{t}×</text>')
+        anchor = "e" if t == MAX_REL else "m"
+        x_pos = layout.xrel(t)
+        canvas.front.append(f'<text x="{x_pos:.1f}" y="{y}" class="tm mono {anchor} s95">{fmt_tick(t)}</text>')
+    brk_x = layout.xrel(BREAK_REL)
     canvas.front.append(
-        f'<text x="{layout.x0 - 14}" y="{y}" class="tm e s95">relative time (lower is faster)</text>'
+        f'<text x="{(brk_x + layout.x1) / 2:.1f}" y="{y - 11}" class="tm m s83">compressed 3×–10×+</text>'
+    )
+    canvas.front.append(
+        f'<text x="{layout.x0 - 14}" y="{y}" class="tm e s95">relative time (piecewise axis)</text>'
     )
     return y + 8
 
@@ -385,11 +441,11 @@ def _render_hero_block(
     notes: dict[str, str] | None = None,
 ) -> float:
     present = [k for k in keys if geos.get(k) is not None]
-    ordered = sorted(present, key=lambda k: (geos[k] or 0.0, k))
+    ordered = sorted(present, key=lambda k: (geos[k] or 0.0, PARTICIPANT_ORDER.index(k)))
 
     y += 14
     canvas.front.append(
-        f'<text x="{layout.m_l}" y="{y:.1f}" class="tl b s11" letter-spacing="0.5">{esc(heading)}</text>'
+        f'<text x="{layout.m_l}" y="{y:.1f}" class="tt b s12">{esc(heading)}</text>'
     )
     canvas.front.append(
         f'<text x="{layout.x1}" y="{y:.1f}" class="tm e s10">{esc(sublabel)}</text>'
@@ -400,7 +456,7 @@ def _render_hero_block(
         g = geos[k]
         assert g is not None
         pmeta = participants[k]
-        cy = y + HERO_BAR_H / 2 + 4.5
+        cy = y + HERO_BAR_H / 2 + 4.4
         canvas.front.append(
             f'<text x="{layout.x0 - 12}" y="{cy:.1f}" class="tt b e s125">{_format_hero_label(pmeta)}</text>'
         )
@@ -408,23 +464,24 @@ def _render_hero_block(
         label = fmt_hero_mult(g)
         suffix = notes.get(k, "") if notes else ""
         if dnfs.get(k, 0) > 0:
-            suffix = f" ({dnfs[k]} DNF)" + (f" · {suffix}" if suffix else "")
-        if suffix and w > 22 + 7.2 * len(label) + 5.8 * len(suffix):
+            dnf_text = f"{dnfs[k]} DNF"
+            suffix = f"{dnf_text}, {suffix}" if suffix else dnf_text
+        if suffix and w > 24 + 7.2 * len(label) + 5.6 * len(suffix):
             canvas.front.append(
                 f'<text x="{layout.x0 + 10}" y="{cy:.1f}" class="tw b s125">{esc(label)}'
-                f'<tspan class="o7 s95" font-weight="500" dx="6">{esc(suffix.strip(" ·"))}</tspan></text>'
+                f'<tspan class="o7 s95" font-weight="500" dx="7">{esc(suffix)}</tspan></text>'
             )
         elif w > 18 + 7.2 * len(label):
             canvas.front.append(f'<text x="{layout.x0 + 10}" y="{cy:.1f}" class="tw b s125">{esc(label)}</text>')
             if suffix:
                 canvas.front.append(
-                    f'<text x="{layout.x0 + w + 8:.1f}" y="{cy:.1f}" class="tm s95">{esc(suffix.strip(" ·"))}</text>'
+                    f'<text x="{layout.x0 + w + 8:.1f}" y="{cy:.1f}" class="tm s95">{esc(suffix)}</text>'
                 )
         else:
             canvas.front.append(
                 f'<text x="{layout.x0 + w + 8:.1f}" y="{cy:.1f}" class="tt b s125">{esc(label)}'
                 + (
-                    f'<tspan class="tm s95" font-weight="500" dx="6">{esc(suffix.strip(" ·"))}</tspan>'
+                    f'<tspan class="tm s95" font-weight="500" dx="7">{esc(suffix)}</tspan>'
                     if suffix
                     else ""
                 )
@@ -436,11 +493,18 @@ def _render_hero_block(
 
 
 def _render_grid(layout: Layout, y_top: float, y_bottom: float) -> list[str]:
-    return [
-        f'<line x1="{layout.xrel(t):.1f}" y1="{y_top:.1f}" x2="{layout.xrel(t):.1f}" y2="{y_bottom:.1f}" '
-        f'class="{"gridkey" if t == 1 else "grid"}"/>'
-        for t in TICKS
+    brk_x = layout.xrel(BREAK_REL)
+    elems = [
+        f'<rect x="{brk_x:.1f}" y="{y_top:.1f}" width="{layout.x1 - brk_x:.1f}" '
+        f'height="{max(0.0, y_bottom - y_top):.1f}" class="tailbg"/>'
     ]
+    for t in TICKS:
+        cls = "gridkey" if t == 1.0 else ("gridbrk" if t == BREAK_REL else "grid")
+        elems.append(
+            f'<line x1="{layout.xrel(t):.1f}" y1="{y_top:.1f}" x2="{layout.xrel(t):.1f}" y2="{y_bottom:.1f}" '
+            f'class="{cls}"/>'
+        )
+    return elems
 
 
 def _render_group(
@@ -471,7 +535,7 @@ def _render_group(
     label = row.get("name", "")
     sub = fmt_ms(best) if best is not None else ""
     if extra_label:
-        sub = f"{extra_label} · {sub}" if sub else extra_label
+        sub = f"{extra_label}, {sub}" if sub else extra_label
     canvas.front.append(
         f'<text x="{layout.x0 - 14}" y="{y + gh / 2 + 1:.1f}" class="tl mono e b6 s11">{esc(label)}</text>'
     )
@@ -496,8 +560,8 @@ def _render_group(
         if cell.get("status") != "ok" or best is None:
             canvas.front.append(
                 f'<rect x="{layout.x0}" y="{by:.1f}" width="{layout.plot_w}" height="{BAR_H}" rx="3" class="dnfr"/>'
-                f'<text x="{layout.x0 + 9}" y="{by + BAR_H - 3.8:.1f}" class="dnf s93">'
-                f"{esc(pmeta.short_name)} · DNF (error)</text>"
+                f'<text x="{layout.x0 + 9}" y="{by + BAR_H - 4.0:.1f}" class="dnf s93">'
+                f"{esc(pmeta.short_name)} — DNF (error)</text>"
             )
         else:
             ms = float(cell["p50Ms"])
@@ -511,37 +575,72 @@ def _render_group(
 
 def _render_section_head(canvas: Canvas, layout: Layout, y: float, title: str, sub: str) -> float:
     canvas.front.append(
-        f'<text x="{layout.m_l}" y="{y + 14:.1f}" class="tt b s13">{esc(title)}'
-        f'<tspan class="tm s11" font-weight="500" dx="8">{esc(sub)}</tspan></text>'
+        f'<line x1="{layout.m_l}" y1="{y:.1f}" x2="{layout.x1}" y2="{y:.1f}" class="secrule"/>'
+    )
+    canvas.front.append(
+        f'<text x="{layout.m_l}" y="{y + 18:.1f}" class="tt b s13">{esc(title)}'
+        f'<tspan class="tm s11" font-weight="500" dx="9">{esc(sub)}</tspan></text>'
     )
     return y + SECTION_HEAD
 
 
-def _render_footer(layout: Layout, total_h: int, meta: dict[str, Any], include_footprint: bool) -> str:
+def _render_footer(
+    layout: Layout,
+    total_h: int,
+    meta: dict[str, Any],
+    present_vm: Sequence[str],
+    vm_dnf: dict[str, int],
+    include_footprint: bool,
+) -> str:
     fp = meta.get("footprint", {})
     ouro_fp = fp.get("ouro", {})
+    finu_fp = fp.get("finu", {})
     fiu_fp = fp.get("fiu", {})
     lc_fp = fp.get("luauception", {})
+
     lines = [
-        "Normalized per row to fastest (1.0×, shorter = faster) · median p50 of 7 warmed runs (5 for fib-24 and 250 KiB).",
-        "Faded bars exceed 10× (true multiple labeled) · Ouro (guarded) sets instructionLimit = 50M; Fiu sets errorHandling = false, reuseClosures = true, useImportConstants = true.",
+        "Normalized per row to fastest (1.0×, lower is faster); median p50 of 7 warmed runs (5 for fib-24 and 250 KiB). Piecewise x-axis: expanded 0–3×, compressed 3–10×+.",
+        "Faded bars exceed 10× (true multiple labeled). Ouro (guarded) sets instructionLimit = 50M; Fiu sets errorHandling=false, reuseClosures, useImportConstants.",
     ]
-    if include_footprint and ouro_fp and fiu_fp and lc_fp.get("full_bytes"):
-        lines.append(
-            f"Footprint: Ouro {ouro_fp['files']} files ({fmt_size_bytes(ouro_fp['bytes'])}) · "
-            f"Fiu VM-only ({fmt_size_bytes(fiu_fp['bytes'])}) · "
-            f"LuauCeption Full ({fmt_size_bytes(lc_fp['full_bytes'])}). LuauCeption errors on pcall-2k (±10% run-to-run noise)."
-        )
-    else:
-        lines.append(
-            "LuauCeption errors on pcall-2k (Infinity), so its VM geomean covers the 12 workloads it completes · ±10% run-to-run noise."
-        )
+
+    disclosures: list[str] = []
+    if "finu" in present_vm:
+        disclosures.append("Finu runs v9 bytecode lowered from Ouro O2")
+    if "luauception" in present_vm and vm_dnf.get("luauception", 0) > 0:
+        disclosures.append("LuauCeption errors on pcall-2k (12 workloads in geomean)")
+
+    fp_parts: list[str] = []
+    if include_footprint and ouro_fp:
+        fp_parts.append(f"Ouro {ouro_fp['files']} files ({fmt_size_bytes(ouro_fp['bytes'])})")
+        if finu_fp:
+            fp_parts.append(f"Finu VM ({fmt_size_bytes(finu_fp['bytes'])})")
+        if fiu_fp:
+            fp_parts.append(f"Fiu VM ({fmt_size_bytes(fiu_fp['bytes'])})")
+        if lc_fp.get("full_bytes"):
+            fp_parts.append(f"LuauCeption Full ({fmt_size_bytes(lc_fp['full_bytes'])})")
+
+    if disclosures:
+        lines.append("; ".join(disclosures) + ". ±10% run-to-run noise.")
+    if len(fp_parts) > 1:
+        lines.append("Footprint: " + ", ".join(fp_parts) + ".")
+    elif not disclosures:
+        lines.append("±10% run-to-run noise.")
 
     out = []
     start_y = total_h - 11 - (len(lines) - 1) * 14
     for i, line in enumerate(lines):
         out.append(f'<text x="{layout.m_l}" y="{start_y + i * 14}" class="tm s95">{esc(line)}</text>')
     return "".join(out)
+
+
+def _footer_height(present_vm: Sequence[str], vm_dnf: dict[str, int], include_footprint: bool, meta: dict[str, Any]) -> int:
+    has_disclosures = ("finu" in present_vm) or ("luauception" in present_vm and vm_dnf.get("luauception", 0) > 0)
+    fp = meta.get("footprint", {})
+    has_multi_fp = include_footprint and bool(fp.get("ouro")) and any(
+        fp.get(k) for k in ("finu", "fiu", "luauception")
+    )
+    line_count = 2 + (1 if has_disclosures else 0) + (1 if has_multi_fp else (0 if has_disclosures else 1))
+    return 24 + line_count * 14
 
 
 def render_mode_svgs(
@@ -567,35 +666,47 @@ def render_mode_svgs(
     ]
     present_compile = [k for k in COMPILE_ORDER if k in present_vm]
 
-    vm_geo, vm_done, vm_dnf = compute_geomeans(vm_rows, present_vm)
-    comp_geo, comp_done, comp_dnf = compute_geomeans(compile_rows, present_compile)
+    vm_geo, vm_done, vm_dnf, vm_wins = compute_geomeans(vm_rows, present_vm)
+    comp_geo, comp_done, comp_dnf, _ = compute_geomeans(compile_rows, present_compile)
 
-    ranked_participants = sorted(
-        [k for k in present_vm if vm_geo.get(k) is not None],
-        key=lambda k: (vm_geo[k] or 0.0, PARTICIPANT_ORDER.index(k)),
-    )
-    for k in PARTICIPANT_ORDER:
-        if k not in ranked_participants:
-            ranked_participants.append(k)
-    colors = dict(zip(ranked_participants, rainbow(len(ranked_participants))))
+    colors = participant_colors(PARTICIPANT_ORDER)
 
-    vm_notes = {k: f"over {vm_done[k]} workloads" for k in ("luauception",) if vm_dnf.get(k, 0) > 0}
-    comp_notes = {"ouro": "VM-only Fiu not included"}
+    total_vm = len(vm_rows)
+    vm_notes: dict[str, str] = {}
+    for k in present_vm:
+        parts: list[str] = []
+        if len(present_vm) > 1 and vm_wins.get(k, 0) > 0:
+            parts.append(f"{vm_wins[k]}/{total_vm} fastest")
+        if vm_dnf.get(k, 0) > 0:
+            parts.append(f"over {vm_done[k]} workloads")
+        if parts:
+            vm_notes[k] = ", ".join(parts)
+
+    vm_only = [participants[k].short_name for k in ("finu", "fiu_fast") if k in present_vm]
+    comp_notes = {"ouro": f"VM-only {' & '.join(vm_only)} not included"} if vm_only else {}
+
+    title_parts = ["Ouro"]
+    for key, label in (("finu", "Finu"), ("fiu_fast", "Fiu"), ("luauception", "LuauCeption")):
+        if key in present_vm:
+            title_parts.append(label)
+    chart_title = " vs ".join(title_parts) if len(title_parts) > 1 else "Ouro Benchmark Suite"
+
+    dnf_parts = [
+        f"{participants[k].short_name}: {vm_done.get(k, 0)} + {vm_dnf.get(k, 0)} DNF"
+        for k in present_vm
+        if vm_dnf.get(k, 0) > 0
+    ]
+    vm_sub = f"{total_vm} workloads" + (f" ({'; '.join(dnf_parts)})" if dnf_parts else "")
 
     # ---- Compact hero SVG ----
     small = Canvas()
-    s_axis_top = _render_header(small, layout, "Ouro vs Fiu vs LuauCeption", meta, flag_label)
-    lc_sub = (
-        f"13 workloads (LuauCeption: {vm_done.get('luauception', 0)} + {vm_dnf.get('luauception', 0)} DNF)"
-        if "luauception" in present_vm
-        else "13 workloads"
-    )
+    s_axis_top = _render_header(small, layout, chart_title, meta, flag_label)
     sy = _render_hero_block(
         small,
         layout,
         s_axis_top + 6,
-        "VM EXECUTION · GEOMETRIC MEAN",
-        lc_sub,
+        "VM Execution — Geometric Mean",
+        vm_sub,
         present_vm,
         vm_geo,
         vm_dnf,
@@ -607,8 +718,8 @@ def render_mode_svgs(
         small,
         layout,
         sy + 10,
-        "O2 COMPILATION · GEOMETRIC MEAN",
-        f"{len(compile_rows)} corpora · source to O2 bytecode",
+        "O2 Compilation — Geometric Mean",
+        f"{len(compile_rows)} corpora, source to O2 bytecode",
         present_compile,
         comp_geo,
         comp_dnf,
@@ -616,24 +727,26 @@ def render_mode_svgs(
         participants,
         comp_notes,
     )
-    small_h = int(math.ceil(sy + 62))
+    small_h = int(math.ceil(sy + _footer_height(present_vm, vm_dnf, False, meta)))
     small_grid = _render_grid(layout, s_axis_top - 2, sy - 4)
     small_svg = document(
-        "".join(small_grid) + "".join(small.front) + _render_footer(layout, small_h, meta, include_footprint=False),
+        "".join(small_grid)
+        + "".join(small.front)
+        + _render_footer(layout, small_h, meta, present_vm, vm_dnf, include_footprint=False),
         small_h,
         layout.opaque,
-        "Ouro vs Fiu vs LuauCeption geometric-mean comparison benchmark, lower is faster",
+        f"{chart_title} geometric-mean comparison benchmark, lower is faster",
     )
 
     # ---- Full breakdown SVG ----
     full = Canvas()
-    f_axis_top = _render_header(full, layout, "Ouro vs Fiu vs LuauCeption", meta, flag_label)
+    f_axis_top = _render_header(full, layout, chart_title, meta, flag_label)
     fy = _render_hero_block(
         full,
         layout,
         f_axis_top + 6,
-        "VM EXECUTION · GEOMETRIC MEAN",
-        lc_sub,
+        "VM Execution — Geometric Mean",
+        vm_sub,
         present_vm,
         vm_geo,
         vm_dnf,
@@ -645,8 +758,8 @@ def render_mode_svgs(
         full,
         layout,
         fy + 10,
-        "O2 COMPILATION · GEOMETRIC MEAN",
-        f"{len(compile_rows)} corpora · source to O2 bytecode",
+        "O2 Compilation — Geometric Mean",
+        f"{len(compile_rows)} corpora, source to O2 bytecode",
         present_compile,
         comp_geo,
         comp_dnf,
@@ -655,53 +768,67 @@ def render_mode_svgs(
         comp_notes,
     )
 
-    fy += 18
-    full.front.append(f'<text x="{layout.m_l}" y="{fy:.1f}" class="tl b s11" letter-spacing="0.5">PER-BENCHMARK</text>')
-    fy += 12
-
-    fy = _render_section_head(full, layout, fy, "vm execution", "warm persistent state, O2 bytecode (p50 ms)")
+    fy += 14
+    fy = _render_section_head(full, layout, fy, "VM execution", "warm persistent state, O2 bytecode (p50 ms)")
     for row in vm_rows:
         fy = _render_group(full, layout, fy, row, present_vm, colors, participants)
-    fy += 6
+    fy += 8
 
-    fy = _render_section_head(full, layout, fy, "o2 compilation", "parse + O2 bytecode lowering (p50 ms)")
+    fy = _render_section_head(full, layout, fy, "O2 compilation", "parse + O2 bytecode lowering (p50 ms)")
     for row in compile_rows:
         fy = _render_group(full, layout, fy, row, present_compile, colors, participants)
-    fy += 6
+    fy += 8
 
     fy = _render_section_head(
         full,
         layout,
         fy,
-        "cold startup",
-        "fresh env / state load + 1k loop, and cold root require (p50 ms)",
+        "Cold startup",
+        "fresh env load + 1k loop, root require, and eager VM require (p50 ms)",
     )
-    cold_keys = [k for k in ("ouro", "fiu_fast", "luauception") if k in present_vm]
+    cold_keys = [k for k in ("ouro", "finu", "fiu_fast", "luauception") if k in present_vm]
     fy = _render_group(full, layout, fy, cold_row, cold_keys, colors, participants, extra_label="load + run")
 
     cold_req = mode_data.get("cold_require")
     if isinstance(cold_req, dict) and cold_req.get("ouro_root_ms") is not None:
-        req_row: dict[str, Any] = {
-            "name": "cold-require",
+        req_root_row: dict[str, Any] = {
+            "name": "cold-require (root)",
             "ouro": {"status": "ok", "p50Ms": float(cold_req["ouro_root_ms"])},
         }
+        if cold_req.get("finu_ms") is not None:
+            req_root_row["finu"] = {"status": "ok", "p50Ms": float(cold_req["finu_ms"])}
         if cold_req.get("fiu_ms") is not None:
-            req_row["fiu_fast"] = {"status": "ok", "p50Ms": float(cold_req["fiu_ms"])}
+            req_root_row["fiu_fast"] = {"status": "ok", "p50Ms": float(cold_req["fiu_ms"])}
         if cold_req.get("luauception_full_ms") is not None:
-            req_row["luauception"] = {"status": "ok", "p50Ms": float(cold_req["luauception_full_ms"])}
-        fy = _render_group(full, layout, fy, req_row, cold_keys, colors, participants, extra_label="root require")
+            req_root_row["luauception"] = {"status": "ok", "p50Ms": float(cold_req["luauception_full_ms"])}
+        fy = _render_group(full, layout, fy, req_root_row, cold_keys, colors, participants, extra_label="lazy shell")
+
+        if cold_req.get("ouro_vm_ms") is not None:
+            ouro_vm_total = float(cold_req["ouro_root_ms"]) + float(cold_req["ouro_vm_ms"])
+            req_vm_row: dict[str, Any] = {
+                "name": "cold-require (vm)",
+                "ouro": {"status": "ok", "p50Ms": ouro_vm_total},
+            }
+            if cold_req.get("finu_ms") is not None:
+                req_vm_row["finu"] = {"status": "ok", "p50Ms": float(cold_req["finu_ms"])}
+            if cold_req.get("fiu_ms") is not None:
+                req_vm_row["fiu_fast"] = {"status": "ok", "p50Ms": float(cold_req["fiu_ms"])}
+            lc_vm = cold_req.get("luauception_vm_ms") or cold_req.get("luauception_full_ms")
+            if lc_vm is not None:
+                req_vm_row["luauception"] = {"status": "ok", "p50Ms": float(lc_vm)}
+            fy = _render_group(full, layout, fy, req_vm_row, cold_keys, colors, participants, extra_label="eager VM")
 
     grid_bottom = fy - GROUP_PAD + 4
-    full_h = int(math.ceil(fy + 62))
+    full_h = int(math.ceil(fy + _footer_height(present_vm, vm_dnf, True, meta)))
     full_grid = _render_grid(layout, f_axis_top - 2, grid_bottom)
     full_svg = document(
         "".join(full.behind)
         + "".join(full_grid)
         + "".join(full.front)
-        + _render_footer(layout, full_h, meta, include_footprint=True),
+        + _render_footer(layout, full_h, meta, present_vm, vm_dnf, include_footprint=True),
         full_h,
         layout.opaque,
-        "Ouro vs Fiu vs LuauCeption full benchmark breakdown, lower is faster",
+        f"{chart_title} full benchmark breakdown, lower is faster",
     )
 
     return full_svg, small_svg, full_h, small_h

@@ -28,7 +28,7 @@ def evaluate(source, release, output, luau):
         return report
     candidate = output / 'candidate'
     shutil.copytree(ROOT, candidate, ignore=shutil.ignore_patterns(
-        '.git', '.sert', 'benchmarks', 'build', 'dist', 'plexer', 'reports',
+        '.git', '.sert', '.vitepress', 'node_modules', 'benchmarks', 'build', 'dist', 'plexer', 'reports',
         'sert.local.toml', 'upstream', '__pycache__', '.differential-*'))
     if (ROOT / '.sert').is_dir():
         shutil.copytree(ROOT / '.sert', candidate / '.sert')
@@ -45,7 +45,7 @@ def evaluate(source, release, output, luau):
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=1200)
         report['conformancePassed'] = result.returncode == 0
         data_only = {'Ast/src/Confusables.cpp', 'tests/Parser.test.cpp', 'tests/Compiler.test.cpp', 'LICENSE.txt', 'lua_LICENSE.txt'}
-        needs_port = any(name not in data_only for name in changed)
+        needs_port = any(name not in data_only and not name.startswith('tests/conformance/') for name in changed)
         report['status'] = 'needs-port' if needs_port or result.returncode else 'candidate-passed'
     except Exception:
         report['status'] = 'needs-port'

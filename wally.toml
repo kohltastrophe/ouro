@@ -1,6 +1,6 @@
 [package]
 name = "kohltastrophe/ouro"
-description = "Self-hosted Luau 0.748 lexer, parser, bytecode compiler, and sandboxed register VM in pure Luau."
+description = "Self-hosted Luau 0.749 lexer, parser, bytecode compiler, and sandboxed register VM in pure Luau."
 authors = ["Kohl <hi@kohl.gg>"]
 version = "0.1.1"
 license = "MIT"
