@@ -1,36 +1,18 @@
 --!strict
+--!optimize 2
 --[[
 Optional lossless AST table materialization (`Ouro.Ast`).
-Parsing and arena traversal allocate no table trees; call `Ast.toTables` when you need nested Luau tables matching upstream AST nodes.
-
-```luau
-local Ouro = require("./ouro")
-
-local parsed = Ouro.parse("local x = 1\nreturn x", { lossless = true })
-local tree = assert(Ouro.Ast.toTables(parsed))
-assert(tree.type == "AstStatBlock" and #tree.body == 2)
-```
-
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 ]]
-
 local Schema = require("./Schema")
 local Arena = require("./Arena")
 local Types = require("./Types")
-local K = Arena.Kinds
-local kindNames = Arena.kindNames
-
+local K, kindNames = Arena.Kinds, Arena.kindNames
 --- @ignore
 type AstTable = Types.AstTable
-
-local ACCESS_NAMES: { [number]: string } = {
-	[1] = "read",
-	[2] = "write",
-	[3] = "readwrite",
-}
-
+local ACCESS_NAMES: { [number]: string } = { [1] = "read", [2] = "write", [3] = "readwrite" }
+local ITEM_KINDS: { [string]: string } = { List = "item", Record = "record", General = "general" }
 local visitNode: (ctx: any, id: number) -> any
-
 local function materializeBinding(ctx: any, id: number): AstTable?
 	if id == 0 then
 		return nil
@@ -57,70 +39,22 @@ local function materializeBinding(ctx: any, id: number): AstTable?
 	end
 	return out
 end
-
-local function bindingList(ctx: any, id: number?): { AstTable? }
+local function mapList(ctx: any, id: number?, fn: (any, number) -> any, zeroValue: any?): { any }
 	if not id or id == 0 then
-		return {} :: { AstTable? }
-	end
-	local count = ctx.listCounts[id]
-	local first = ctx.listFirsts[id]
-	local listValues = ctx.listValues
-	local list: { AstTable? } = table.create(count) :: { AstTable? }
-	for i = 1, count do
-		list[i] = materializeBinding(ctx, listValues[first + i - 1])
-	end
-	return list
-end
-
-local function nodeList(ctx: any, id: number): { any }
-	if id == 0 then
 		return {}
 	end
-	local count = ctx.listCounts[id]
-	local first = ctx.listFirsts[id]
-	local listValues = ctx.listValues
+	local count, first, values = ctx.listCounts[id], ctx.listFirsts[id], ctx.listValues
 	local out = table.create(count)
 	for i = 1, count do
-		local value = listValues[first + i - 1]
-		out[i] = if value == 0 then false else visitNode(ctx, value)
+		local v = values[first + i - 1]
+		out[i] = if v == 0 and zeroValue ~= nil then zeroValue else fn(ctx, v)
 	end
 	return out
 end
-
-local function typeList(ctx: any, id: number, tail: number?): AstTable
-	local out: AstTable = { type = "AstTypeList", types = nodeList(ctx, id) }
-	if tail and tail ~= 0 then
-		out.tailType = visitNode(ctx, tail)
-	end
-	return out
-end
-
-local function materializeItems(ctx: any, id: number): { AstTable }
-	if id == 0 then
-		return {} :: { AstTable }
-	end
-	local count = ctx.listCounts[id]
-	local first = ctx.listFirsts[id]
-	local listValues = ctx.listValues
-	local list: { AstTable } = table.create(count) :: { AstTable }
-	for i = 1, count do
-		local item = listValues[first + i - 1]
-		local rawKind = item.kind
-		local itemKind = if rawKind == "List"
-			then "item"
-			elseif rawKind == "Record" then "record"
-			elseif rawKind == "General" then "general"
-			else string.lower(rawKind)
-		local data: AstTable = { type = "AstExprTableItem", kind = itemKind, value = visitNode(ctx, item.value) }
-		if item.key and item.key ~= 0 then
-			data.key = visitNode(ctx, item.key)
-		end
-		list[i] = data
-	end
-	return list
-end
-
 local function finalizeNode(node: any, kindId: number, out: AstTable)
+	if node.nameStart ~= nil then
+		out.nameStart, out.nameFinish = node.nameStart, node.nameFinish
+	end
 	if kindId == K.AstStatIf then
 		out.hasThen = node.hasThen == true
 	elseif kindId == K.AstExprLocal then
@@ -128,67 +62,31 @@ local function finalizeNode(node: any, kindId: number, out: AstTable)
 	elseif kindId == K.AstExprConstantNumber then
 		out.parseResult = node.parseResult or "Ok"
 	elseif kindId == K.AstExprIndexName then
-		if node.indexStart ~= nil then
-			out.indexStart = node.indexStart
-			out.indexFinish = node.indexFinish
-		end
-		out.privateAccess = node.privateAccess == true
-	elseif kindId == K.AstExprCall and node.argStart ~= nil then
-		out.argStart = node.argStart
-		out.argFinish = node.argFinish
+		out.indexStart, out.indexFinish, out.privateAccess =
+			node.indexStart, node.indexFinish, node.privateAccess == true
+	elseif kindId == K.AstExprCall then
+		out.argStart, out.argFinish = node.argStart, node.argFinish
 	elseif kindId == K.AstStatLocal then
-		out.isConst = node.isConst == true
-		out.isExported = node.isExported == true
+		out.isConst, out.isExported = node.isConst == true, node.isExported == true
 	elseif kindId == K.AstStatLocalFunction then
-		out.isConst = node.isConst == true
-		if node.constKeywordBegin ~= nil then
-			out.constKeywordBegin = node.constKeywordBegin
-		end
+		out.isConst, out.constKeywordBegin = node.isConst == true, node.constKeywordBegin
 	elseif kindId == K.AstTableProp or kindId == K.AstTableIndexer then
-		out.access = ACCESS_NAMES[node.access] or "readwrite"
-		if node.accessStart ~= nil then
-			out.accessStart = node.accessStart
-		end
+		out.access, out.accessStart = ACCESS_NAMES[node.access] or "readwrite", node.accessStart
 	elseif kindId == K.AstTypeReference then
-		out.nameStart = node.nameStart
-		out.nameFinish = node.nameFinish
 		out.hasParameterList = node.hasParameterList == true
 		if node.prefix and node.prefix ~= 0 then
-			out.prefixStart = node.prefixStart
-			out.prefixFinish = node.prefixFinish
+			out.prefixStart, out.prefixFinish = node.prefixStart, node.prefixFinish
 		end
-	elseif
-		kindId == K.AstStatDeclareFunction
-		or kindId == K.AstStatDeclareGlobal
-		or kindId == K.AstStatTypeFunction
-		or kindId == K.AstStatTypeAlias
-	then
-		out.nameStart = node.nameStart
-		out.nameFinish = node.nameFinish
 	elseif kindId == K.AstDeclaredExternTypeProperty then
-		out.nameStart = node.nameStart
-		out.nameFinish = node.nameFinish
-		out.isMethod = node.isMethod == true
-		out.access = ACCESS_NAMES[node.access] or "readwrite"
+		out.isMethod, out.access = node.isMethod == true, ACCESS_NAMES[node.access] or "readwrite"
 	elseif kindId == K.AstClassProperty or kindId == K.AstClassMethod then
-		out.nameStart = node.nameStart
-		out.nameFinish = node.nameFinish
-		if node.qualifierStart ~= nil then
-			out.qualifierStart = node.qualifierStart
-			out.qualifierFinish = node.qualifierFinish
-		end
-		if kindId == K.AstClassProperty and node.typeColonStart ~= nil then
-			out.typeColonStart = node.typeColonStart
-			out.typeColonFinish = node.typeColonFinish
-		elseif kindId == K.AstClassMethod and node.functionKeywordStart ~= nil then
-			out.functionKeywordStart = node.functionKeywordStart
-			out.functionKeywordFinish = node.functionKeywordFinish
-		end
-	elseif kindId == K.AstAttr and node.type ~= nil then
+		out.qualifierStart, out.qualifierFinish = node.qualifierStart, node.qualifierFinish
+		out.typeColonStart, out.typeColonFinish = node.typeColonStart, node.typeColonFinish
+		out.functionKeywordStart, out.functionKeywordFinish = node.functionKeywordStart, node.functionKeywordFinish
+	elseif kindId == K.AstAttr then
 		out.attrType = node.type
 	end
 end
-
 function visitNode(ctx: any, id: number): any
 	if id == 0 then
 		return nil
@@ -199,48 +97,56 @@ function visitNode(ctx: any, id: number): any
 	end
 	local node = ctx.nodes[id]
 	local kindId = node.kind
-	local symbols = ctx.symbols
-	local arena = ctx.arena
-	local out: AstTable = {
-		type = kindNames[kindId],
-		start = node.start,
-		finish = node.finish,
-	}
+	local out: AstTable = { type = kindNames[kindId], start = node.start, finish = node.finish }
 	ctx.memo[id] = out
 	local descriptors: { any }? = Schema[kindId]
 	if descriptors then
-		for _, descriptor in descriptors do
-			local key, category, output = descriptor[1], descriptor[2], descriptor[3] or descriptor[1]
+		for _, d in descriptors do
+			local key, cat, output = d[1], d[2], d[3] or d[1]
 			local value = node[key]
-			if category == "n" then
+			if cat == "n" or cat == "b" or cat == "local" then
 				if value and value ~= 0 then
-					out[output] = visitNode(ctx, value)
+					out[output] = if cat == "n" then visitNode(ctx, value) else materializeBinding(ctx, value)
 				end
-			elseif category == "b" or category == "local" then
+			elseif cat == "s" then
 				if value and value ~= 0 then
-					out[output] = materializeBinding(ctx, value)
-				end
-			elseif category == "s" then
-				if value and value ~= 0 then
-					out[output] = symbols[value]
+					out[output] = ctx.symbols[value]
 				elseif kindId == K.AstExprFunction and key == "debugname" then
 					out[output] = ""
 				end
-			elseif category == "l" then
-				out[output] = nodeList(ctx, value or 0)
-			elseif category == "B" then
-				out[output] = bindingList(ctx, value)
-			elseif category == "r" then
-				out[output] = arena:listItems(value or 0)
-			elseif category == "p" then
+			elseif cat == "l" or cat == "B" then
+				out[output] = if cat == "l"
+					then mapList(ctx, value or 0, visitNode, false)
+					else mapList(ctx, value, materializeBinding)
+			elseif cat == "r" then
+				out[output] = ctx.arena:listItems(value or 0)
+			elseif cat == "p" then
 				if value then
 					out[output] = { start = value.start, finish = value.finish }
 				end
-			elseif category == "typelist" then
-				local tailKey = descriptor[4]
-				out[output] = typeList(ctx, value or 0, if tailKey then node[tailKey] else nil)
-			elseif category == "items" then
-				out[output] = materializeItems(ctx, value or 0)
+			elseif cat == "typelist" then
+				local tl: AstTable = { type = "AstTypeList", types = mapList(ctx, value or 0, visitNode, false) }
+				local tail = if d[4] then node[d[4]] else nil
+				if tail and tail ~= 0 then
+					tl.tailType = visitNode(ctx, tail)
+				end
+				out[output] = tl
+			elseif cat == "items" then
+				local n = if value and value ~= 0 then ctx.listCounts[value] else 0
+				local list: { AstTable } = table.create(n) :: { AstTable }
+				for i = 1, n do
+					local item = ctx.listValues[ctx.listFirsts[value] + i - 1]
+					local data: AstTable = {
+						type = "AstExprTableItem",
+						kind = ITEM_KINDS[item.kind] or string.lower(item.kind),
+						value = visitNode(ctx, item.value),
+					}
+					if item.key and item.key ~= 0 then
+						data.key = visitNode(ctx, item.key)
+					end
+					list[i] = data
+				end
+				out[output] = list
 			elseif value ~= nil then
 				out[output] = value
 			end
@@ -249,45 +155,26 @@ function visitNode(ctx: any, id: number): any
 	finalizeNode(node, kindId, out)
 	return out
 end
-
 local Ast = {}
-
---[[
-Materializes an arena-backed `ParseResult` into nested `AstTable` records with zero-based half-open byte spans, or `nil` when `result.root == 0`.
-Errors if `result` is not a valid `ParseResult` table.
-
-```luau
-local Ouro = require("./ouro")
-
-local parsed = Ouro.parse("return 40 + 2")
-local root = assert(Ouro.Ast.toTables(parsed))
-assert(root.type == "AstStatBlock")
-```
-
-[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
-]]
+--[[ Materializes an arena-backed `ParseResult` into nested `AstTable` records with zero-based half-open byte spans, or `nil` when `result.root == 0`. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing) ]]
 function Ast.toTables(result: Types.ParseResult): AstTable?
-	if type(result) ~= "table" or type((result :: any).arena) ~= "table" or type((result :: any).root) ~= "number" then
+	local raw: any = result
+	if type(raw) ~= "table" or type(raw.arena) ~= "table" or type(raw.root) ~= "number" then
 		error("Ast.toTables expected a ParseResult", 2)
-	end
-	if result.root == 0 then
+	elseif result.root == 0 then
 		return nil
 	end
 	local arena = result.arena
-	local nodes = arena.nodes
-	local arenaBindings = arena.bindings
-	local ctx = {
+	return visitNode({
 		arena = arena,
-		nodes = nodes,
+		nodes = arena.nodes,
 		listFirsts = arena.listFirsts,
 		listCounts = arena.listCounts,
 		listValues = arena.listValues,
 		symbols = arena.symbols,
-		arenaBindings = arenaBindings,
-		memo = table.create(#nodes),
-		bindings = table.create(#arenaBindings),
-	}
-	return visitNode(ctx, result.root)
+		arenaBindings = arena.bindings,
+		memo = table.create(#arena.nodes),
+		bindings = table.create(#arena.bindings),
+	}, result.root)
 end
-
 return table.freeze(Ast)

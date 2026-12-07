@@ -1,84 +1,36 @@
 --!strict
--- Luau 0.748 ValueTracking, ConstantFolding, TableShape, and Utils port.
+--!optimize 2
+--!native
+-- Luau 0.749 ValueTracking, ConstantFolding, TableShape, and Utils port.
 -- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
 local Arena = require("./Arena")
-local BytecodeDefs = require("./BytecodeDefs")
+local CompilerBuiltinFolding = require("./CompilerBuiltinFolding")
 local CompilerBuiltins = require("./CompilerBuiltins")
 
-local K = Arena.Kinds
-local Builtins = BytecodeDefs.Builtins
-local ConstantType = CompilerBuiltins.ConstantType
-local GlobalState = CompilerBuiltins.GlobalState
-local roundf = CompilerBuiltins.roundf
-local analyzeCallBuiltin = CompilerBuiltins.analyzeCallBuiltin
-
-local K_AstExprGroup = 2
-local K_AstExprConstantNil = 3
-local K_AstExprConstantBool = 4
-local K_AstExprConstantNumber = 5
-local K_AstExprConstantString = 6
-local K_AstExprLocal = 7
-local K_AstExprGlobal = 8
-local K_AstExprVarargs = 9
-local K_AstExprCall = 10
-local K_AstExprIndexName = 11
-local K_AstExprIndexExpr = 12
-local K_AstExprFunction = 13
-local K_AstExprTable = 14
-local K_AstExprUnary = 15
-local K_AstExprBinary = 16
-local K_AstExprTypeAssertion = 17
-local K_AstExprIfElse = 18
-local K_AstExprInterpString = 19
-local K_AstExprError = 20
-local K_AstExprInstantiate = 21
-local K_AstStatBlock = 22
-local K_AstStatIf = 23
-local K_AstStatWhile = 24
-local K_AstStatRepeat = 25
-local K_AstStatBreak = 26
-local K_AstStatContinue = 27
-local K_AstStatReturn = 28
-local K_AstStatExpr = 29
-local K_AstStatLocal = 30
-local K_AstStatFor = 31
-local K_AstStatForIn = 32
-local K_AstStatAssign = 33
-local K_AstStatCompoundAssign = 34
-local K_AstStatFunction = 35
-local K_AstStatLocalFunction = 36
-local K_AstStatTypeAlias = 37
-local CT_Unknown = 0
-local CT_Nil = 1
-local CT_Boolean = 2
-local CT_Number = 3
-local CT_String = 7
-local CT_Table = 8
-local LBF_NONE = 0
-
-assert(
-	K_AstExprGroup == K.AstExprGroup
-		and K_AstExprInstantiate == K.AstExprInstantiate
-		and K_AstStatBlock == K.AstStatBlock
-		and K_AstStatTypeAlias == K.AstStatTypeAlias
-		and CT_Table == ConstantType.Table
-		and LBF_NONE == Builtins.LBF_NONE,
-	"CompilerFolding constant mismatch"
-)
-
-local NON_ESCAPING_BINARY_OPS: { [string]: boolean } = table.freeze({
-	CompareLt = true,
-	CompareLe = true,
-	CompareGt = true,
-	CompareGe = true,
-	CompareEq = true,
-	CompareNe = true,
-	And = true,
-	Or = true,
-} :: { [string]: boolean })
-
+local K, CT, GlobalState = Arena.Kinds, CompilerBuiltins.ConstantType, CompilerBuiltins.GlobalState
+local roundf, analyzeCallBuiltin, walkChildren =
+	CompilerBuiltins.roundf, CompilerBuiltins.analyzeCallBuiltin, CompilerBuiltins.walkChildren
+local CT_Unk, CT_Nil, CT_Bool, CT_Num = CT.Unknown, CT.Nil, CT.Boolean, CT.Number
+local CT_Vecf, CT_Vecd, CT_Str, CT_Tbl = CT.Vectorf, CT.Vectord, CT.String, CT.Table
+local K_Loc, K_Num, K_Str, K_Bool =
+	K.AstExprLocal, K.AstExprConstantNumber, K.AstExprConstantString, K.AstExprConstantBool
+local K_Grp, K_Var, K_Bin, K_IdxN = K.AstExprGroup, K.AstExprVarargs, K.AstExprBinary, K.AstExprIndexName
+local K_Call, K_IdxE, K_Tbl, K_Blk = K.AstExprCall, K.AstExprIndexExpr, K.AstExprTable, K.AstStatBlock
+local K_SLoc, K_SIf, K_Ret, K_Brk = K.AstStatLocal, K.AstStatIf, K.AstStatReturn, K.AstStatBreak
+local K_Cont, K_Glb, K_TA, K_Inst = K.AstStatContinue, K.AstExprGlobal, K.AstExprTypeAssertion, K.AstExprInstantiate
+local NON_ESC_OP: { [string]: boolean } = {}
+for op in string.gmatch("CompareLt CompareLe CompareGt CompareGe CompareEq CompareNe And Or", "%S+") do
+	NON_ESC_OP[op] = true
+end
+table.freeze(NON_ESC_OP)
+local EMPTY_TYPES: { [string]: number }, EMPTY_VALS: { [string]: any } =
+	table.freeze({}) :: any, table.freeze({}) :: any
+local VEC_COMP: { [string]: number } =
+	table.freeze({ x = 1, X = 1, y = 2, Y = 2, z = 3, Z = 3 } :: { [string]: number })
+local TERM_K: { [number]: boolean } =
+	table.freeze({ [K_Ret] = true, [K_Brk] = true, [K_Cont] = true, [K_Blk] = true, [K_SIf] = true })
+local TableConstantKind = table.freeze({ NotConstant = 0, ConstantTable = 1 })
 export type TableConstVal = CompilerBuiltins.TableConstVal
-
 export type VariableTable = {
 	init: { [number]: number },
 	owner: { [number]: number },
@@ -87,12 +39,7 @@ export type VariableTable = {
 	constant: { [number]: boolean },
 	nonLexicalUse: { [number]: boolean },
 }
-
-export type TableShapePrediction = {
-	arraySize: number,
-	hashSize: number,
-}
-
+export type TableShapePrediction = { arraySize: number, hashSize: number }
 export type ChangeStack = {
 	keys: { number },
 	prevTypes: { number },
@@ -100,155 +47,78 @@ export type ChangeStack = {
 	prevConsts: { boolean }?,
 	top: number,
 }
-
-local function createVariables(bindingCount: number): VariableTable
-	return {
-		init = table.create(bindingCount) :: { [number]: number },
-		owner = table.create(bindingCount) :: { [number]: number },
-		lastUsed = table.create(bindingCount) :: { [number]: number },
-		written = table.create(bindingCount) :: { [number]: boolean },
-		constant = table.create(bindingCount) :: { [number]: boolean },
-		nonLexicalUse = table.create(bindingCount) :: { [number]: boolean },
-	}
+local function createVariables(n: number): VariableTable
+	local v: any = { init = table.create(n), owner = table.create(n), lastUsed = table.create(n) }
+	v.written, v.constant, v.nonLexicalUse = table.create(n), table.create(n), table.create(n)
+	return v
 end
-
-local function clearVariables(vars: VariableTable)
-	table.clear(vars.init)
-	table.clear(vars.owner)
-	table.clear(vars.lastUsed)
-	table.clear(vars.written)
-	table.clear(vars.constant)
-	table.clear(vars.nonLexicalUse)
+local function clearVariables(v: VariableTable)
+	table.clear(v.init)
+	table.clear(v.owner)
+	table.clear(v.lastUsed)
+	table.clear(v.written)
+	table.clear(v.constant)
+	table.clear(v.nonLexicalUse)
 end
-
 local function createChangeStack(withConsts: boolean): ChangeStack
-	return {
-		keys = {},
-		prevTypes = {},
-		prevVals = {},
-		prevConsts = if withConsts then {} else nil,
-		top = 0,
-	}
+	return { keys = {}, prevTypes = {}, prevVals = {}, prevConsts = if withConsts then {} else nil, top = 0 }
 end
-
-local TableConstantKind = table.freeze({
-	NotConstant = 0,
-	ConstantTable = 1,
-})
-
-@native
 local function isTruthfulVal(ct: number, cv: any): boolean
-	assert(ct ~= ConstantType.Unknown, "expected known constant")
-	return ct ~= ConstantType.Nil and not (ct == ConstantType.Boolean and cv == false)
+	assert(ct ~= CT_Unk, "expected known constant")
+	return ct ~= CT_Nil and not (ct == CT_Bool and cv == false)
 end
-
-@native
-local function isConstantTrue(constTypes: { [number]: number }, constVals: { [number]: any }, nodeId: number): boolean
-	local ct = constTypes[nodeId]
-	return ct ~= nil and ct ~= ConstantType.Unknown and isTruthfulVal(ct, constVals[nodeId])
+local function isConstantTrue(ct: { [number]: number }, cv: { [number]: any }, id: number): boolean
+	local t = ct[id]
+	return t ~= nil and t ~= CT_Unk and isTruthfulVal(t, cv[id])
 end
-
-@native
-local function isConstantFalse(constTypes: { [number]: number }, constVals: { [number]: any }, nodeId: number): boolean
-	local ct = constTypes[nodeId]
-	return ct ~= nil and ct ~= ConstantType.Unknown and not isTruthfulVal(ct, constVals[nodeId])
+local function isConstantFalse(ct: { [number]: number }, cv: { [number]: any }, id: number): boolean
+	local t = ct[id]
+	return t ~= nil and t ~= CT_Unk and not isTruthfulVal(t, cv[id])
 end
-
-@native
-local function alwaysTerminates(
-	arena: Arena.ArenaImpl,
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	nodeId: number,
-	cache: { [number]: boolean }?
-): boolean
-	if nodeId == 0 then
+local function alwaysTerminates(arena: Arena.ArenaImpl, ct: any, cv: any, id: number, cache: any?): boolean
+	if id == 0 then
 		return false
 	end
-	local k = arena.kinds[nodeId]
-	if k == K.AstStatReturn or k == K.AstStatBreak or k == K.AstStatContinue then
+	local k = arena.kinds[id]
+	if k == K_Ret or k == K_Brk or k == K_Cont then
 		return true
-	elseif k ~= K.AstStatBlock and k ~= K.AstStatIf then
+	elseif k ~= K_Blk and k ~= K_SIf then
 		return false
+	elseif cache and cache[id] ~= nil then
+		return cache[id]
 	end
-	if cache then
-		local hit = cache[nodeId]
-		if hit ~= nil then
-			return hit
-		end
-	end
-	local node = arena.nodes[nodeId]
+	local node, res = arena.nodes[id], false
 	if not node then
 		return false
-	end
-	local res = false
-	if k == K.AstStatBlock then
+	elseif k == K_Blk then
 		if node.body ~= 0 then
-			local first = arena.listFirsts[node.body]
-			local count = arena.listCounts[node.body]
-			local listValues = arena.listValues
-			local kinds = arena.kinds
-			for i = 0, count - 1 do
-				local statId = listValues[first + i]
-				local sk = kinds[statId]
-				if sk == K.AstStatReturn or sk == K.AstStatBreak or sk == K.AstStatContinue then
-					res = true
-					break
-				elseif
-					(sk == K.AstStatBlock or sk == K.AstStatIf)
-					and alwaysTerminates(arena, constTypes, constVals, statId, cache)
-				then
+			local lv, kinds = arena.listValues, arena.kinds
+			for i = arena.listFirsts[node.body], arena.listFirsts[node.body] + arena.listCounts[node.body] - 1 do
+				local sid = lv[i]
+				if TERM_K[kinds[sid]] and alwaysTerminates(arena, ct, cv, sid, cache) then
 					res = true
 					break
 				end
 			end
 		end
-	else
-		local elsebody = node.elsebody
-		if elsebody == 0 then
-			res = isConstantTrue(constTypes, constVals, node.condition)
-				and alwaysTerminates(arena, constTypes, constVals, node.thenbody, cache)
-		elseif isConstantTrue(constTypes, constVals, node.condition) then
-			res = alwaysTerminates(arena, constTypes, constVals, node.thenbody, cache)
-		elseif isConstantFalse(constTypes, constVals, node.condition) then
-			res = alwaysTerminates(arena, constTypes, constVals, elsebody, cache)
-		else
-			res = alwaysTerminates(arena, constTypes, constVals, node.thenbody, cache)
-				and alwaysTerminates(arena, constTypes, constVals, elsebody, cache)
-		end
+	elseif isConstantTrue(ct, cv, node.condition) then
+		res = alwaysTerminates(arena, ct, cv, node.thenbody, cache)
+	elseif node.elsebody ~= 0 then
+		local tOk = isConstantFalse(ct, cv, node.condition) or alwaysTerminates(arena, ct, cv, node.thenbody, cache)
+		res = tOk and alwaysTerminates(arena, ct, cv, node.elsebody, cache)
 	end
 	if cache then
-		cache[nodeId] = res
+		cache[id] = res
 	end
 	return res
 end
-
-@native
-local function unwrapExprOfType(arena: Arena.ArenaImpl, nodeId: number, targetKind: number): number
-	if nodeId == 0 then
-		return 0
-	end
-	local kinds = arena.kinds
-	local k = kinds[nodeId]
-	if k == nil then
-		return 0
-	end
-	if k == targetKind then
-		return nodeId
-	end
-	if k ~= K.AstExprGroup and k ~= K.AstExprTypeAssertion then
-		return 0
-	end
-	local nodes = arena.nodes
-	local cur = nodes[nodeId].expr
+local function unwrapExprOfType(arena: Arena.ArenaImpl, cur: number, targetKind: number): number
+	local kinds, nodes = arena.kinds, arena.nodes
 	while cur ~= 0 do
-		k = kinds[cur]
-		if k == nil then
-			return 0
-		end
+		local k = kinds[cur]
 		if k == targetKind then
 			return cur
-		elseif k == K.AstExprGroup or k == K.AstExprTypeAssertion then
+		elseif k == K_Grp or k == K_TA then
 			cur = nodes[cur].expr
 		else
 			return 0
@@ -256,2253 +126,946 @@ local function unwrapExprOfType(arena: Arena.ArenaImpl, nodeId: number, targetKi
 	end
 	return 0
 end
-
-local function assignMutable(
-	globals: { [number]: number },
-	symbolByName: { [string]: number },
-	mutableGlobals: { string }?
-)
-	local g = symbolByName["_G"]
-	if g then
-		globals[g] = GlobalState.Mutable
+local function assignMutable(globals: { [number]: number }, symMap: { [string]: number }, mutableGlobals: { string }?)
+	if symMap["_G"] then
+		globals[symMap["_G"]] = GlobalState.Mutable
 	end
-	if not mutableGlobals then
-		return
-	end
-	for _, name in mutableGlobals do
-		local sym = symbolByName[name]
-		if sym then
-			globals[sym] = GlobalState.Mutable
-		end
-	end
-end
-
-@native
-local function getOrCreateShape(shapes: { [number]: TableShapePrediction }, targetTable: number): TableShapePrediction
-	local sh = shapes[targetTable]
-	if not sh then
-		sh = { arraySize = 0, hashSize = 0 }
-		shapes[targetTable] = sh
-	end
-	return sh
-end
-
-@native
-local function trackShapeAssign(
-	nodes: { [number]: any },
-	kinds: { number },
-	tables: { [number]: number },
-	fields: { [number]: { [number]: boolean } },
-	loops: { [number]: number },
-	shapes: { [number]: TableShapePrediction },
-	varExprId: number
-)
-	local varKind = kinds[varExprId]
-	if varKind == nil then
-		return
-	end
-	if varKind == K.AstExprIndexName then
-		local varExpr = nodes[varExprId]
-		local innerId = varExpr.expr
-		if kinds[innerId] == K.AstExprLocal then
-			local targetTable = tables[nodes[innerId]["local"]]
-			if targetTable then
-				local tfields = fields[targetTable]
-				if not tfields then
-					tfields = {}
-					fields[targetTable] = tfields
-				end
-				if not tfields[varExpr.index] then
-					tfields[varExpr.index] = true
-					local sh = getOrCreateShape(shapes, targetTable)
-					sh.hashSize += 1
-				end
-			end
-		end
-	elseif varKind == K.AstExprIndexExpr then
-		local varExpr = nodes[varExprId]
-		local innerId = varExpr.expr
-		local idxId = varExpr.index
-		local idxKind = kinds[idxId]
-		if kinds[innerId] == K.AstExprLocal and idxKind ~= nil then
-			local targetTable = tables[nodes[innerId]["local"]]
-			if targetTable then
-				if idxKind == K.AstExprConstantNumber then
-					local sh = getOrCreateShape(shapes, targetTable)
-					if nodes[idxId].value == sh.arraySize + 1 then
-						sh.arraySize += 1
-					end
-				elseif idxKind == K.AstExprLocal then
-					local loopBound = loops[nodes[idxId]["local"]]
-					if loopBound then
-						local sh = getOrCreateShape(shapes, targetTable)
-						if sh.arraySize == 0 then
-							sh.arraySize = loopBound
-						end
-					end
-				end
+	if mutableGlobals then
+		for _, name in mutableGlobals do
+			if symMap[name] then
+				globals[symMap[name]] = GlobalState.Mutable
 			end
 		end
 	end
 end
 
-type TrackValuesCtx = {
-	arena: Arena.ArenaImpl,
-	nodes: { [number]: any },
-	kinds: { number },
-	listFirsts: { number },
-	listCounts: { number },
-	listValues: { [number]: any },
-	bindings: { [number]: any },
-	symbols: { string },
-	globals: { [number]: number },
-	variables: VariableTable,
-	varOwner: { [number]: number },
-	varLastUsed: { [number]: number },
-	varNonLexical: { [number]: boolean },
-	exportedFunctions: { [number]: boolean }?,
-	exportedVariables: { number }?,
-	flags: any,
-	checkExported: boolean,
-	flagExpIfLocal: boolean,
-	flagExpWhileLocal: boolean,
-	flagTableFoldFix: boolean,
-	currentBlock: number,
-	getfenvSym: number?,
-	setfenvSym: number?,
-	functions: { number },
-	hasNativeFunction: boolean,
-	getfenvUsed: boolean,
-	setfenvUsed: boolean,
-	hasTypeAliases: boolean,
-	hasClasses: boolean,
-	funcHasCalls: { [number]: boolean },
-	curFuncHasCalls: boolean,
-	doO1: boolean,
-	builtins: { [number]: number }?,
-	tableConstants: { [number]: number }?,
-	shapes: { [number]: TableShapePrediction }?,
-	options: any,
-	tables: { [number]: number }?,
-	fields: { [number]: { [number]: boolean } }?,
-	loops: { [number]: number }?,
-	tableConstCandidates: { number }?,
-	foundBuiltinCalls: { number }?,
-	disabledById: any?,
-}
+local function trackValuesAndAnalyzeO1(ctx: any, doO1: boolean): ({ number }, boolean)
+	local arena, nodes, kinds, lf = ctx.arena, ctx.nodes, ctx.kinds, ctx.listFirsts
+	local lc, lv, bindings, symbols = ctx.listCounts, ctx.listValues, ctx.bindings, ctx.symbols
+	local globals, vars, fl = ctx.globals, ctx.vars, ctx.flags
+	local vInit, vOwn, vWrt, vLast, vNonLex = vars.init, vars.owner, vars.written, vars.lastUsed, vars.nonLexicalUse
+	local trackEx, checkEx = fl.LuauOptimizeExportTable == true, fl.LuauExportValueSyntax == true
+	local exFuncs = if trackEx then ctx.exports.exportedFunctions else nil
+	local exVars = if trackEx then ctx.exports.exportedVariables else nil
+	local fIf, fWh = fl.LuauExperimentalIfLocalSyntax == true, fl.LuauExperimentalWhileLocalSyntax == true
+	local fTblFix, fTblCond = fl.LuauCompileTableFoldFix == true, fl.LuauCompileTableFoldConditionLocals == true
+	local getfenvSym, setfenvSym = ctx.symbolByName["getfenv"], ctx.symbolByName["setfenv"]
+	local builtins, tblConsts, shapes = ctx.builtins, ctx.tableConstants, ctx.tableShapes
+	local tables: { [number]: number }, fields: { [number]: { [number]: boolean } } = table.create(#bindings) :: any, {}
+	local loops: { [number]: number }, tblCands: { number }, foundCalls: { number } =
+		table.create(#bindings) :: any, {}, {}
+	local functions: { number }, funcHasCalls: { [number]: boolean } = {}, {}
+	local curBlock, curHasCalls, hasNative, getfenvUsed = 0, false, false, false
+	local setfenvUsed, hasTypeAliases, hasClasses = false, false, false
+	local biCtx: any = if doO1
+		then { arena = arena, globals = globals, variables = vars, options = ctx.opts, flags = fl }
+		else nil
+	if biCtx ~= nil then
+		biCtx.kinds, biCtx.listFirsts, biCtx.listCounts, biCtx.listValues = kinds, lf, lc, lv
+		biCtx.builtins, biCtx.disabledById = builtins, false
+	end
 
-@native
-local function pushTrackedLocal(ctx: TrackValuesCtx, varId: number, initId: number, ownerId: number)
-	local vars = ctx.variables
-	vars.init[varId] = initId
-	vars.owner[varId] = ownerId
-	vars.lastUsed[varId] = 0
-end
-
-@native
-local function writeTrackedVar(ctx: TrackValuesCtx, nodeId: number)
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local vars = ctx.variables
-	local varOwner = vars.owner
-	local varInit = vars.init
-	local varWritten = vars.written
-	local varLastUsed = vars.lastUsed
-	local varNonLexical = vars.nonLexicalUse
-	local cur = nodeId
-	while cur ~= 0 do
-		local k = kinds[cur]
-		if k == nil then
+	local function span(id: number): (number, number)
+		return if id ~= 0 then lf[id] else 0, if id ~= 0 then lc[id] else 0
+	end
+	local function getShape(target: number): TableShapePrediction
+		local sh = shapes[target] or { arraySize = 0, hashSize = 0 }
+		shapes[target] = sh
+		return sh
+	end
+	local function trackShapeAssign(veId: number)
+		local vk = kinds[veId]
+		if vk ~= K_IdxN and vk ~= K_IdxE then
 			return
 		end
-		local node = nodes[cur]
-		if k == K.AstExprLocal then
-			local localId = node["local"]
-			if varOwner[localId] == nil then
-				varOwner[localId] = 0
-				varInit[localId] = 0
-			end
-			varWritten[localId] = true
-			varLastUsed[localId] = cur
-			if node.upvalue or ctx.bindings[localId].isExported then
-				varNonLexical[localId] = true
-			end
+		local ve = nodes[veId]
+		local target = if kinds[ve.expr] == K_Loc then tables[nodes[ve.expr]["local"]] else nil
+		if not target then
 			return
-		elseif k == K.AstExprGlobal then
-			ctx.globals[node.name] = GlobalState.Written
-			return
-		elseif k == K.AstExprGroup or k == K.AstExprTypeAssertion or k == K.AstExprInstantiate then
-			cur = node.expr
+		elseif vk == K_IdxN then
+			local tf = fields[target] or {}
+			fields[target] = tf
+			if not tf[ve.index] then
+				tf[ve.index] = true
+				getShape(target).hashSize += 1
+			end
 		else
-			return
+			local idxId, sh = ve.index, getShape(target)
+			local ik = kinds[idxId]
+			if ik == K_Num and nodes[idxId].value == sh.arraySize + 1 then
+				sh.arraySize += 1
+			elseif ik == K_Loc and sh.arraySize == 0 and loops[nodes[idxId]["local"]] then
+				sh.arraySize = loops[nodes[idxId]["local"]]
+			end
 		end
 	end
-end
-
-local visitTrackedStat: (TrackValuesCtx, number) -> ()
-local visitTrackedExpr: (TrackValuesCtx, number) -> ()
-
-@native
-local function visitTrackedExprList(ctx: TrackValuesCtx, listId: number)
-	if listId == 0 then
-		return
+	local function pushL(varId: number, initId: number, ownerId: number)
+		vInit[varId], vOwn[varId], vLast[varId] = initId, ownerId, 0
 	end
-	local first = ctx.listFirsts[listId]
-	local count = ctx.listCounts[listId]
-	local listValues = ctx.listValues
-	for i = 0, count - 1 do
-		visitTrackedExpr(ctx, listValues[first + i])
-	end
-end
-
-@native
-local function markEscaped(ctx: TrackValuesCtx, exprId: number)
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local tableConstants = ctx.tableConstants :: { [number]: number }
-	while exprId ~= 0 do
-		local k = kinds[exprId]
-		if k == nil then
-			return
-		end
-		if k == K_AstExprLocal then
-			tableConstants[nodes[exprId]["local"]] = 0
-			return
-		elseif k >= K_AstExprConstantNil and k <= K_AstExprConstantString then
-			return
-		elseif k == K_AstExprGroup or k == K_AstExprTypeAssertion or k == K_AstExprInstantiate then
-			exprId = nodes[exprId].expr
-		elseif k == K_AstExprIfElse then
-			local node = nodes[exprId]
-			markEscaped(ctx, node.trueExpr)
-			exprId = node.falseExpr
-		elseif k == K_AstExprBinary then
-			local node = nodes[exprId]
-			local op = node.op
-			if op == "And" or op == "Or" then
-				markEscaped(ctx, node.left)
-				exprId = node.right
+	local function writeVar(cur: number)
+		while cur ~= 0 do
+			local k = kinds[cur]
+			if k == K_Loc then
+				local node = nodes[cur]
+				local lid = node["local"]
+				if vOwn[lid] == nil then
+					vOwn[lid], vInit[lid] = 0, 0
+				end
+				vWrt[lid], vLast[lid] = true, cur
+				vNonLex[lid] = vNonLex[lid] or node.upvalue or bindings[lid].isExported
+				return
+			elseif k == K_Glb then
+				globals[nodes[cur].name] = GlobalState.Written
+				return
+			elseif k == K_Grp or k == K_TA or k == K_Inst then
+				cur = nodes[cur].expr
 			else
 				return
 			end
-		else
-			return
 		end
 	end
-end
-
-@native
-local function markEscapedTableIndex(ctx: TrackValuesCtx, exprId: number, isLvalueDeprecated: boolean)
-	local k = ctx.kinds[exprId]
-	if k == nil then
-		return
-	end
-	if k == K_AstExprIndexName then
-		markEscaped(ctx, ctx.nodes[exprId].expr)
-	elseif k == K_AstExprIndexExpr then
-		local node = ctx.nodes[exprId]
-		markEscaped(ctx, node.expr)
-		if not ctx.flags.LuauCompileTableFoldFix and isLvalueDeprecated then
-			markEscaped(ctx, node.index)
-		end
-	end
-end
-
-@native
-local function markEscapedBinaryOp(ctx: TrackValuesCtx, lhsId: number, rhsId: number, op: string)
-	if NON_ESCAPING_BINARY_OPS[op] then
-		return
-	end
-	markEscaped(ctx, lhsId)
-	markEscaped(ctx, rhsId)
-end
-
-@native
-function visitTrackedExpr(ctx: TrackValuesCtx, nodeId: number)
-	if nodeId == 0 then
-		return
-	end
-	local k = ctx.kinds[nodeId]
-	if k == nil then
-		return
-	end
-	if k >= K_AstExprConstantNil and k <= K_AstExprConstantString then
-		return
-	end
-	if k == K_AstExprIndexName then
-		while k == K_AstExprIndexName do
-			nodeId = ctx.nodes[nodeId].expr
-			if nodeId == 0 then
+	local function markEsc(eid: number)
+		while eid ~= 0 do
+			local k = kinds[eid]
+			if k == K_Loc then
+				tblConsts[nodes[eid]["local"]] = 0
 				return
-			end
-			k = ctx.kinds[nodeId]
-			if k == nil then
+			elseif k == K_Grp or k == K_TA or k == K_Inst then
+				eid = nodes[eid].expr
+			elseif k == K.AstExprIfElse then
+				markEsc(nodes[eid].trueExpr)
+				eid = nodes[eid].falseExpr
+			elseif k == K_Bin and (nodes[eid].op == "And" or nodes[eid].op == "Or") then
+				markEsc(nodes[eid].left)
+				eid = nodes[eid].right
+			else
 				return
 			end
 		end
-		if k >= K_AstExprConstantNil and k <= K_AstExprConstantString then
-			return
+	end
+	local function markEscList(listId: number, maxC: number?)
+		if listId ~= 0 then
+			local n = lc[listId]
+			local cnt = if maxC and maxC < n then maxC else n
+			for i = lf[listId], lf[listId] + cnt - 1 do
+				markEsc(lv[i])
+			end
 		end
 	end
-	local node = ctx.nodes[nodeId]
-	if k == K_AstExprLocal then
-		local localId = node["local"]
-		if ctx.varOwner[localId] == nil then
-			ctx.varOwner[localId] = 0
-			ctx.variables.init[localId] = 0
+	local function markEscIdx(eid: number, isLval: boolean)
+		local k = kinds[eid]
+		if k == K_IdxN or k == K_IdxE then
+			markEsc(nodes[eid].expr)
+			if k == K_IdxE and not fTblFix and isLval then
+				markEsc(nodes[eid].index)
+			end
 		end
-		ctx.varLastUsed[localId] = nodeId
-		if node.upvalue or (ctx.checkExported and ctx.bindings[localId].isExported) then
-			ctx.varNonLexical[localId] = true
+	end
+	local function writeTarget(eid: number, shape: boolean)
+		writeVar(eid)
+		if doO1 then
+			if shape then
+				trackShapeAssign(eid)
+			end
+			markEscIdx(eid, true)
 		end
-	elseif k == K_AstExprBinary then
-		if ctx.doO1 and ctx.flagTableFoldFix then
-			markEscapedBinaryOp(ctx, node.left, node.right, node.op)
+	end
+
+	local visitStat: (number) -> ()
+	local visitExpr: (number) -> ()
+	local function visitList(listId: number)
+		if listId ~= 0 then
+			for i = lf[listId], lf[listId] + lc[listId] - 1 do
+				visitExpr(lv[i])
+			end
 		end
-		visitTrackedExpr(ctx, node.left)
-		visitTrackedExpr(ctx, node.right)
-	elseif k == K_AstExprCall then
-		ctx.curFuncHasCalls = true
-		if ctx.doO1 then
+	end
+	local function visitCondLocal(node: any, flag: boolean, initId: number)
+		if node.conditionLocal and node.conditionLocal ~= 0 then
+			if flag then
+				pushL(node.conditionLocal, initId, 0)
+			end
+			if doO1 and fTblCond then
+				markEsc(node.condition)
+			end
+		end
+	end
+
+	function visitExpr(nodeId: number)
+		if nodeId == 0 then
+			return
+		end
+		local k = kinds[nodeId]
+		while k == K_IdxN do
+			nodeId = nodes[nodeId].expr
+			k = if nodeId ~= 0 then kinds[nodeId] else nil
+		end
+		if k == nil or (k >= K.AstExprConstantNil and k <= K_Str) then
+			return
+		end
+		local node = nodes[nodeId]
+		if k == K_Loc then
+			local lid = node["local"]
+			if vOwn[lid] == nil then
+				vOwn[lid], vInit[lid] = 0, 0
+			end
+			vLast[lid] = nodeId
+			vNonLex[lid] = vNonLex[lid] or node.upvalue or (checkEx and bindings[lid].isExported)
+		elseif k == K_Bin then
+			if doO1 and fTblFix and not NON_ESC_OP[node.op] then
+				markEsc(node.left)
+				markEsc(node.right)
+			end
+			visitExpr(node.left)
+			visitExpr(node.right)
+		elseif k == K_Call then
+			curHasCalls = true
+			if doO1 then
+				markEscList(node.args)
+				if node.self then
+					markEscIdx(node.func, false)
+				end
+			end
+			visitExpr(node.func)
+			visitList(node.args)
+			if doO1 and not node.self then
+				analyzeCallBuiltin(biCtx, nodeId, node)
+				if builtins[nodeId] then
+					foundCalls[#foundCalls + 1] = nodeId
+				end
+			end
+		elseif k == K_IdxE then
+			if doO1 and fTblFix then
+				markEsc(node.index)
+			end
+			visitExpr(node.expr)
+			visitExpr(node.index)
+		elseif k == K_Glb then
+			getfenvUsed = getfenvUsed or node.name == getfenvSym
+			setfenvUsed = setfenvUsed or node.name == setfenvSym
+		elseif k == K_Tbl then
+			if node.items ~= 0 then
+				for i = lf[node.items], lf[node.items] + lc[node.items] - 1 do
+					local it = lv[i]
+					if doO1 then
+						if it.key ~= 0 then
+							markEsc(it.key)
+						end
+						markEsc(it.value)
+					end
+					if it.key ~= 0 then
+						visitExpr(it.key)
+					end
+					visitExpr(it.value)
+				end
+			end
+		elseif k == K_Grp or k == K_TA or k == K_Inst or k == K.AstExprUnary then
+			visitExpr(node.expr)
+		elseif k == K.AstExprFunction then
+			local prev = curHasCalls
+			curHasCalls = false
+			if node.self and node.self ~= 0 then
+				pushL(node.self, 0, 0)
+			end
 			if node.args ~= 0 then
-				local first = ctx.listFirsts[node.args]
-				local count = ctx.listCounts[node.args]
-				local listValues = ctx.listValues
-				for i = 0, count - 1 do
-					markEscaped(ctx, listValues[first + i])
+				for i = lf[node.args], lf[node.args] + lc[node.args] - 1 do
+					pushL(lv[i], 0, 0)
 				end
 			end
-			if node.self then
-				markEscapedTableIndex(ctx, node.func, false)
-			end
+			visitStat(node.body)
+			functions[#functions + 1] = nodeId
+			funcHasCalls[nodeId], curHasCalls = curHasCalls, prev or curHasCalls
+			hasNative = hasNative
+				or (node.attributes ~= 0 and Arena.listHasProp(arena, node.attributes, "type", "Native"))
+		elseif k == K.AstExprIfElse then
+			visitExpr(node.condition)
+			visitCondLocal(node, fIf, node.condition)
+			visitExpr(node.trueExpr)
+			visitExpr(node.falseExpr)
+		elseif k == K.AstExprInterpString or k == K.AstExprError then
+			visitList(node.expressions)
 		end
-		visitTrackedExpr(ctx, node.func)
-		visitTrackedExprList(ctx, node.args)
-		if ctx.doO1 and not node.self then
-			analyzeCallBuiltin(ctx, nodeId, node)
-			local builtinsMap = ctx.builtins :: { [number]: number }
-			if builtinsMap[nodeId] then
-				local fc = ctx.foundBuiltinCalls :: { number }
-				fc[#fc + 1] = nodeId
-			end
-		end
-	elseif k == K_AstExprIndexExpr then
-		if ctx.doO1 and ctx.flagTableFoldFix then
-			markEscaped(ctx, node.index)
-		end
-		visitTrackedExpr(ctx, node.expr)
-		visitTrackedExpr(ctx, node.index)
-	elseif k == K_AstExprGlobal then
-		local name = node.name
-		if name == ctx.getfenvSym then
-			ctx.getfenvUsed = true
-		elseif name == ctx.setfenvSym then
-			ctx.setfenvUsed = true
-		end
-	elseif k == K_AstExprTable then
-		if node.items ~= 0 then
-			local first = ctx.listFirsts[node.items]
-			local count = ctx.listCounts[node.items]
-			local listValues = ctx.listValues
-			local doO1 = ctx.doO1
-			for i = 0, count - 1 do
-				local item = listValues[first + i]
-				if doO1 then
-					if item.key ~= 0 then
-						markEscaped(ctx, item.key)
-					end
-					markEscaped(ctx, item.value)
-				end
-				if item.key ~= 0 then
-					visitTrackedExpr(ctx, item.key)
-				end
-				visitTrackedExpr(ctx, item.value)
-			end
-		end
-	elseif k == K_AstExprGroup or k == K_AstExprTypeAssertion or k == K_AstExprInstantiate or k == K_AstExprUnary then
-		visitTrackedExpr(ctx, node.expr)
-	elseif k == K_AstExprFunction then
-		local prevHasCalls = ctx.curFuncHasCalls
-		ctx.curFuncHasCalls = false
-		if node.self and node.self ~= 0 then
-			pushTrackedLocal(ctx, node.self, 0, 0)
-		end
-		if node.args ~= 0 then
-			local first = ctx.listFirsts[node.args]
-			local count = ctx.listCounts[node.args]
-			local listValues = ctx.listValues
-			for i = 0, count - 1 do
-				pushTrackedLocal(ctx, listValues[first + i], 0, 0)
-			end
-		end
-		visitTrackedStat(ctx, node.body)
-		local funcs = ctx.functions
-		funcs[#funcs + 1] = nodeId
-		local bodyHasCalls = ctx.curFuncHasCalls
-		ctx.funcHasCalls[nodeId] = bodyHasCalls
-		ctx.curFuncHasCalls = prevHasCalls or bodyHasCalls
-		if
-			not ctx.hasNativeFunction
-			and node.attributes ~= 0
-			and Arena.listHasProp(ctx.arena, node.attributes, "type", "Native")
-		then
-			ctx.hasNativeFunction = true
-		end
-	elseif k == K_AstExprIfElse then
-		visitTrackedExpr(ctx, node.condition)
-		if ctx.flags.LuauExperimentalIfLocalSyntax and node.conditionLocal and node.conditionLocal ~= 0 then
-			pushTrackedLocal(ctx, node.conditionLocal, node.condition, 0)
-			if ctx.doO1 then
-				markEscaped(ctx, node.condition)
-			end
-		end
-		visitTrackedExpr(ctx, node.trueExpr)
-		visitTrackedExpr(ctx, node.falseExpr)
-	elseif k == K_AstExprInterpString or k == K_AstExprError then
-		visitTrackedExprList(ctx, node.expressions)
 	end
-end
 
-@native
-local function visitTrackedStatLocal(ctx: TrackValuesCtx, node: any)
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	local kinds = ctx.kinds
-	if ctx.doO1 and node.vars ~= 0 and node.values ~= 0 then
-		if listCounts[node.vars] == 1 and listCounts[node.values] == 1 then
-			local nodes = ctx.nodes
-			local varId = listValues[listFirsts[node.vars]]
-			local valId = listValues[listFirsts[node.values]]
-			local valKind = kinds[valId]
-			if valKind ~= nil then
-				if valKind == K.AstExprTable then
-					local valNode = nodes[valId]
-					if valNode.items == 0 or listCounts[valNode.items] == 0 then
-						(ctx.tables :: { [number]: number })[varId] = valId
+	function visitStat(nodeId: number)
+		if nodeId == 0 then
+			return
+		end
+		local k = kinds[nodeId]
+		if k == nil or k == K_Brk or k == K_Cont then
+			return
+		elseif k == K.AstStatTypeAlias then
+			hasTypeAliases = true
+			return
+		end
+		local node = nodes[nodeId]
+		if k == K_Blk then
+			local old = curBlock
+			curBlock = nodeId
+			if node.body ~= 0 then
+				for i = lf[node.body], lf[node.body] + lc[node.body] - 1 do
+					visitStat(lv[i])
+				end
+			end
+			curBlock = old
+		elseif k == K_SLoc then
+			local vf, vc = span(node.vars)
+			local ef, ec = span(node.values)
+			if doO1 and vc == 1 and ec == 1 then
+				local valId, tblId = lv[ef], 0
+				local vk = kinds[valId]
+				if vk == K_Tbl then
+					tblId = valId
+				elseif vk == K_Call then
+					local vn = nodes[valId]
+					local isSmt = not vn.self and vn.args ~= 0 and lc[vn.args] == 2 and kinds[vn.func] == K_Glb
+					if isSmt and symbols[nodes[vn.func].name] == "setmetatable" and kinds[lv[lf[vn.args]]] == K_Tbl then
+						tblId = lv[lf[vn.args]]
 					end
-				elseif valKind == K.AstExprCall then
-					local valNode = nodes[valId]
-					if not valNode.self and valNode.args ~= 0 then
-						local argsCount = listCounts[valNode.args]
-						local funcId = valNode.func
-						if
-							argsCount == 2
-							and kinds[funcId] == K.AstExprGlobal
-							and ctx.symbols[nodes[funcId].name] == "setmetatable"
-						then
-							local arg0Id = listValues[listFirsts[valNode.args]]
-							if kinds[arg0Id] == K.AstExprTable then
-								local arg0Node = nodes[arg0Id]
-								if arg0Node.items == 0 or listCounts[arg0Node.items] == 0 then
-									(ctx.tables :: { [number]: number })[varId] = arg0Id
-								end
-							end
-						end
+				end
+				if tblId ~= 0 and (nodes[tblId].items == 0 or lc[nodes[tblId].items] == 0) then
+					tables[lv[vf]] = tblId
+				end
+			end
+			if doO1 and math.min(vc, ec) > 0 then
+				markEscList(node.values, math.min(vc, ec))
+			end
+			visitList(node.values)
+			for i = 0, vc - 1 do
+				local vid, initId = lv[vf + i], if i < ec then lv[ef + i] else 0
+				pushL(vid, initId, curBlock)
+				if trackEx and exVars ~= nil and bindings[vid].isExported then
+					exVars[#exVars + 1] = vid
+				end
+				if doO1 and initId ~= 0 and not vWrt[vid] and tblConsts[vid] == nil then
+					if unwrapExprOfType(arena, initId, K_Tbl) ~= 0 then
+						tblCands[#tblCands + 1] = vid
 					end
 				end
 			end
-		end
-	end
-
-	local varsFirst = if node.vars ~= 0 then listFirsts[node.vars] else 0
-	local varsCount = if node.vars ~= 0 then listCounts[node.vars] else 0
-	local valsFirst = if node.values ~= 0 then listFirsts[node.values] else 0
-	local valsCount = if node.values ~= 0 then listCounts[node.values] else 0
-
-	if ctx.doO1 and varsCount > 0 and valsCount > 0 then
-		local bound = if varsCount < valsCount then varsCount else valsCount
-		for i = 0, bound - 1 do
-			markEscaped(ctx, listValues[valsFirst + i])
-		end
-	end
-
-	visitTrackedExprList(ctx, node.values)
-
-	local bindings = ctx.bindings
-	local exportedVariables = ctx.exportedVariables
-	local trackExports = ctx.flags.LuauOptimizeExportTable and exportedVariables ~= nil
-
-	local bound = if varsCount < valsCount then varsCount else valsCount
-	for i = 0, bound - 1 do
-		local varId = listValues[varsFirst + i]
-		pushTrackedLocal(ctx, varId, listValues[valsFirst + i], ctx.currentBlock)
-		if trackExports and exportedVariables and bindings[varId].isExported then
-			exportedVariables[#exportedVariables + 1] = varId
-		end
-	end
-	for i = valsCount, varsCount - 1 do
-		local varId = listValues[varsFirst + i]
-		pushTrackedLocal(ctx, varId, 0, ctx.currentBlock)
-		if trackExports and exportedVariables and bindings[varId].isExported then
-			exportedVariables[#exportedVariables + 1] = varId
-		end
-	end
-
-	if ctx.doO1 and varsCount > 0 then
-		local vars = ctx.variables
-		local varOwner = vars.owner
-		local varWritten = vars.written
-		local varInit = vars.init
-		local tableConstants = ctx.tableConstants :: { [number]: number }
-		local cands = ctx.tableConstCandidates :: { number }
-		for i = 0, varsCount - 1 do
-			local localId = listValues[varsFirst + i]
-			if varOwner[localId] ~= nil and not varWritten[localId] then
-				local initId = varInit[localId]
-				if
-					initId ~= 0
-					and unwrapExprOfType(ctx.arena, initId, K.AstExprTable) ~= 0
-					and tableConstants[localId] == nil
-				then
-					cands[#cands + 1] = localId
+		elseif k == K_SIf then
+			visitExpr(node.condition)
+			visitCondLocal(node, fIf, node.condition)
+			visitStat(node.thenbody)
+			visitStat(node.elsebody)
+		elseif k == K.AstStatExpr then
+			visitExpr(node.expr)
+		elseif k == K_Ret then
+			if doO1 then
+				markEscList(node.list)
+			end
+			visitList(node.list)
+		elseif k == K.AstStatAssign then
+			if node.vars ~= 0 then
+				for i = lf[node.vars], lf[node.vars] + lc[node.vars] - 1 do
+					local ve = lv[i]
+					writeTarget(ve, true)
+					visitExpr(ve)
 				end
 			end
-		end
-	end
-end
-
-@native
-local function visitTrackedStatAssignAndDecls(ctx: TrackValuesCtx, k: number, node: any)
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	if k == K.AstStatAssign then
-		if node.vars ~= 0 then
-			local first = listFirsts[node.vars]
-			local count = listCounts[node.vars]
-			local doO1 = ctx.doO1
-			for i = 0, count - 1 do
-				local varExpr = listValues[first + i]
-				writeTrackedVar(ctx, varExpr)
-				if doO1 then
-					trackShapeAssign(
-						nodes,
-						kinds,
-						ctx.tables :: { [number]: number },
-						ctx.fields :: { [number]: { [number]: boolean } },
-						ctx.loops :: { [number]: number },
-						ctx.shapes :: { [number]: TableShapePrediction },
-						varExpr
-					)
-					markEscapedTableIndex(ctx, varExpr, true)
-				end
-				visitTrackedExpr(ctx, varExpr)
+			if doO1 then
+				markEscList(node.values)
 			end
-		end
-		if ctx.doO1 and node.values ~= 0 then
-			local first = listFirsts[node.values]
-			local count = listCounts[node.values]
-			for i = 0, count - 1 do
-				markEscaped(ctx, listValues[first + i])
+			visitList(node.values)
+		elseif k == K.AstStatCompoundAssign then
+			writeTarget(node.var, false)
+			if doO1 and fTblFix and not NON_ESC_OP[node.op] then
+				markEsc(node.var)
+				markEsc(node.value)
 			end
-		end
-		visitTrackedExprList(ctx, node.values)
-	elseif k == K.AstStatCompoundAssign then
-		writeTrackedVar(ctx, node.var)
-		if ctx.doO1 then
-			markEscapedTableIndex(ctx, node.var, true)
-			if ctx.flags.LuauCompileTableFoldFix then
-				markEscapedBinaryOp(ctx, node.var, node.value, node.op)
+			visitExpr(node.var)
+			visitExpr(node.value)
+		elseif k == K.AstStatFor then
+			pushL(node.var, 0, 0)
+			if doO1 and node.step == 0 and kinds[node.from] == K_Num and kinds[node.to] == K_Num then
+				local tv = nodes[node.to].value
+				loops[node.var] = if nodes[node.from].value == 1.0
+						and tv >= 1.0
+						and tv <= 16.0
+					then math.floor(tv)
+					else loops[node.var]
 			end
-		end
-		visitTrackedExpr(ctx, node.var)
-		visitTrackedExpr(ctx, node.value)
-	elseif k == K.AstStatFunction then
-		writeTrackedVar(ctx, node.name)
-		if ctx.doO1 then
-			trackShapeAssign(
-				nodes,
-				kinds,
-				ctx.tables :: { [number]: number },
-				ctx.fields :: { [number]: { [number]: boolean } },
-				ctx.loops :: { [number]: number },
-				ctx.shapes :: { [number]: TableShapePrediction },
-				node.name
-			)
-			markEscapedTableIndex(ctx, node.name, true)
-		end
-		visitTrackedExpr(ctx, node.name)
-		visitTrackedExpr(ctx, node.func)
-	elseif k == K.AstStatLocalFunction then
-		pushTrackedLocal(ctx, node.name, node.func, ctx.currentBlock)
-		if ctx.bindings[node.name].isExported then
-			ctx.variables.nonLexicalUse[node.name] = true
-			local exportedFunctions = ctx.exportedFunctions
-			if ctx.flags.LuauOptimizeExportTable and exportedFunctions then
-				exportedFunctions[node.name] = true
-				local exportedVariables = ctx.exportedVariables
-				if exportedVariables then
-					exportedVariables[#exportedVariables + 1] = node.name
+			walkChildren(arena, k, node, visitExpr, visitStat)
+		elseif k == K.AstStatForIn then
+			if node.vars ~= 0 then
+				for i = lf[node.vars], lf[node.vars] + lc[node.vars] - 1 do
+					pushL(lv[i], 0, 0)
 				end
 			end
-		end
-		visitTrackedExpr(ctx, node.func)
-	elseif k == K.AstStatTypeAlias then
-		ctx.hasTypeAliases = true
-	elseif k == K.AstStatClass then
-		ctx.hasClasses = true
-		if node.declModifier == "None" then
-			writeTrackedVar(ctx, node.exprName)
-			if ctx.doO1 then
-				markEscapedTableIndex(ctx, node.exprName, true)
+			if doO1 then
+				markEscList(node.values)
 			end
-			visitTrackedExpr(ctx, node.exprName)
-		end
-		if node.super ~= 0 then
-			visitTrackedExpr(ctx, node.super)
-		end
-		if node.members ~= 0 then
-			local first = listFirsts[node.members]
-			local count = listCounts[node.members]
-			for i = 0, count - 1 do
-				local mId = listValues[first + i]
-				if kinds[mId] == K.AstClassMethod then
-					visitTrackedExpr(ctx, nodes[mId]["function"])
-				end
-			end
-		end
-	elseif k == K.AstStatError then
-		visitTrackedExprList(ctx, node.expressions)
-		if node.statements ~= 0 then
-			local first = listFirsts[node.statements]
-			local count = listCounts[node.statements]
-			for i = 0, count - 1 do
-				visitTrackedStat(ctx, listValues[first + i])
-			end
-		end
-	end
-end
-
-@native
-function visitTrackedStat(ctx: TrackValuesCtx, nodeId: number)
-	if nodeId == 0 then
-		return
-	end
-	local kinds = ctx.kinds
-	local k = kinds[nodeId]
-	if k == nil or k == K_AstStatBreak or k == K_AstStatContinue then
-		return
-	end
-	if k == K_AstStatTypeAlias then
-		ctx.hasTypeAliases = true
-		return
-	end
-	local nodes = ctx.nodes
-	local node = nodes[nodeId]
-	if not node then
-		return
-	end
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	if k == K_AstStatBlock then
-		local oldBlock = ctx.currentBlock
-		ctx.currentBlock = nodeId
-		if node.body ~= 0 then
-			local first = listFirsts[node.body]
-			local count = listCounts[node.body]
-			for i = 0, count - 1 do
-				visitTrackedStat(ctx, listValues[first + i])
-			end
-		end
-		ctx.currentBlock = oldBlock
-	elseif k == K_AstStatLocal then
-		visitTrackedStatLocal(ctx, node)
-	elseif k == K_AstStatIf then
-		visitTrackedExpr(ctx, node.condition)
-		if ctx.flagExpIfLocal and node.conditionLocal and node.conditionLocal ~= 0 then
-			pushTrackedLocal(ctx, node.conditionLocal, node.condition, 0)
-			if ctx.doO1 then
-				markEscaped(ctx, node.condition)
-			end
-		end
-		visitTrackedStat(ctx, node.thenbody)
-		if node.elsebody ~= 0 then
-			visitTrackedStat(ctx, node.elsebody)
-		end
-	elseif k == K_AstStatExpr then
-		visitTrackedExpr(ctx, node.expr)
-	elseif k == K_AstStatReturn then
-		if ctx.doO1 and node.list ~= 0 then
-			local first = listFirsts[node.list]
-			local count = listCounts[node.list]
-			for i = 0, count - 1 do
-				markEscaped(ctx, listValues[first + i])
-			end
-		end
-		visitTrackedExprList(ctx, node.list)
-	elseif k == K_AstStatFor then
-		pushTrackedLocal(ctx, node.var, 0, 0)
-		if ctx.doO1 then
-			if
-				node.step == 0
-				and kinds[node.from] == K_AstExprConstantNumber
-				and kinds[node.to] == K_AstExprConstantNumber
-			then
-				local fromVal = nodes[node.from].value
-				local toVal = nodes[node.to].value
-				if fromVal == 1.0 and toVal >= 1.0 and toVal <= 16.0 then
-					(ctx.loops :: { [number]: number })[node.var] = math.floor(toVal)
-				end
-			end
-		end
-		visitTrackedExpr(ctx, node.from)
-		visitTrackedExpr(ctx, node.to)
-		if node.step ~= 0 then
-			visitTrackedExpr(ctx, node.step)
-		end
-		visitTrackedStat(ctx, node.body)
-	elseif k == K_AstStatForIn then
-		if node.vars ~= 0 then
-			local first = listFirsts[node.vars]
-			local count = listCounts[node.vars]
-			for i = 0, count - 1 do
-				pushTrackedLocal(ctx, listValues[first + i], 0, 0)
-			end
-		end
-		if ctx.doO1 and node.values ~= 0 then
-			local first = listFirsts[node.values]
-			local count = listCounts[node.values]
-			for i = 0, count - 1 do
-				markEscaped(ctx, listValues[first + i])
-			end
-		end
-		visitTrackedExprList(ctx, node.values)
-		visitTrackedStat(ctx, node.body)
-	elseif k == K_AstStatWhile then
-		visitTrackedExpr(ctx, node.condition)
-		if ctx.flagExpWhileLocal and node.conditionLocal and node.conditionLocal ~= 0 then
-			pushTrackedLocal(ctx, node.conditionLocal, 0, 0)
-			if ctx.doO1 then
-				markEscaped(ctx, node.condition)
-			end
-		end
-		visitTrackedStat(ctx, node.body)
-	elseif k == K_AstStatRepeat then
-		visitTrackedStat(ctx, node.body)
-		visitTrackedExpr(ctx, node.condition)
-	else
-		visitTrackedStatAssignAndDecls(ctx, k, node)
-	end
-end
-
-@native
-local function finalizeFusedO1(ctx: TrackValuesCtx)
-	local vars = ctx.variables
-	local varOwner = vars.owner
-	local varWritten = vars.written
-	local varInit = vars.init
-	local cands = ctx.tableConstCandidates
-	if cands and #cands > 0 then
-		local tableConstants = ctx.tableConstants :: { [number]: number }
-		for i = 1, #cands do
-			local localId = cands[i]
-			if varOwner[localId] ~= nil and not varWritten[localId] and tableConstants[localId] == nil then
-				tableConstants[localId] = TableConstantKind.ConstantTable
-			end
-		end
-	end
-
-	local foundCalls = ctx.foundBuiltinCalls
-	if foundCalls and #foundCalls > 0 then
-		local nodes = ctx.nodes
-		local kinds = ctx.kinds
-		local globals = ctx.globals
-		local builtinsMap = ctx.builtins :: { [number]: number }
-		local opts = ctx.options
-		local disabledSet = if opts and opts.disabledBuiltins
-			then CompilerBuiltins.buildDisabledSet(opts.disabledBuiltins, ctx.arena, globals, opts, ctx.flags)
-			else nil
-		for i = 1, #foundCalls do
-			local callId = foundCalls[i]
-			local invalidated = false
-			local callNode = nodes[callId]
-			if disabledSet then
-				local bObj, bMethod = CompilerBuiltins.getBuiltin(callNode.func, ctx.arena, globals, ctx.variables)
-				if CompilerBuiltins.isBuiltinDisabled(disabledSet, bObj, bMethod, builtinsMap[callId]) then
-					invalidated = true
-				end
-			end
-			if not invalidated then
-				local curId = callNode.func
-				while curId ~= 0 do
-					local fk = kinds[curId]
-					if fk == nil then
-						break
-					end
-					local fn = nodes[curId]
-					if fk == K.AstExprLocal then
-						local localId = fn["local"]
-						local initId = varInit[localId]
-						if varOwner[localId] == nil or varWritten[localId] or not initId or initId == 0 then
-							invalidated = true
-							break
-						end
-						curId = initId
-					elseif fk == K.AstExprIndexName then
-						local exprId = fn.expr
-						local exprKind = kinds[exprId]
-						if exprKind == nil then
-							invalidated = true
-						elseif exprKind == K.AstExprLocal then
-							local exprNode = nodes[exprId]
-							local localId = exprNode["local"]
-							local initId = varInit[localId]
-							if varOwner[localId] == nil or varWritten[localId] or not initId or initId == 0 then
-								invalidated = true
-							else
-								local initKind = kinds[initId]
-								local objNode: any = nil
-								if initKind == K.AstExprGlobal then
-									objNode = nodes[initId]
-								elseif initKind == K.AstExprBinary then
-									local initNode = nodes[initId]
-									if initNode.op == "Or" and kinds[initNode.left] == K.AstExprGlobal then
-										objNode = nodes[initNode.left]
-									end
-								end
-								if
-									not objNode
-									or (globals[objNode.name] or GlobalState.Default) ~= GlobalState.Default
-								then
-									invalidated = true
-								end
-							end
-						elseif exprKind == K.AstExprGlobal then
-							if (globals[nodes[exprId].name] or GlobalState.Default) ~= GlobalState.Default then
-								invalidated = true
-							end
-						else
-							invalidated = true
-						end
-						break
-					elseif fk == K.AstExprGlobal then
-						if (globals[fn.name] or GlobalState.Default) ~= GlobalState.Default then
-							invalidated = true
-						end
-						break
-					else
-						break
+			walkChildren(arena, k, node, visitExpr, visitStat)
+		elseif k == K.AstStatWhile then
+			visitExpr(node.condition)
+			visitCondLocal(node, fWh, 0)
+			visitStat(node.body)
+		elseif k == K.AstStatFunction then
+			writeTarget(node.name, true)
+			walkChildren(arena, k, node, visitExpr, visitStat)
+		elseif k == K.AstStatLocalFunction then
+			pushL(node.name, node.func, curBlock)
+			if bindings[node.name].isExported then
+				vNonLex[node.name] = true
+				if trackEx and exFuncs then
+					exFuncs[node.name] = true
+					if exVars then
+						exVars[#exVars + 1] = node.name
 					end
 				end
 			end
-			if invalidated then
-				builtinsMap[callId] = nil
+			visitExpr(node.func)
+		else
+			if k == K.AstStatClass then
+				hasClasses = true
+				if node.declModifier == "None" then
+					writeTarget(node.exprName, false)
+					visitExpr(node.exprName)
+				end
 			end
+			walkChildren(arena, k, node, visitExpr, visitStat)
 		end
 	end
-end
 
-local borrowedTrackCtx: TrackValuesCtx? = nil
-
-local function trackValuesAndAnalyzeO1(
-	arena: Arena.ArenaImpl,
-	globals: { [number]: number },
-	variables: VariableTable,
-	exportedFunctions: { [number]: boolean }?,
-	exportedVariables: { number }?,
-	rootId: number,
-	flags: any,
-	symbolByName: { [string]: number }?,
-	doO1: boolean,
-	builtins: { [number]: number },
-	tableConstants: { [number]: number },
-	shapes: { [number]: TableShapePrediction },
-	options: any
-): ({ number }, boolean, boolean, boolean, boolean, { [number]: boolean }, boolean)
-	local ctx = borrowedTrackCtx
-	if ctx ~= nil then
-		borrowedTrackCtx = nil
-		ctx.arena = arena
-		ctx.nodes = arena.nodes
-		ctx.kinds = arena.kinds
-		ctx.listFirsts = arena.listFirsts
-		ctx.listCounts = arena.listCounts
-		ctx.listValues = arena.listValues
-		ctx.bindings = arena.bindings
-		ctx.symbols = arena.symbols
-		ctx.globals = globals
-		ctx.variables = variables
-		ctx.varOwner = variables.owner
-		ctx.varLastUsed = variables.lastUsed
-		ctx.varNonLexical = variables.nonLexicalUse
-		ctx.exportedFunctions = exportedFunctions
-		ctx.exportedVariables = exportedVariables
-		ctx.flags = flags
-		ctx.checkExported = flags.LuauExportValueSyntax == true
-		ctx.flagExpIfLocal = flags.LuauExperimentalIfLocalSyntax == true
-		ctx.flagExpWhileLocal = flags.LuauExperimentalWhileLocalSyntax == true
-		ctx.flagTableFoldFix = flags.LuauCompileTableFoldFix == true
-		ctx.currentBlock = 0
-		ctx.getfenvSym = if symbolByName then symbolByName["getfenv"] else nil
-		ctx.setfenvSym = if symbolByName then symbolByName["setfenv"] else nil
-		ctx.functions = {}
-		ctx.hasNativeFunction = false
-		ctx.getfenvUsed = false
-		ctx.setfenvUsed = false
-		ctx.hasTypeAliases = false
-		ctx.hasClasses = false
-		ctx.funcHasCalls = {}
-		ctx.curFuncHasCalls = false
-		ctx.doO1 = doO1
-		ctx.builtins = if doO1 then builtins else nil
-		ctx.tableConstants = if doO1 then tableConstants else nil
-		ctx.shapes = if doO1 then shapes else nil
-		ctx.options = if doO1 then options else nil
-		ctx.disabledById = false
-	else
-		ctx = {
-			arena = arena,
-			nodes = arena.nodes,
-			kinds = arena.kinds,
-			listFirsts = arena.listFirsts,
-			listCounts = arena.listCounts,
-			listValues = arena.listValues,
-			bindings = arena.bindings,
-			symbols = arena.symbols,
-			globals = globals,
-			variables = variables,
-			varOwner = variables.owner,
-			varLastUsed = variables.lastUsed,
-			varNonLexical = variables.nonLexicalUse,
-			exportedFunctions = exportedFunctions,
-			exportedVariables = exportedVariables,
-			flags = flags,
-			checkExported = flags.LuauExportValueSyntax == true,
-			flagExpIfLocal = flags.LuauExperimentalIfLocalSyntax == true,
-			flagExpWhileLocal = flags.LuauExperimentalWhileLocalSyntax == true,
-			flagTableFoldFix = flags.LuauCompileTableFoldFix == true,
-			currentBlock = 0,
-			getfenvSym = if symbolByName then symbolByName["getfenv"] else nil,
-			setfenvSym = if symbolByName then symbolByName["setfenv"] else nil,
-			functions = {},
-			hasNativeFunction = false,
-			getfenvUsed = false,
-			setfenvUsed = false,
-			hasTypeAliases = false,
-			hasClasses = false,
-			funcHasCalls = {},
-			curFuncHasCalls = false,
-			doO1 = doO1,
-			builtins = if doO1 then builtins else nil,
-			tableConstants = if doO1 then tableConstants else nil,
-			shapes = if doO1 then shapes else nil,
-			options = if doO1 then options else nil,
-			tables = {},
-			fields = {},
-			loops = {},
-			tableConstCandidates = {},
-			foundBuiltinCalls = {},
-			disabledById = false,
-		}
-	end
-	local tc = ctx :: TrackValuesCtx
-	visitTrackedStat(tc, rootId)
+	visitStat(ctx.rootId)
 	if doO1 then
-		finalizeFusedO1(tc)
-		table.clear(tc.tables :: { [number]: number })
-		table.clear(tc.fields :: { [number]: { [number]: boolean } })
-		table.clear(tc.loops :: { [number]: number })
-		table.clear(tc.tableConstCandidates :: { number })
-		table.clear(tc.foundBuiltinCalls :: { number })
+		for _, lid in tblCands do
+			tblConsts[lid] = if vOwn[lid] ~= nil
+					and not vWrt[lid]
+					and tblConsts[lid] == nil
+				then TableConstantKind.ConstantTable
+				else tblConsts[lid]
+		end
+		if #foundCalls > 0 then
+			local disList = ctx.opts.disabledBuiltins
+			local disSet = if disList
+				then CompilerBuiltins.buildDisabledSet(disList, arena, globals, ctx.opts, fl)
+				else nil
+			local anyBi = false
+			for _, callId in foundCalls do
+				local bObj, bMeth = CompilerBuiltins.getBuiltin(nodes[callId].func, arena, globals, vars)
+				if
+					not bMeth or (disSet and CompilerBuiltins.isBuiltinDisabled(disSet, bObj, bMeth, builtins[callId]))
+				then
+					builtins[callId] = nil
+				else
+					anyBi = true
+				end
+			end
+			ctx.hasBuiltins = anyBi
+		end
+		ctx.getfenvUsed, ctx.setfenvUsed = getfenvUsed, setfenvUsed
 	end
-	local functions = tc.functions
-	local hasNativeFunction = tc.hasNativeFunction
-	local getfenvUsed = tc.getfenvUsed
-	local setfenvUsed = tc.setfenvUsed
-	local hasTypeAliases = tc.hasTypeAliases
-	local hasClasses = tc.hasClasses
-	local funcHasCalls = tc.funcHasCalls
-	local cached: any = tc
-	cached.arena = nil
-	cached.nodes = nil
-	cached.kinds = nil
-	cached.listFirsts = nil
-	cached.listCounts = nil
-	cached.listValues = nil
-	cached.bindings = nil
-	cached.symbols = nil
-	cached.globals = nil
-	cached.variables = nil
-	cached.varOwner = nil
-	cached.varLastUsed = nil
-	cached.varNonLexical = nil
-	cached.exportedFunctions = nil
-	cached.exportedVariables = nil
-	cached.flags = nil
-	cached.functions = nil
-	cached.funcHasCalls = nil
-	cached.builtins = nil
-	cached.tableConstants = nil
-	cached.shapes = nil
-	cached.options = nil
-	borrowedTrackCtx = cached
-	return functions, hasNativeFunction, getfenvUsed, setfenvUsed, hasTypeAliases, funcHasCalls, hasClasses
+	ctx.hasTypeAliases, ctx.hasClasses, ctx.funcHasCalls = hasTypeAliases, hasClasses, funcHasCalls
+	return functions, hasNative
 end
-
-@native
-local function constantsEqualVal(t1: number, v1: any, t2: number, v2: any): boolean
-	if t1 ~= t2 then
-		return false
-	end
-	if t1 == ConstantType.Nil then
-		return true
-	elseif
-		t1 == ConstantType.Boolean
-		or t1 == ConstantType.Number
-		or t1 == ConstantType.String
-		or t1 == ConstantType.Table
-	then
-		return v1 == v2
-	elseif t1 == ConstantType.Vectorf or t1 == ConstantType.Vectord then
-		local vec1 = v1 :: { number }
-		local vec2 = v2 :: { number }
-		return vec1[1] == vec2[1] and vec1[2] == vec2[2] and vec1[3] == vec2[3] and vec1[4] == vec2[4]
-	end
-	return false
-end
-
-@native
-local function numbersIdentical(a: number, b: number): boolean
+local function numIdent(a: number, b: number): boolean
 	return a == b and (a ~= 0 or (1 / a) == (1 / b))
 end
-
-@native
-local function constantsIdenticalVal(t1: number, v1: any, t2: number, v2: any): boolean
+local function constEq(t1: number, v1: any, t2: number, v2: any): boolean
 	if t1 ~= t2 then
 		return false
+	elseif t1 == CT_Nil then
+		return true
+	elseif t1 == CT_Vecf or t1 == CT_Vecd then
+		local a, b = v1 :: { number }, v2 :: { number }
+		return a[1] == b[1] and a[2] == b[2] and a[3] == b[3] and a[4] == b[4]
 	end
-	if t1 == ConstantType.Number then
-		return numbersIdentical(v1 :: number, v2 :: number)
-	elseif t1 == ConstantType.Vectorf or t1 == ConstantType.Vectord then
-		local vec1 = v1 :: { number }
-		local vec2 = v2 :: { number }
-		return numbersIdentical(vec1[1], vec2[1])
-			and numbersIdentical(vec1[2], vec2[2])
-			and numbersIdentical(vec1[3], vec2[3])
-			and numbersIdentical(vec1[4], vec2[4])
-	end
-	return constantsEqualVal(t1, v1, t2, v2)
+	return v1 == v2
 end
-
-@native
-local function foldUnaryVal(op: string, argType: number, argVal: any): (number, any)
-	assert(argType ~= ConstantType.Unknown, "expected known constant")
+local function constIdent(t1: number, v1: any, t2: number, v2: any): boolean
+	if t1 ~= t2 then
+		return false
+	elseif t1 == CT_Num then
+		return numIdent(v1 :: number, v2 :: number)
+	elseif t1 == CT_Vecf or t1 == CT_Vecd then
+		local a, b = v1 :: { number }, v2 :: { number }
+		return numIdent(a[1], b[1]) and numIdent(a[2], b[2]) and numIdent(a[3], b[3]) and numIdent(a[4], b[4])
+	end
+	return constEq(t1, v1, t2, v2)
+end
+local function foldUnaryVal(op: string, at: number, av: any): (number, any)
+	assert(at ~= CT_Unk, "expected known constant")
 	if op == "Not" then
-		return ConstantType.Boolean, not isTruthfulVal(argType, argVal)
+		return CT_Bool, not isTruthfulVal(at, av)
 	elseif op == "Minus" then
-		if argType == ConstantType.Number then
-			return ConstantType.Number, -(argVal :: number)
-		elseif argType == ConstantType.Vectorf then
-			local v = argVal :: { number }
-			return ConstantType.Vectorf, { roundf(-v[1]), roundf(-v[2]), roundf(-v[3]), roundf(-v[4]) }
-		elseif argType == ConstantType.Vectord then
-			local v = argVal :: { number }
-			return ConstantType.Vectord, { -v[1], -v[2], -v[3], -v[4] }
+		if at == CT_Num then
+			return CT_Num, -(av :: number)
+		elseif at == CT_Vecf or at == CT_Vecd then
+			local v = av :: { number }
+			local res = if at == CT_Vecf
+				then { roundf(-v[1]), roundf(-v[2]), roundf(-v[3]), roundf(-v[4]) }
+				else { -v[1], -v[2], -v[3], -v[4] }
+			return at, res
 		end
-	elseif op == "Len" then
-		if argType == ConstantType.String then
-			return ConstantType.Number, #(argVal :: string)
-		end
+	elseif op == "Len" and at == CT_Str then
+		return CT_Num, #(av :: string)
 	end
-	return ConstantType.Unknown, nil
+	return CT_Unk, nil
 end
-
-@native
-local function makeVecf(x: number, y: number, z: number, w: number): { number }
-	return { roundf(x), roundf(y), roundf(z), roundf(w) }
-end
-
-@native
-local function foldBinaryAddSubVal(op: string, lType: number, lVal: any, rType: number, rVal: any): (number, any)
-	local isAdd = op == "Add"
-	if lType == ConstantType.Number and rType == ConstantType.Number then
-		local l = lVal :: number
-		local r = rVal :: number
-		return ConstantType.Number, if isAdd then l + r else l - r
-	elseif lType == ConstantType.Vectorf and rType == ConstantType.Vectorf then
-		local lv = lVal :: { number }
-		local rv = rVal :: { number }
-		return ConstantType.Vectorf,
-			makeVecf(
-				if isAdd then lv[1] + rv[1] else lv[1] - rv[1],
-				if isAdd then lv[2] + rv[2] else lv[2] - rv[2],
-				if isAdd then lv[3] + rv[3] else lv[3] - rv[3],
-				if isAdd then lv[4] + rv[4] else lv[4] - rv[4]
-			)
-	elseif lType == ConstantType.Vectord and rType == ConstantType.Vectord then
-		local lv = lVal :: { number }
-		local rv = rVal :: { number }
-		return ConstantType.Vectord,
-			{
-				if isAdd then lv[1] + rv[1] else lv[1] - rv[1],
-				if isAdd then lv[2] + rv[2] else lv[2] - rv[2],
-				if isAdd then lv[3] + rv[3] else lv[3] - rv[3],
-				if isAdd then lv[4] + rv[4] else lv[4] - rv[4],
-			}
+local function evalVecComp(op: string, dbl: boolean, a: number, b: number): number
+	if op == "Add" then
+		return a + b
+	elseif op == "Sub" then
+		return a - b
+	elseif op == "Mul" then
+		return a * b
+	elseif op == "Div" then
+		return a / b
 	end
-	return ConstantType.Unknown, nil
+	return if dbl then math.floor(a / b) else math.floor(roundf(a / b))
 end
-
-local function foldBinaryMulDivVecVal(
-	isDouble: boolean,
-	isMul: boolean,
-	lType: number,
-	lVal: any,
-	rType: number,
-	rVal: any
-): (number, any)
-	local vecType = if isDouble then ConstantType.Vectord else ConstantType.Vectorf
-	if lType == vecType and rType == vecType then
-		local lv = lVal :: { number }
-		local rv = rVal :: { number }
-		local hadW = lv[4] ~= 0.0 or rv[4] ~= 0.0
-		local rw = if isMul then lv[4] * rv[4] else lv[4] / rv[4]
-		if isDouble then
-			if rw == 0.0 or hadW then
-				return ConstantType.Vectord,
-					{
-						if isMul then lv[1] * rv[1] else lv[1] / rv[1],
-						if isMul then lv[2] * rv[2] else lv[2] / rv[2],
-						if isMul then lv[3] * rv[3] else lv[3] / rv[3],
-						rw,
-					}
-			end
-		else
-			local rwF = roundf(rw)
-			if rwF == 0.0 or hadW then
-				return ConstantType.Vectorf,
-					makeVecf(
-						if isMul then lv[1] * rv[1] else lv[1] / rv[1],
-						if isMul then lv[2] * rv[2] else lv[2] / rv[2],
-						if isMul then lv[3] * rv[3] else lv[3] / rv[3],
-						rwF
-					)
-			end
-		end
-	elseif lType == ConstantType.Number and rType == vecType then
-		local s = if isDouble then lVal :: number else roundf(lVal :: number)
-		local rv = rVal :: { number }
-		local hadW = rv[4] ~= 0.0
-		local rw = if isMul then s * rv[4] else s / rv[4]
-		if isDouble then
-			if rw == 0.0 or hadW then
-				return ConstantType.Vectord,
-					{
-						if isMul then s * rv[1] else s / rv[1],
-						if isMul then s * rv[2] else s / rv[2],
-						if isMul then s * rv[3] else s / rv[3],
-						rw,
-					}
-			end
-		else
-			local rwF = roundf(rw)
-			if rwF == 0.0 or hadW then
-				return ConstantType.Vectorf,
-					makeVecf(
-						if isMul then s * rv[1] else s / rv[1],
-						if isMul then s * rv[2] else s / rv[2],
-						if isMul then s * rv[3] else s / rv[3],
-						rwF
-					)
-			end
-		end
-	elseif lType == vecType and rType == ConstantType.Number then
-		local lv = lVal :: { number }
-		local s = if isDouble then rVal :: number else roundf(rVal :: number)
-		local hadW = lv[4] ~= 0.0
-		local rw = if isMul then lv[4] * s else lv[4] / s
-		if isDouble then
-			if rw == 0.0 or hadW then
-				return ConstantType.Vectord,
-					{
-						if isMul then lv[1] * s else lv[1] / s,
-						if isMul then lv[2] * s else lv[2] / s,
-						if isMul then lv[3] * s else lv[3] / s,
-						rw,
-					}
-			end
-		else
-			local rwF = roundf(rw)
-			if rwF == 0.0 or hadW then
-				return ConstantType.Vectorf,
-					makeVecf(
-						if isMul then lv[1] * s else lv[1] / s,
-						if isMul then lv[2] * s else lv[2] / s,
-						if isMul then lv[3] * s else lv[3] / s,
-						rwF
-					)
-			end
-		end
+local function vecExpand(vec: { number }?, val: any, dbl: boolean): (number, number, number, number)
+	if vec then
+		return vec[1], vec[2], vec[3], vec[4]
 	end
-	return ConstantType.Unknown, nil
+	local s = if dbl then val :: number else roundf(val :: number)
+	return s, s, s, s
 end
-
-local function foldBinaryFloorDivVecVal(
-	isDouble: boolean,
-	lType: number,
-	lVal: any,
-	rType: number,
-	rVal: any
-): (number, any)
-	local vecType = if isDouble then ConstantType.Vectord else ConstantType.Vectorf
-	if lType == vecType and rType == vecType then
-		local lv = lVal :: { number }
-		local rv = rVal :: { number }
-		local hadW = lv[4] ~= 0.0 or rv[4] ~= 0.0
-		if isDouble then
-			local rw = math.floor(lv[4] / rv[4])
-			if rw == 0.0 or hadW then
-				return ConstantType.Vectord,
-					{ math.floor(lv[1] / rv[1]), math.floor(lv[2] / rv[2]), math.floor(lv[3] / rv[3]), rw }
-			end
-		else
-			local rwF = roundf(math.floor(roundf(lv[4] / rv[4])))
-			if rwF == 0.0 or hadW then
-				return ConstantType.Vectorf,
-					makeVecf(
-						math.floor(roundf(lv[1] / rv[1])),
-						math.floor(roundf(lv[2] / rv[2])),
-						math.floor(roundf(lv[3] / rv[3])),
-						rwF
-					)
-			end
-		end
-	elseif lType == ConstantType.Number and rType == vecType then
-		local s = if isDouble then lVal :: number else roundf(lVal :: number)
-		local rv = rVal :: { number }
-		local hadW = rv[4] ~= 0.0
-		if isDouble then
-			local rw = math.floor(s / rv[4])
-			if rw == 0.0 or hadW then
-				return ConstantType.Vectord, { math.floor(s / rv[1]), math.floor(s / rv[2]), math.floor(s / rv[3]), rw }
-			end
-		else
-			local rwF = roundf(math.floor(roundf(s / rv[4])))
-			if rwF == 0.0 or hadW then
-				return ConstantType.Vectorf,
-					makeVecf(
-						math.floor(roundf(s / rv[1])),
-						math.floor(roundf(s / rv[2])),
-						math.floor(roundf(s / rv[3])),
-						rwF
-					)
-			end
-		end
-	elseif lType == vecType and rType == ConstantType.Number then
-		local lv = lVal :: { number }
-		local s = if isDouble then rVal :: number else roundf(rVal :: number)
-		local hadW = lv[4] ~= 0.0
-		if isDouble then
-			local rw = math.floor(lv[4] / s)
-			if rw == 0.0 or hadW then
-				return ConstantType.Vectord, { math.floor(lv[1] / s), math.floor(lv[2] / s), math.floor(lv[3] / s), rw }
-			end
-		else
-			local rwF = roundf(math.floor(roundf(lv[4] / s)))
-			if rwF == 0.0 or hadW then
-				return ConstantType.Vectorf,
-					makeVecf(
-						math.floor(roundf(lv[1] / s)),
-						math.floor(roundf(lv[2] / s)),
-						math.floor(roundf(lv[3] / s)),
-						rwF
-					)
-			end
-		end
+local function foldBinaryVec(op: string, dbl: boolean, lt: number, lv: any, rt: number, rv: any): (number, any)
+	local vt, isAS = if dbl then CT_Vecd else CT_Vecf, op == "Add" or op == "Sub"
+	local lvec: { number }?, rvec: { number }? = if lt == vt then lv else nil, if rt == vt then rv else nil
+	local bothV = lvec ~= nil and rvec ~= nil
+	if (isAS and not bothV) or (not bothV and not ((lvec and rt == CT_Num) or (rvec and lt == CT_Num))) then
+		return CT_Unk, nil
 	end
-	return ConstantType.Unknown, nil
+	local l1, l2, l3, l4 = vecExpand(lvec, lv, dbl)
+	local r1, r2, r3, r4 = vecExpand(rvec, rv, dbl)
+	local w = evalVecComp(op, dbl, l4, r4)
+	w = if dbl then w else roundf(w)
+	if not isAS and w ~= 0.0 and not ((lvec ~= nil and l4 ~= 0.0) or (rvec ~= nil and r4 ~= 0.0)) then
+		return CT_Unk, nil
+	end
+	local x, y, z = evalVecComp(op, dbl, l1, r1), evalVecComp(op, dbl, l2, r2), evalVecComp(op, dbl, l3, r3)
+	return vt, if dbl then { x, y, z, w } else { roundf(x), roundf(y), roundf(z), w }
 end
-
-local function foldBinaryFloorDivVal(lType: number, lVal: any, rType: number, rVal: any): (number, any)
-	if lType == ConstantType.Number and rType == ConstantType.Number then
-		return ConstantType.Number, math.floor((lVal :: number) / (rVal :: number))
-	elseif lType == ConstantType.Vectorf or rType == ConstantType.Vectorf then
-		return foldBinaryFloorDivVecVal(false, lType, lVal, rType, rVal)
-	elseif lType == ConstantType.Vectord or rType == ConstantType.Vectord then
-		return foldBinaryFloorDivVecVal(true, lType, lVal, rType, rVal)
-	end
-	return ConstantType.Unknown, nil
-end
-
-@native
-local function foldBinaryCompareEqNeVal(op: string, lType: number, lVal: any, rType: number, rVal: any): (number, any)
-	if
-		lType == ConstantType.Unknown
-		or rType == ConstantType.Unknown
-		or (lType == ConstantType.Table and (lVal :: TableConstVal).fromLibrary)
-		or (rType == ConstantType.Table and (rVal :: TableConstVal).fromLibrary)
-	then
-		return ConstantType.Unknown, nil
-	end
-	if lType == rType and (lType == ConstantType.Vectorf or lType == ConstantType.Vectord) then
-		local v1 = lVal :: { number }
-		local v2 = rVal :: { number }
-		if v1[1] == v2[1] and v1[2] == v2[2] and v1[3] == v2[3] and v1[4] ~= v2[4] then
-			return ConstantType.Unknown, nil
+local function foldBinaryVal(op: string, lt: number, lv: any, rt: number, rv: any): (number, any)
+	assert(lt ~= CT_Unk, "expected known lhs constant")
+	if op == "Add" or op == "Sub" or op == "Mul" or op == "Div" or op == "FloorDiv" then
+		if lt == CT_Num and rt == CT_Num then
+			local l, r = lv :: number, rv :: number
+			return CT_Num,
+				if op == "Add"
+					then l + r
+					elseif op == "Sub" then l - r
+					elseif op == "Mul" then l * r
+					elseif op == "Div" then l / r
+					else math.floor(l / r)
+		elseif lt == CT_Vecf or rt == CT_Vecf or lt == CT_Vecd or rt == CT_Vecd then
+			return foldBinaryVec(op, lt == CT_Vecd or rt == CT_Vecd, lt, lv, rt, rv)
 		end
-	end
-	local eq = constantsEqualVal(lType, lVal, rType, rVal)
-	return ConstantType.Boolean, if op == "CompareEq" then eq else not eq
-end
-
-@native
-local function foldBinaryCompareOrderVal(op: string, lType: number, lVal: any, rType: number, rVal: any): (number, any)
-	if lType ~= ConstantType.Number or rType ~= ConstantType.Number then
-		return ConstantType.Unknown, nil
-	end
-	local l = lVal :: number
-	local r = rVal :: number
-	return ConstantType.Boolean,
-		if op == "CompareLt"
-			then l < r
-			elseif op == "CompareLe" then l <= r
-			elseif op == "CompareGt" then l > r
-			else l >= r
-end
-
-@native
-local function foldBinaryVal(op: string, lType: number, lVal: any, rType: number, rVal: any): (number, any)
-	assert(lType ~= ConstantType.Unknown, "expected known lhs constant")
-
-	if op == "Add" or op == "Sub" then
-		return foldBinaryAddSubVal(op, lType, lVal, rType, rVal)
-	elseif op == "Mul" or op == "Div" then
-		local isMul = op == "Mul"
-		if lType == ConstantType.Number and rType == ConstantType.Number then
-			local l = lVal :: number
-			local r = rVal :: number
-			return ConstantType.Number, if isMul then l * r else l / r
-		elseif lType == ConstantType.Vectorf or rType == ConstantType.Vectorf then
-			return foldBinaryMulDivVecVal(false, isMul, lType, lVal, rType, rVal)
-		elseif lType == ConstantType.Vectord or rType == ConstantType.Vectord then
-			return foldBinaryMulDivVecVal(true, isMul, lType, lVal, rType, rVal)
-		end
-	elseif op == "FloorDiv" then
-		return foldBinaryFloorDivVal(lType, lVal, rType, rVal)
-	elseif op == "Mod" then
-		if lType == ConstantType.Number and rType == ConstantType.Number then
-			return ConstantType.Number, (lVal :: number) % (rVal :: number)
-		end
-	elseif op == "Pow" then
-		if lType == ConstantType.Number and rType == ConstantType.Number then
-			return ConstantType.Number, (lVal :: number) ^ (rVal :: number)
-		end
-	elseif op == "Concat" then
-		if lType == ConstantType.String and rType == ConstantType.String then
-			local ls = lVal :: string
-			local rs = rVal :: string
-			if #ls + #rs <= 4096 then
-				return ConstantType.String, ls .. rs
-			end
-		end
+	elseif (op == "Mod" or op == "Pow") and lt == CT_Num and rt == CT_Num then
+		return CT_Num, if op == "Mod" then (lv :: number) % (rv :: number) else (lv :: number) ^ (rv :: number)
+	elseif op == "Concat" and lt == CT_Str and rt == CT_Str and #(lv :: string) + #(rv :: string) <= 4096 then
+		return CT_Str, (lv :: string) .. (rv :: string)
 	elseif op == "CompareNe" or op == "CompareEq" then
-		return foldBinaryCompareEqNeVal(op, lType, lVal, rType, rVal)
-	elseif op == "CompareLt" or op == "CompareLe" or op == "CompareGt" or op == "CompareGe" then
-		return foldBinaryCompareOrderVal(op, lType, lVal, rType, rVal)
-	elseif op == "And" then
-		if isTruthfulVal(lType, lVal) then
-			return rType, rVal
-		else
-			return lType, lVal
+		local libT = (lt == CT_Tbl and (lv :: TableConstVal).fromLibrary)
+			or (rt == CT_Tbl and (rv :: TableConstVal).fromLibrary)
+		if rt == CT_Unk or libT then
+			return CT_Unk, nil
+		elseif lt == rt and (lt == CT_Vecf or lt == CT_Vecd) then
+			local v1, v2 = lv :: { number }, rv :: { number }
+			if v1[1] == v2[1] and v1[2] == v2[2] and v1[3] == v2[3] and v1[4] ~= v2[4] then
+				return CT_Unk, nil
+			end
 		end
-	elseif op == "Or" then
-		if isTruthfulVal(lType, lVal) then
-			return lType, lVal
-		else
-			return rType, rVal
+		local eq = constEq(lt, lv, rt, rv)
+		return CT_Bool, if op == "CompareEq" then eq else not eq
+	elseif
+		(op == "CompareLt" or op == "CompareLe" or op == "CompareGt" or op == "CompareGe")
+		and lt == CT_Num
+		and rt == CT_Num
+	then
+		local l, r = lv :: number, rv :: number
+		return CT_Bool,
+			if op == "CompareLt"
+				then l < r
+				elseif op == "CompareLe" then l <= r
+				elseif op == "CompareGt" then l > r
+				else l >= r
+	elseif op == "And" or op == "Or" then
+		local useL = isTruthfulVal(lt, lv) == (op == "Or")
+		return if useL then lt else rt, if useL then lv else rv
+	end
+	return CT_Unk, nil
+end
+local function pushChange(ch: ChangeStack, key: number, pt: number, pv: any, pc: boolean?)
+	local top = ch.top + 1
+	ch.top, ch.keys[top], ch.prevTypes[top], ch.prevVals[top] = top, key, pt, pv
+	if ch.prevConsts then
+		ch.prevConsts[top] = pc == true
+	end
+end
+local function undoChanges(mt: any, mv: any, st: ChangeStack, target: number, vars: VariableTable?)
+	local keys, pt, pv, pc, vc = st.keys, st.prevTypes, st.prevVals, st.prevConsts, if vars then vars.constant else nil
+	for i = st.top, target + 1, -1 do
+		local k = keys[i]
+		mt[k], mv[k] = pt[i], pv[i]
+		if vc and pc then
+			vc[k] = pc[i]
 		end
 	end
-
-	return ConstantType.Unknown, nil
+	st.top = target
 end
-
-@native
-local function undoChanges(
-	mapTypes: { [number]: number },
-	mapVals: { [number]: any },
-	stack: ChangeStack,
-	targetTop: number,
-	variables: VariableTable?
-)
-	local keys = stack.keys
-	local prevTypes = stack.prevTypes
-	local prevVals = stack.prevVals
-	local prevConsts = stack.prevConsts
-	local varConstant = if variables then variables.constant else nil
-	for i = stack.top, targetTop + 1, -1 do
-		local key = keys[i]
-		mapTypes[key] = prevTypes[i]
-		mapVals[key] = prevVals[i]
-		if varConstant and prevConsts then
-			varConstant[key] = prevConsts[i]
-		end
-	end
-	stack.top = targetTop
-end
-
-type FoldConstantsCtx = {
-	arena: Arena.ArenaImpl,
-	nodes: { [number]: any },
-	kinds: { number },
-	listFirsts: { number },
-	listCounts: { number },
-	listValues: { [number]: any },
-	symbols: { [number]: string },
-	bindings: { [number]: any },
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	variables: VariableTable,
-	locstantTypes: { [number]: number },
-	locstantVals: { [number]: any },
-	builtinsMap: { [number]: number }?,
-	foldLibraryK: any,
-	vectorDouble: boolean,
-	libraryMemberConstantCb: ((string, string) -> any)?,
-	tableConstants: { [number]: number },
-	tableLocals: { [number]: TableConstVal },
-	tableLocalsDirty: boolean,
-	flags: any,
-	exprChanges: ChangeStack?,
-	localChanges: ChangeStack?,
-	wasEmpty: boolean,
-	directWrite: boolean,
-	builtinArgTypes: { number },
-	builtinArgVals: { any },
-	builtinArgTop: number,
-	funcReadTableLocal: { [number]: boolean }?,
-	curFuncReadTableLocal: boolean,
-	globals: { [number]: number }?,
-}
-
-@native
-local function recordConstantValueVal(
-	mapTypes: { [number]: number },
-	mapVals: { [number]: any },
-	changes: ChangeStack?,
-	key: number,
-	ct: number,
-	cv: any
-)
-	local prevType = mapTypes[key]
-	if prevType == nil or prevType == ConstantType.Unknown then
-		if ct == ConstantType.Unknown then
+local function recordConstVal(mt: any, mv: any, ch: ChangeStack?, key: number, ct: number, cv: any)
+	local pt = mt[key]
+	if pt == nil or pt == CT_Unk then
+		if ct == CT_Unk then
 			return
 		end
-		if changes then
-			local top = changes.top + 1
-			changes.top = top
-			changes.keys[top] = key
-			changes.prevTypes[top] = ConstantType.Unknown
-			changes.prevVals[top] = nil
+		if ch then
+			pushChange(ch, key, CT_Unk, nil)
 		end
-		mapTypes[key] = ct
-		mapVals[key] = cv
-		return
+	else
+		local pv = mv[key]
+		if constIdent(pt, pv, ct, cv) then
+			return
+		end
+		if ch then
+			pushChange(ch, key, pt, pv)
+		end
 	end
-	local prevVal = mapVals[key]
-	if constantsIdenticalVal(prevType, prevVal, ct, cv) then
-		return
-	end
-	if changes then
-		local top = changes.top + 1
-		changes.top = top
-		changes.keys[top] = key
-		changes.prevTypes[top] = prevType
-		changes.prevVals[top] = prevVal
-	end
-	mapTypes[key] = ct
-	mapVals[key] = cv
+	mt[key], mv[key] = ct, cv
 end
 
-@native
-local function recordLocalVarConstantVal(
-	ctx: FoldConstantsCtx,
-	varId: number,
-	ct: number,
-	cv: any,
-	newConstant: boolean
-)
-	local varConstant = ctx.variables.constant
-	local wasConst = varConstant[varId] == true
-	varConstant[varId] = newConstant
-	local locstantTypes = ctx.locstantTypes
-	local locstantVals = ctx.locstantVals
-	local prevType = locstantTypes[varId]
-	local prevVal = if prevType ~= nil and prevType ~= ConstantType.Unknown then locstantVals[varId] else nil
-	local valChanged = if prevType == nil or prevType == ConstantType.Unknown
-		then ct ~= ConstantType.Unknown
-		else not constantsIdenticalVal(prevType, prevVal, ct, cv)
-	if valChanged or wasConst ~= newConstant then
-		local changes = ctx.localChanges
-		if changes then
-			local top = changes.top + 1
-			changes.top = top
-			changes.keys[top] = varId
-			changes.prevTypes[top] = prevType or ConstantType.Unknown
-			changes.prevVals[top] = prevVal
-			local prevConsts = changes.prevConsts
-			if prevConsts then
-				prevConsts[top] = wasConst
-			end
-		end
-		if valChanged then
-			locstantTypes[varId] = ct
-			locstantVals[varId] = cv
-		end
-	end
-end
+local function foldConstants(ctx: any, rootId: number, eCh: ChangeStack?, lCh: ChangeStack?, fnReadTbl: any?)
+	local arena, nodes, kinds, lf, lc, lv, symbols =
+		ctx.arena, ctx.nodes, ctx.kinds, ctx.listFirsts, ctx.listCounts, ctx.listValues, ctx.symbols
+	local cT, cV, vars, locT, locV = ctx.constTypes, ctx.constVals, ctx.vars, ctx.locstantTypes, ctx.locstantVals
+	local vOwn, vWrt, vInit, vConst = vars.owner, vars.written, vars.init, vars.constant
+	local biMap, foldLibK, vecDbl = ctx.builtinsFold, ctx.builtinsFoldLibraryK, ctx.vectorPrecision == 1
+	local cb: ((string, string) -> any)? = ctx.opts.libraryMemberConstantCb
+	local tblConsts, fl, globals = ctx.tableConstants, ctx.flags, ctx.globals
+	local fRecFix, fExpIf = fl.LuauCompileConstantRecordFix == true, fl.LuauExperimentalIfLocalSyntax == true
+	local wasEmpty = eCh == nil and not ctx.foldedOnce
+	ctx.foldedOnce = true
+	local directWrite = wasEmpty and eCh == nil
+	local tableLocals: { [number]: TableConstVal }, tblDirty, curReadTbl = {}, false, false
+	local biTypes: { number }, biVals: { any }, biTop = {}, {}, 0
 
-@native
-local function clearLocalConstant(ctx: FoldConstantsCtx, varId: number)
-	local varConstant = ctx.variables.constant
-	local wasConst = varConstant[varId] == true
-	varConstant[varId] = false
-	if ctx.wasEmpty then
-		return
+	local function span(id: number): (number, number)
+		return if id ~= 0 then lf[id] else 0, if id ~= 0 then lc[id] else 0
 	end
-	local locstantTypes = ctx.locstantTypes
-	local locstantVals = ctx.locstantVals
-	local prevType = locstantTypes[varId]
-	local hadPrev = prevType ~= nil and prevType ~= ConstantType.Unknown
-	if hadPrev or wasConst then
-		local changes = ctx.localChanges
-		if changes then
-			local top = changes.top + 1
-			changes.top = top
-			changes.keys[top] = varId
-			changes.prevTypes[top] = if hadPrev then prevType else ConstantType.Unknown
-			changes.prevVals[top] = if hadPrev then locstantVals[varId] else nil
-			local prevConsts = changes.prevConsts
-			if prevConsts then
-				prevConsts[top] = wasConst
+	local function recLocal(varId: number, ct: number, cv: any, newConst: boolean)
+		local wasConst = vConst[varId] == true
+		vConst[varId] = newConst
+		if not newConst and ct == CT_Unk and wasEmpty then
+			return
+		end
+		local pt = locT[varId]
+		local hadPrev = pt ~= nil and pt ~= CT_Unk
+		local pv = if hadPrev then locV[varId] else nil
+		local changed = if not hadPrev then ct ~= CT_Unk else not constIdent(pt, pv, ct, cv)
+		if changed or wasConst ~= newConst then
+			if lCh then
+				pushChange(lCh, varId, if hadPrev then pt else CT_Unk, pv, wasConst)
+			end
+			if changed then
+				locT[varId], locV[varId] = ct, cv
 			end
 		end
-		if hadPrev then
-			locstantTypes[varId] = ConstantType.Unknown
-			locstantVals[varId] = nil
-		end
 	end
-end
-
-@native
-local function recordConditionLocal(ctx: FoldConstantsCtx, conditionLocal: number?, ct: number, cv: any)
-	if not (ctx.flags.LuauExperimentalIfLocalSyntax and conditionLocal and conditionLocal ~= 0) then
-		return
-	end
-	local vars = ctx.variables
-	if vars.owner[conditionLocal] ~= nil and not vars.written[conditionLocal] and vars.init[conditionLocal] ~= 0 then
-		if ct == ConstantType.Table then
-			clearLocalConstant(ctx, conditionLocal)
-			if ctx.tableConstants[conditionLocal] == TableConstantKind.ConstantTable then
-				ctx.tableLocals[conditionLocal] = cv :: TableConstVal
-				ctx.tableLocalsDirty = true
+	local function bindLocal(varId: number, ct: number, cv: any)
+		if ct == CT_Tbl then
+			recLocal(varId, CT_Unk, nil, false)
+			if tblConsts[varId] == TableConstantKind.ConstantTable then
+				tableLocals[varId], tblDirty = cv :: TableConstVal, true
 			end
-		elseif ct ~= ConstantType.Unknown then
-			recordLocalVarConstantVal(ctx, conditionLocal, ct, cv, true)
 		else
-			clearLocalConstant(ctx, conditionLocal)
+			recLocal(varId, ct, cv, ct ~= CT_Unk)
 		end
 	end
-end
-
-local analyzeFoldExpr: (FoldConstantsCtx, number) -> (number, any)
-local visitFoldStat: (FoldConstantsCtx, number) -> ()
-
-@native
-local function visitFoldExprList(ctx: FoldConstantsCtx, listId: number)
-	if listId == 0 then
-		return
-	end
-	local first = ctx.listFirsts[listId]
-	local count = ctx.listCounts[listId]
-	local listValues = ctx.listValues
-	for i = 0, count - 1 do
-		analyzeFoldExpr(ctx, listValues[first + i])
-	end
-end
-
-@native
-local function analyzeCallExpr(ctx: FoldConstantsCtx, _nodeId: number, node: any, bfid: number): (number, any)
-	analyzeFoldExpr(ctx, node.func)
-	local argsFirst = if node.args ~= 0 then ctx.listFirsts[node.args] else 0
-	local argCount = if node.args ~= 0 then ctx.listCounts[node.args] else 0
-	local listValues = ctx.listValues
-	local resType = ConstantType.Unknown
-	local resVal: any = nil
-	local builtinArgTypes = ctx.builtinArgTypes
-	local builtinArgVals = ctx.builtinArgVals
-	local base = ctx.builtinArgTop
-	ctx.builtinArgTop = base + argCount
-	local allKnown = true
-	for i = 0, argCount - 1 do
-		local act, acv = analyzeFoldExpr(ctx, listValues[argsFirst + i])
-		if act == ConstantType.Unknown or act == ConstantType.Table then
-			allKnown = false
-		elseif allKnown then
-			builtinArgTypes[base + i + 1] = act
-			builtinArgVals[base + i + 1] = acv
+	local function clearExpr(nodeId: number)
+		if not wasEmpty then
+			local ot = cT[nodeId]
+			if ot ~= nil and ot ~= CT_Unk then
+				recordConstVal(cT, cV, eCh, nodeId, CT_Unk, nil)
+			end
 		end
 	end
-	ctx.builtinArgTop = base
-	if allKnown then
-		resType, resVal =
-			CompilerBuiltins.foldBuiltinRaw(bfid, builtinArgTypes, builtinArgVals, argCount, ctx.vectorDouble, base)
-	end
-	return resType, resVal
-end
 
-@native
-local function analyzeIndexNameExpr(ctx: FoldConstantsCtx, node: any): (number, any)
-	local varType, varVal = analyzeFoldExpr(ctx, node.expr)
-	if varType == ConstantType.Unknown then
-		if ctx.foldLibraryK and ctx.kinds[node.expr] == K.AstExprGlobal then
-			local gsym = ctx.nodes[node.expr].name
-			local gstate = if ctx.globals ~= nil
-				then (ctx.globals[gsym] or GlobalState.Default)
-				else GlobalState.Default
-			if gstate == GlobalState.Default then
-				local symbols = ctx.symbols
-				local iname = symbols[node.index]
-				local gname = symbols[gsym]
-				local rt: number, rv: any = ConstantType.Unknown, nil
-				if gname == "math" then
-					rt, rv = CompilerBuiltins.foldBuiltinMathRaw(iname)
-				end
-				if rt == ConstantType.Unknown and ctx.libraryMemberConstantCb then
-					local rawC = ctx.libraryMemberConstantCb(gname, iname)
-					local ct, cv = CompilerBuiltins.fromCompileConstantRaw(rawC, ctx.vectorDouble)
-					if ct ~= ConstantType.Unknown then
-						return ct, cv
+	local analyzeExpr: (number) -> (number, any)
+	local visitStat: (number) -> ()
+	local function visitList(listId: number)
+		if listId ~= 0 then
+			for i = lf[listId], lf[listId] + lc[listId] - 1 do
+				analyzeExpr(lv[i])
+			end
+		end
+	end
+	local function computeExpr(nodeId: number, k: number, node: any): (number, any)
+		if k == K_Bin then
+			local lt, lv_ = analyzeExpr(node.left)
+			local rt, rv = analyzeExpr(node.right)
+			if lt ~= CT_Unk and (rt ~= CT_Unk or node.op == "And" or node.op == "Or") then
+				return foldBinaryVal(node.op, lt, lv_, rt, rv)
+			end
+		elseif k == K_IdxN then
+			local vt, vv = analyzeExpr(node.expr)
+			local iname = symbols[node.index]
+			if vt == CT_Unk then
+				if foldLibK ~= nil and kinds[node.expr] == K_Glb then
+					local gsym = nodes[node.expr].name
+					if (if globals ~= nil then (globals[gsym] or 0) else 0) == 0 then
+						local gname, rt: number, rv: any = symbols[gsym], CT_Unk, nil
+						if gname == "math" and foldLibK[-1] then
+							rt, rv = CompilerBuiltinFolding.foldBuiltinMathRaw(iname)
+						end
+						if rt == CT_Unk and cb and foldLibK[gsym] == true then
+							rt, rv = CompilerBuiltins.fromCompileConstantRaw(cb(gname, iname), vecDbl)
+						end
+						return rt, rv
 					end
 				end
-				return rt, rv
+			elseif (vt == CT_Vecf or vt == CT_Vecd) and VEC_COMP[iname] then
+				return CT_Num, (vv :: { number })[VEC_COMP[iname]]
+			elseif vt == CT_Tbl and (vv :: TableConstVal).types[iname] ~= nil then
+				return (vv :: TableConstVal).types[iname], (vv :: TableConstVal).vals[iname]
 			end
-		end
-		return ConstantType.Unknown, nil
-	end
-	local iname = ctx.symbols[node.index]
-	if varType == ConstantType.Vectorf or varType == ConstantType.Vectord then
-		local v = varVal :: { number }
-		if iname == "x" or iname == "X" then
-			return ConstantType.Number, v[1]
-		elseif iname == "y" or iname == "Y" then
-			return ConstantType.Number, v[2]
-		elseif iname == "z" or iname == "Z" then
-			return ConstantType.Number, v[3]
-		end
-	elseif varType == ConstantType.Table then
-		local tbl = varVal :: TableConstVal
-		local ft = tbl.types[iname]
-		if ft ~= nil then
-			return ft, tbl.vals[iname]
-		end
-	end
-	return ConstantType.Unknown, nil
-end
-
-local EMPTY_TABLE_VAL: TableConstVal = table.freeze({
-	types = table.freeze({}) :: { [string]: number },
-	vals = table.freeze({}) :: { [string]: any },
-	fromLibrary = false,
-} :: any) :: TableConstVal
-
-@native
-local function analyzeTableExpr(ctx: FoldConstantsCtx, node: any): (number, any)
-	if node.items == 0 then
-		return ConstantType.Table, EMPTY_TABLE_VAL
-	end
-	local itemCount = ctx.listCounts[node.items]
-	if itemCount == 0 then
-		return ConstantType.Table, EMPTY_TABLE_VAL
-	end
-	local tableTypes: { [string]: number }? = nil
-	local tableVals: { [string]: any }? = nil
-	local uniqueKeys = 0
-	local canBeConstant = true
-	local first = ctx.listFirsts[node.items]
-	local listValues = ctx.listValues
-	for i = 0, itemCount - 1 do
-		local item = listValues[first + i]
-		local valType, valVal = analyzeFoldExpr(ctx, item.value)
-		if item.key ~= 0 then
-			local keyType, keyVal = analyzeFoldExpr(ctx, item.key)
-			if
-				canBeConstant
-				and keyType == ConstantType.String
-				and #(keyVal :: string) > 0
-				and valType ~= ConstantType.Unknown
-				and valType ~= ConstantType.Table
-			then
-				local tmap: { [string]: number }
-				local vmap: { [string]: any }
-				if tableTypes ~= nil then
-					tmap = tableTypes
-					vmap = tableVals :: { [string]: any }
+		elseif k == K_Call then
+			local bfid = if biMap then biMap[nodeId] else nil
+			analyzeExpr(node.func)
+			if bfid and bfid ~= 0 then
+				local af, ac = span(node.args)
+				local base, ok = biTop, true
+				biTop = base + ac
+				for i = 0, ac - 1 do
+					local act, acv = analyzeExpr(lv[af + i])
+					if act == CT_Unk or act == CT_Tbl then
+						ok = false
+					elseif ok then
+						biTypes[base + i + 1], biVals[base + i + 1] = act, acv
+					end
+				end
+				biTop = base
+				if ok then
+					return CompilerBuiltinFolding.foldBuiltinRaw(bfid, biTypes, biVals, ac, vecDbl, base)
+				end
+				return CT_Unk, nil
+			end
+			visitList(node.args)
+		elseif k == K_IdxE then
+			local vt, vv = analyzeExpr(node.expr)
+			local it, iv = analyzeExpr(node.index)
+			if vt == CT_Tbl and it == CT_Str and #(iv :: string) > 0 then
+				local tv = vv :: TableConstVal
+				if tv.types[iv :: string] ~= nil then
+					return tv.types[iv :: string], tv.vals[iv :: string]
+				end
+			end
+		elseif k == K_Tbl then
+			local itemCount = if node.items == 0 then 0 else lc[node.items]
+			if itemCount == 0 then
+				return CT_Tbl, { types = EMPTY_TYPES, vals = EMPTY_VALS, fromLibrary = false }
+			end
+			local tmap: { [string]: number }?, vmap: { [string]: any }? = nil, nil
+			local uniqueKeys, canBeConst = 0, true
+			for i = lf[node.items], lf[node.items] + itemCount - 1 do
+				local it = lv[i]
+				local vt, vv = analyzeExpr(it.value)
+				local kt: number, kv: any = CT_Unk, nil
+				if it.key ~= 0 then
+					kt, kv = analyzeExpr(it.key)
+				end
+				local okIt = canBeConst
+					and it.key ~= 0
+					and kt == CT_Str
+					and #(kv :: string) > 0
+					and vt ~= CT_Unk
+					and vt ~= CT_Tbl
+				if okIt then
+					if tmap == nil then
+						tmap, vmap = {}, {}
+					end
+					local ks, tm, vm = kv :: string, tmap :: { [string]: number }, vmap :: { [string]: any }
+					uniqueKeys += if tm[ks] == nil then 1 else 0
+					tm[ks], vm[ks] = vt, vv
 				else
-					tmap = {}
-					vmap = {}
-					tableTypes = tmap
-					tableVals = vmap
+					canBeConst = false
 				end
-				local kstr = keyVal :: string
-				if tmap[kstr] == nil then
-					uniqueKeys += 1
+			end
+			if canBeConst and uniqueKeys == itemCount and tmap ~= nil then
+				return CT_Tbl, { types = tmap, vals = vmap, fromLibrary = false }
+			end
+		elseif k == K.AstExprUnary then
+			local at, av = analyzeExpr(node.expr)
+			if at ~= CT_Unk then
+				return foldUnaryVal(node.op, at, av)
+			end
+		elseif k == K.AstExprFunction then
+			local prev = curReadTbl
+			curReadTbl = false
+			visitStat(node.body)
+			if curReadTbl and fnReadTbl ~= nil then
+				fnReadTbl[nodeId] = true
+			end
+			curReadTbl = prev or curReadTbl
+		elseif k == K.AstExprIfElse then
+			local ct, cv = analyzeExpr(node.condition)
+			local cl = node.conditionLocal
+			if fExpIf and cl and cl ~= 0 and vOwn[cl] ~= nil and not vWrt[cl] and vInit[cl] ~= 0 then
+				bindLocal(cl, ct, cv)
+			end
+			local tt, tv = analyzeExpr(node.trueExpr)
+			local ft, fv = analyzeExpr(node.falseExpr)
+			if ct ~= CT_Unk then
+				local useT = isTruthfulVal(ct, cv)
+				return if useT then tt else ft, if useT then tv else fv
+			end
+		elseif k == K.AstExprInterpString then
+			local ef, ec = span(node.expressions)
+			local sf, sc = span(node.strings)
+			local onlyConst = sc == ec + 1
+			for i = 0, ec - 1 do
+				onlyConst = (analyzeExpr(lv[ef + i]) == CT_Str) and onlyConst
+			end
+			if onlyConst then
+				local len = 0
+				for i = 0, sc - 1 do
+					len += #(lv[sf + i] :: string)
 				end
-				tmap[kstr] = valType
-				vmap[kstr] = valVal
-			else
-				canBeConstant = false
+				for i = 0, ec - 1 do
+					len += #(cV[lv[ef + i]] :: string)
+				end
+				if len <= 4096 then
+					if len == 0 then
+						return CT_Str, ""
+					elseif ec == 0 then
+						return CT_Str, lv[sf] :: string
+					end
+					local parts = table.create(sc + ec)
+					for i = 0, ec - 1 do
+						parts[i * 2 + 1], parts[i * 2 + 2] = lv[sf + i] :: string, cV[lv[ef + i]] :: string
+					end
+					parts[ec * 2 + 1] = lv[sf + ec] :: string
+					return CT_Str, table.concat(parts)
+				end
 			end
-		else
-			canBeConstant = false
+		elseif k == K.AstExprError then
+			visitList(node.expressions)
 		end
+		return CT_Unk, nil
 	end
-	if canBeConstant and uniqueKeys == itemCount and tableTypes ~= nil then
-		local tblConst: TableConstVal = {
-			types = tableTypes,
-			vals = tableVals :: { [string]: any },
-			fromLibrary = false,
-		}
-		return ConstantType.Table, tblConst
-	end
-	return ConstantType.Unknown, nil
-end
-
-@native
-local function computeFoldExpr(ctx: FoldConstantsCtx, nodeId: number, k: number, node: any): (number, any)
-	if k == K_AstExprBinary then
-		local lt, lv = analyzeFoldExpr(ctx, node.left)
-		local rt, rv = analyzeFoldExpr(ctx, node.right)
-		if lt ~= CT_Unknown then
-			local op = node.op
-			if rt ~= CT_Unknown or op == "And" or op == "Or" then
-				return foldBinaryVal(op, lt, lv, rt, rv)
-			end
+	function analyzeExpr(nodeId: number): (number, any)
+		if nodeId == 0 then
+			return CT_Unk, nil
 		end
-	elseif k == K_AstExprIndexName then
-		return analyzeIndexNameExpr(ctx, node)
-	elseif k == K_AstExprCall then
-		local builtinsMap = ctx.builtinsMap
-		local bfid = if builtinsMap then builtinsMap[nodeId] else nil
-		if bfid and bfid ~= LBF_NONE then
-			return analyzeCallExpr(ctx, nodeId, node, bfid)
+		local k = kinds[nodeId]
+		if k == nil then
+			return CT_Unk, nil
 		end
-		analyzeFoldExpr(ctx, node.func)
-		visitFoldExprList(ctx, node.args)
-		return CT_Unknown, nil
-	elseif k == K_AstExprIndexExpr then
-		local vt, vv = analyzeFoldExpr(ctx, node.expr)
-		local it, iv = analyzeFoldExpr(ctx, node.index)
-		if vt == CT_Table and it == CT_String and #(iv :: string) > 0 then
-			local tbl = vv :: TableConstVal
-			local keyStr = iv :: string
-			local ft = tbl.types[keyStr]
-			if ft ~= nil then
-				return ft, tbl.vals[keyStr]
-			end
-		end
-	elseif k == K_AstExprTable then
-		return analyzeTableExpr(ctx, node)
-	elseif k == K_AstExprUnary then
-		local at, av = analyzeFoldExpr(ctx, node.expr)
-		if at ~= CT_Unknown then
-			return foldUnaryVal(node.op, at, av)
-		end
-	elseif k == K_AstExprFunction then
-		local prevRead = ctx.curFuncReadTableLocal
-		ctx.curFuncReadTableLocal = false
-		visitFoldStat(ctx, node.body)
-		local childRead = ctx.curFuncReadTableLocal
-		if childRead and ctx.funcReadTableLocal ~= nil then
-			ctx.funcReadTableLocal[nodeId] = true
-		end
-		ctx.curFuncReadTableLocal = prevRead or childRead
-	elseif k == K_AstExprIfElse then
-		local ct, cv = analyzeFoldExpr(ctx, node.condition)
-		recordConditionLocal(ctx, node.conditionLocal, ct, cv)
-		local tt, tv = analyzeFoldExpr(ctx, node.trueExpr)
-		local ft, fv = analyzeFoldExpr(ctx, node.falseExpr)
-		if ct ~= CT_Unknown then
-			if isTruthfulVal(ct, cv) then
-				return tt, tv
-			else
-				return ft, fv
-			end
-		end
-	elseif k == K_AstExprInterpString then
-		local exprsList = node.expressions
-		local strsList = node.strings
-		local exprsCount = if exprsList ~= 0 then ctx.listCounts[exprsList] else 0
-		local strsCount = if strsList ~= 0 then ctx.listCounts[strsList] else 0
-		local exprsFirst = if exprsList ~= 0 then ctx.listFirsts[exprsList] else 0
-		local listValues = ctx.listValues
-		local onlyConstantSubExpr = (strsCount == exprsCount + 1)
-		for i = 0, exprsCount - 1 do
-			local act = analyzeFoldExpr(ctx, listValues[exprsFirst + i])
-			if act ~= CT_String then
-				onlyConstantSubExpr = false
-			end
-		end
-		if onlyConstantSubExpr then
-			local strsFirst = ctx.listFirsts[strsList]
-			local constVals = ctx.constVals
-			local resultLen = 0
-			for i = 0, strsCount - 1 do
-				resultLen += #(listValues[strsFirst + i] :: string)
-			end
-			for i = 0, exprsCount - 1 do
-				resultLen += #(constVals[listValues[exprsFirst + i]] :: string)
-			end
-			if resultLen <= 4096 then
-				if resultLen == 0 then
-					return CT_String, ""
-				elseif exprsCount == 0 then
-					return CT_String, listValues[strsFirst] :: string
+		local rt: number, rv: any = CT_Unk, nil
+		if k <= K_Var then
+			if k == K_Loc then
+				local lid = nodes[nodeId]["local"]
+				local lt = locT[lid]
+				if lt ~= nil and lt ~= CT_Unk then
+					rt, rv = lt, locV[lid]
+				elseif tblDirty and tableLocals[lid] ~= nil then
+					curReadTbl = true
+					return CT_Tbl, tableLocals[lid]
 				else
-					local parts = table.create(strsCount + exprsCount)
-					local p = 0
-					for i = 0, exprsCount - 1 do
-						p += 1
-						parts[p] = listValues[strsFirst + i] :: string
-						p += 1
-						parts[p] = constVals[listValues[exprsFirst + i]] :: string
-					end
-					p += 1
-					parts[p] = listValues[strsFirst + exprsCount] :: string
-					return CT_String, table.concat(parts)
+					clearExpr(nodeId)
+					return CT_Unk, nil
 				end
-			end
-		end
-	elseif k == K_AstExprError then
-		visitFoldExprList(ctx, node.expressions)
-	end
-	return CT_Unknown, nil
-end
-
-@native
-function analyzeFoldExpr(ctx: FoldConstantsCtx, nodeId: number): (number, any)
-	if nodeId == 0 then
-		return CT_Unknown, nil
-	end
-	local k = ctx.kinds[nodeId]
-	if k == nil then
-		return CT_Unknown, nil
-	end
-	local rt: number
-	local rv: any
-	if k <= K_AstExprVarargs then
-		if k == K_AstExprLocal then
-			local node = ctx.nodes[nodeId]
-			if not node then
-				return CT_Unknown, nil
-			end
-			local localId = node["local"]
-			local lt = ctx.locstantTypes[localId]
-			if lt ~= nil and lt ~= CT_Unknown then
-				rt = lt
-				rv = ctx.locstantVals[localId]
-			elseif ctx.tableLocalsDirty then
-				local tl = ctx.tableLocals[localId]
-				if tl ~= nil then
-					ctx.curFuncReadTableLocal = true
-					return CT_Table, tl
-				end
-				if not ctx.wasEmpty then
-					local ot = ctx.constTypes[nodeId]
-					if ot ~= nil and ot ~= CT_Unknown then
-						recordConstantValueVal(ctx.constTypes, ctx.constVals, ctx.exprChanges, nodeId, CT_Unknown, nil)
-					end
-				end
-				return CT_Unknown, nil
+			elseif k == K_Num then
+				rt, rv = CT_Num, nodes[nodeId].value
+			elseif k == K_Str then
+				rt, rv = CT_Str, nodes[nodeId].value
+			elseif k == K_Bool then
+				rt, rv = CT_Bool, nodes[nodeId].value == true
+			elseif k == K.AstExprConstantNil then
+				rt, rv = CT_Nil, false
+			elseif k == K_Grp then
+				rt, rv = analyzeExpr(nodes[nodeId].expr)
 			else
-				if not ctx.wasEmpty then
-					local ot = ctx.constTypes[nodeId]
-					if ot ~= nil and ot ~= CT_Unknown then
-						recordConstantValueVal(ctx.constTypes, ctx.constVals, ctx.exprChanges, nodeId, CT_Unknown, nil)
+				clearExpr(nodeId)
+				return CT_Unk, nil
+			end
+		elseif k == K_TA or k == K_Inst then
+			rt, rv = analyzeExpr(nodes[nodeId].expr)
+		else
+			rt, rv = computeExpr(nodeId, k, nodes[nodeId])
+		end
+		if rt == CT_Tbl then
+			if fRecFix then
+				clearExpr(nodeId)
+			end
+		elseif rt == CT_Unk then
+			clearExpr(nodeId)
+		elseif directWrite then
+			cT[nodeId], cV[nodeId] = rt, rv
+		else
+			recordConstVal(cT, cV, eCh, nodeId, rt, rv)
+		end
+		return rt, rv
+	end
+	function visitStat(nodeId: number)
+		if nodeId == 0 then
+			return
+		end
+		local k = kinds[nodeId]
+		if k == nil or k == K_Brk or k == K_Cont or k == K.AstStatTypeAlias then
+			return
+		end
+		local node = nodes[nodeId]
+		if k == K_Blk then
+			if node.body ~= 0 then
+				for i = lf[node.body], lf[node.body] + lc[node.body] - 1 do
+					visitStat(lv[i])
+				end
+			end
+		elseif k == K_SLoc then
+			local vf, vc = span(node.vars)
+			local ef, ec = span(node.values)
+			for i = 0, math.min(vc, ec) - 1 do
+				local vid = lv[vf + i]
+				local ct, cv = analyzeExpr(lv[ef + i])
+				if vOwn[vid] ~= nil and not vWrt[vid] then
+					bindLocal(vid, ct, cv)
+				end
+			end
+			if vc > ec then
+				local lk = if ec > 0 then kinds[lv[ef + ec - 1]] else 0
+				if ec == 0 or (lk ~= K_Call and lk ~= K_Var) then
+					for i = ec, vc - 1 do
+						local vid = lv[vf + i]
+						if vOwn[vid] ~= nil and not vWrt[vid] then
+							recLocal(vid, CT_Nil, false, true)
+						end
 					end
 				end
-				return CT_Unknown, nil
-			end
-		elseif k == K_AstExprConstantNumber then
-			local v = ctx.nodes[nodeId].value
-			if ctx.directWrite then
-				ctx.constTypes[nodeId] = CT_Number
-				ctx.constVals[nodeId] = v
-				return CT_Number, v
-			end
-			rt, rv = CT_Number, v
-		elseif k == K_AstExprConstantString then
-			local v = ctx.nodes[nodeId].value
-			if ctx.directWrite then
-				ctx.constTypes[nodeId] = CT_String
-				ctx.constVals[nodeId] = v
-				return CT_String, v
-			end
-			rt, rv = CT_String, v
-		elseif k == K_AstExprConstantBool then
-			local v = ctx.nodes[nodeId].value == true
-			if ctx.directWrite then
-				ctx.constTypes[nodeId] = CT_Boolean
-				ctx.constVals[nodeId] = v
-				return CT_Boolean, v
-			end
-			rt, rv = CT_Boolean, v
-		elseif k == K_AstExprGlobal or k == K_AstExprVarargs then
-			if not ctx.wasEmpty then
-				local ot = ctx.constTypes[nodeId]
-				if ot ~= nil and ot ~= CT_Unknown then
-					recordConstantValueVal(ctx.constTypes, ctx.constVals, ctx.exprChanges, nodeId, CT_Unknown, nil)
-				end
-			end
-			return CT_Unknown, nil
-		elseif k == K_AstExprConstantNil then
-			if ctx.directWrite then
-				ctx.constTypes[nodeId] = CT_Nil
-				ctx.constVals[nodeId] = false
-				return CT_Nil, false
-			end
-			rt, rv = CT_Nil, false
-		elseif k == K_AstExprGroup then
-			rt, rv = analyzeFoldExpr(ctx, ctx.nodes[nodeId].expr)
-		else
-			return CT_Unknown, nil
-		end
-	else
-		local node = ctx.nodes[nodeId]
-		if not node then
-			return CT_Unknown, nil
-		end
-		if k == K_AstExprTypeAssertion or k == K_AstExprInstantiate then
-			rt, rv = analyzeFoldExpr(ctx, node.expr)
-		else
-			rt, rv = computeFoldExpr(ctx, nodeId, k, node)
-		end
-	end
-	if rt ~= CT_Table then
-		if rt == CT_Unknown then
-			if not ctx.wasEmpty then
-				local ot = ctx.constTypes[nodeId]
-				if ot ~= nil and ot ~= CT_Unknown then
-					recordConstantValueVal(ctx.constTypes, ctx.constVals, ctx.exprChanges, nodeId, rt, rv)
-				end
-			end
-		elseif ctx.directWrite then
-			ctx.constTypes[nodeId] = rt
-			ctx.constVals[nodeId] = rv
-		else
-			recordConstantValueVal(ctx.constTypes, ctx.constVals, ctx.exprChanges, nodeId, rt, rv)
-		end
-	end
-	return rt, rv
-end
-
-@native
-local function visitFoldStatLocal(ctx: FoldConstantsCtx, node: any)
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	local varsFirst = if node.vars ~= 0 then listFirsts[node.vars] else 0
-	local varsCount = if node.vars ~= 0 then listCounts[node.vars] else 0
-	local valsFirst = if node.values ~= 0 then listFirsts[node.values] else 0
-	local valsCount = if node.values ~= 0 then listCounts[node.values] else 0
-
-	local vars = ctx.variables
-	local varOwner = vars.owner
-	local varWritten = vars.written
-	local bound = if varsCount < valsCount then varsCount else valsCount
-	for i = 0, bound - 1 do
-		local varId = listValues[varsFirst + i]
-		local valId = listValues[valsFirst + i]
-		local ct, cv = analyzeFoldExpr(ctx, valId)
-		if varOwner[varId] ~= nil and not varWritten[varId] then
-			if ct == ConstantType.Table then
-				clearLocalConstant(ctx, varId)
-				if ctx.tableConstants[varId] == TableConstantKind.ConstantTable then
-					ctx.tableLocals[varId] = cv :: TableConstVal
-					ctx.tableLocalsDirty = true
-				end
-			elseif ct ~= ConstantType.Unknown then
-				recordLocalVarConstantVal(ctx, varId, ct, cv, true)
 			else
-				clearLocalConstant(ctx, varId)
-			end
-		end
-	end
-
-	if varsCount > valsCount then
-		local lastExpr = if valsCount > 0 then listValues[valsFirst + valsCount - 1] else 0
-		local lastKind = if lastExpr ~= 0 then ctx.kinds[lastExpr] else 0
-		if valsCount == 0 or (lastKind ~= K.AstExprCall and lastKind ~= K.AstExprVarargs) then
-			for i = valsCount, varsCount - 1 do
-				local varId = listValues[varsFirst + i]
-				if varOwner[varId] ~= nil and not varWritten[varId] then
-					recordLocalVarConstantVal(ctx, varId, ConstantType.Nil, false, true)
+				for i = vc, ec - 1 do
+					analyzeExpr(lv[ef + i])
 				end
 			end
-		end
-	else
-		for i = varsCount, valsCount - 1 do
-			analyzeFoldExpr(ctx, listValues[valsFirst + i])
-		end
-	end
-end
-
-@native
-function visitFoldStat(ctx: FoldConstantsCtx, nodeId: number)
-	if nodeId == 0 then
-		return
-	end
-	local k = ctx.kinds[nodeId]
-	if k == nil or k == K_AstStatBreak or k == K_AstStatContinue or k == K_AstStatTypeAlias then
-		return
-	end
-	local nodes = ctx.nodes
-	local node = nodes[nodeId]
-	if not node then
-		return
-	end
-	local listFirsts = ctx.listFirsts
-	local listCounts = ctx.listCounts
-	local listValues = ctx.listValues
-	if k == K_AstStatBlock then
-		if node.body ~= 0 then
-			local first = listFirsts[node.body]
-			local count = listCounts[node.body]
-			for i = 0, count - 1 do
-				visitFoldStat(ctx, listValues[first + i])
+		elseif k == K_SIf then
+			local ct, cv = analyzeExpr(node.condition)
+			local cl = node.conditionLocal
+			if fExpIf and cl and cl ~= 0 and vOwn[cl] ~= nil and not vWrt[cl] and vInit[cl] ~= 0 then
+				bindLocal(cl, ct, cv)
 			end
-		end
-	elseif k == K_AstStatLocal then
-		visitFoldStatLocal(ctx, node)
-	elseif k == K_AstStatIf then
-		local ct, cv = analyzeFoldExpr(ctx, node.condition)
-		if node.conditionLocal and node.conditionLocal ~= 0 then
-			recordConditionLocal(ctx, node.conditionLocal, ct, cv)
-		end
-		visitFoldStat(ctx, node.thenbody)
-		if node.elsebody ~= 0 then
-			visitFoldStat(ctx, node.elsebody)
-		end
-	elseif k == K_AstStatAssign then
-		visitFoldExprList(ctx, node.vars)
-		visitFoldExprList(ctx, node.values)
-	elseif k == K_AstStatExpr then
-		analyzeFoldExpr(ctx, node.expr)
-	elseif k == K_AstStatReturn then
-		visitFoldExprList(ctx, node.list)
-	elseif k == K_AstStatCompoundAssign then
-		analyzeFoldExpr(ctx, node.var)
-		analyzeFoldExpr(ctx, node.value)
-	elseif k == K_AstStatFor then
-		analyzeFoldExpr(ctx, node.from)
-		analyzeFoldExpr(ctx, node.to)
-		if node.step ~= 0 then
-			analyzeFoldExpr(ctx, node.step)
-		end
-		visitFoldStat(ctx, node.body)
-	elseif k == K_AstStatLocalFunction then
-		analyzeFoldExpr(ctx, node.func)
-	elseif k == K_AstStatFunction then
-		analyzeFoldExpr(ctx, node.name)
-		analyzeFoldExpr(ctx, node.func)
-	elseif k == K_AstStatForIn then
-		visitFoldExprList(ctx, node.values)
-		visitFoldStat(ctx, node.body)
-	elseif k == K_AstStatWhile then
-		analyzeFoldExpr(ctx, node.condition)
-		visitFoldStat(ctx, node.body)
-	elseif k == K_AstStatRepeat then
-		visitFoldStat(ctx, node.body)
-		analyzeFoldExpr(ctx, node.condition)
-	elseif k == K.AstStatClass then
-		if node.super ~= 0 then
-			analyzeFoldExpr(ctx, node.super)
-		end
-		if node.members ~= 0 then
-			local first = listFirsts[node.members]
-			local count = listCounts[node.members]
-			local kinds = ctx.kinds
-			for i = 0, count - 1 do
-				local mId = listValues[first + i]
-				if kinds[mId] == K.AstClassMethod then
-					analyzeFoldExpr(ctx, nodes[mId]["function"])
-				end
+			visitStat(node.thenbody)
+			visitStat(node.elsebody)
+		elseif k == K.AstStatAssign or k == K_Ret then
+			if k == K.AstStatAssign then
+				visitList(node.vars)
 			end
-		end
-	elseif k == K.AstStatError then
-		visitFoldExprList(ctx, node.expressions)
-		if node.statements ~= 0 then
-			local first = listFirsts[node.statements]
-			local count = listCounts[node.statements]
-			for i = 0, count - 1 do
-				visitFoldStat(ctx, listValues[first + i])
-			end
+			visitList(node.values or node.list)
+		elseif k == K.AstStatExpr or k == K.AstStatLocalFunction then
+			analyzeExpr(node.expr or node.func)
+		else
+			walkChildren(arena, k, node, analyzeExpr, visitStat)
 		end
 	end
-end
 
-local borrowedFoldCtx: FoldConstantsCtx? = nil
-local foldCtxInUse = false
-local EMPTY_FOLD_ANY: any = table.freeze({})
-
-local function foldConstants(
-	arena: Arena.ArenaImpl,
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	variables: VariableTable,
-	locstantTypes: { [number]: number },
-	locstantVals: { [number]: any },
-	builtinsMap: { [number]: number }?,
-	foldLibraryK: any,
-	vectorDouble: boolean,
-	libraryMemberConstantCb: ((string, string) -> any)?,
-	rootId: number,
-	tableConstants: { [number]: number },
-	flags: any,
-	exprChanges: ChangeStack?,
-	localChanges: ChangeStack?,
-	funcReadTableLocal: { [number]: boolean }?,
-	globals: { [number]: number }?
-)
-	local wasEmpty = next(constTypes) == nil and next(locstantTypes) == nil
-	local borrow = not foldCtxInUse
-	local ctx: FoldConstantsCtx
-	if borrow and borrowedFoldCtx ~= nil then
-		foldCtxInUse = true
-		ctx = borrowedFoldCtx
-		ctx.arena = arena
-		ctx.nodes = arena.nodes
-		ctx.kinds = arena.kinds
-		ctx.listFirsts = arena.listFirsts
-		ctx.listCounts = arena.listCounts
-		ctx.listValues = arena.listValues
-		ctx.symbols = arena.symbols
-		ctx.bindings = arena.bindings
-		ctx.constTypes = constTypes
-		ctx.constVals = constVals
-		ctx.variables = variables
-		ctx.locstantTypes = locstantTypes
-		ctx.locstantVals = locstantVals
-		ctx.builtinsMap = builtinsMap
-		ctx.foldLibraryK = foldLibraryK
-		ctx.vectorDouble = vectorDouble
-		ctx.libraryMemberConstantCb = libraryMemberConstantCb
-		ctx.tableConstants = tableConstants
-		if ctx.tableLocalsDirty then
-			table.clear(ctx.tableLocals)
-			ctx.tableLocalsDirty = false
-		end
-		ctx.flags = flags
-		ctx.exprChanges = exprChanges
-		ctx.localChanges = localChanges
-		ctx.wasEmpty = wasEmpty
-		ctx.directWrite = wasEmpty and exprChanges == nil
-		ctx.builtinArgTop = 0
-		ctx.funcReadTableLocal = funcReadTableLocal
-		ctx.curFuncReadTableLocal = false
-		ctx.globals = globals
-	else
-		if borrow then
-			foldCtxInUse = true
-		end
-		local newCtx: FoldConstantsCtx = {
-			arena = arena,
-			nodes = arena.nodes,
-			kinds = arena.kinds,
-			listFirsts = arena.listFirsts,
-			listCounts = arena.listCounts,
-			listValues = arena.listValues,
-			symbols = arena.symbols,
-			bindings = arena.bindings,
-			constTypes = constTypes,
-			constVals = constVals,
-			variables = variables,
-			locstantTypes = locstantTypes,
-			locstantVals = locstantVals,
-			builtinsMap = builtinsMap,
-			foldLibraryK = foldLibraryK,
-			vectorDouble = vectorDouble,
-			libraryMemberConstantCb = libraryMemberConstantCb,
-			tableConstants = tableConstants,
-			tableLocals = {},
-			tableLocalsDirty = false,
-			flags = flags,
-			exprChanges = exprChanges,
-			localChanges = localChanges,
-			wasEmpty = wasEmpty,
-			directWrite = wasEmpty and exprChanges == nil,
-			builtinArgTypes = {},
-			builtinArgVals = {},
-			builtinArgTop = 0,
-			funcReadTableLocal = funcReadTableLocal,
-			curFuncReadTableLocal = false,
-			globals = globals,
-		}
-		if borrow then
-			borrowedFoldCtx = newCtx
-		end
-		ctx = newCtx
-	end
-	local okFold, foldErr = pcall(visitFoldStat :: any, ctx, rootId)
-	if ctx.tableLocalsDirty then
-		table.clear(ctx.tableLocals)
-		ctx.tableLocalsDirty = false
-	end
-	if #ctx.builtinArgVals > 0 then
-		table.clear(ctx.builtinArgVals)
-		ctx.builtinArgTop = 0
-	end
-	if borrow then
-		foldCtxInUse = false
-	end
-	if not okFold then
-		error(foldErr, 0)
-	end
-end
-
-local function releaseFoldScratch()
-	foldCtxInUse = false
-	local c = borrowedFoldCtx :: any
-	if c ~= nil then
-		c.arena = EMPTY_FOLD_ANY
-		c.nodes = EMPTY_FOLD_ANY
-		c.kinds = EMPTY_FOLD_ANY
-		c.listFirsts = EMPTY_FOLD_ANY
-		c.listCounts = EMPTY_FOLD_ANY
-		c.listValues = EMPTY_FOLD_ANY
-		c.symbols = EMPTY_FOLD_ANY
-		c.bindings = EMPTY_FOLD_ANY
-		c.constTypes = EMPTY_FOLD_ANY
-		c.constVals = EMPTY_FOLD_ANY
-		c.variables = EMPTY_FOLD_ANY
-		c.locstantTypes = EMPTY_FOLD_ANY
-		c.locstantVals = EMPTY_FOLD_ANY
-		c.builtinsMap = nil
-		c.foldLibraryK = nil
-		c.libraryMemberConstantCb = nil
-		c.tableConstants = EMPTY_FOLD_ANY
-		c.flags = EMPTY_FOLD_ANY
-		c.exprChanges = nil
-		c.localChanges = nil
-		if #c.builtinArgTypes > 0 then
-			table.clear(c.builtinArgTypes)
-		end
-		if #c.builtinArgVals > 0 then
-			table.clear(c.builtinArgVals)
-		end
-		c.builtinArgTop = 0
-		c.funcReadTableLocal = nil
-		c.curFuncReadTableLocal = false
-		c.globals = nil
-	end
+	visitStat(rootId)
 end
 
 return table.freeze({
 	TableConstantKind = TableConstantKind,
+	TERM_K = TERM_K,
 	createVariables = createVariables,
 	clearVariables = clearVariables,
 	createChangeStack = createChangeStack,
@@ -2515,5 +1078,4 @@ return table.freeze({
 	trackValuesAndAnalyzeO1 = trackValuesAndAnalyzeO1,
 	undoChanges = undoChanges,
 	foldConstants = foldConstants,
-	releaseFoldScratch = releaseFoldScratch,
 })

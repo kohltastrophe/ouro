@@ -1,6 +1,6 @@
 --!strict
 --[[
-Self-hosted Luau 0.748 lexer, lossless parser, bytecode compiler, and sandboxed register VM in pure Luau.
+Self-hosted Luau 0.749 lexer, lossless parser, bytecode compiler, and sandboxed register VM in pure Luau.
 Submodules (`Ast`, `Profiles`, `Tokens`, `Kinds`, `Compiler`, `Bytecode`, `VM`) load lazily on first property access.
 
 ```luau
@@ -63,13 +63,13 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = Types.BindingId
 --[[
-Partial map of Luau 0.748 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
+Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
 export type GrammarFlags = Types.GrammarFlags
 --[[
-Frozen map of every Luau 0.748 parser grammar flag resolved against upstream defaults.
+Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -341,7 +341,7 @@ type PublicApi = {
 	]]
 	version: string,
 	--[[
-	Pinned upstream Luau release version (`"0.748"`).
+	Pinned upstream Luau release version (`"0.749"`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/development/upstream)
 	]]
@@ -413,7 +413,7 @@ type PublicApi = {
 	]]
 	run: (string | buffer | ProtoModule, RunOptions?, ...any) -> (boolean, ...any),
 	--[[
-	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
+	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:runWith`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
 
 	```luau
 	local Ouro = require("./ouro")
@@ -494,9 +494,9 @@ Package semantic version string.
 
 [Open Documentation](https://ouro.kohl.gg/guide/introduction/getting-started)
 ]]
-package.version = "0.1.1"
+package.version = "0.1.2"
 --[[
-Pinned upstream Luau release version (`"0.748"`).
+Pinned upstream Luau release version (`"0.749"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/development/upstream)
 ]]

@@ -1,2698 +1,1368 @@
 --!strict
--- Luau 0.748 expression, table, fastcall, closure, and lvalue compiler.
+--!optimize 2
+--!native
+-- Luau 0.749 expression, table, fastcall, closure, and lvalue compiler.
 -- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
 local Arena = require("./Arena")
 local BytecodeBuilder = require("./BytecodeBuilder")
 local BytecodeDefs = require("./BytecodeDefs")
 local CompilerBuiltins = require("./CompilerBuiltins")
 local CompilerFolding = require("./CompilerFolding")
-local PublicTypes = require("./Types")
 
-local K = Arena.Kinds
-local Opcodes = BytecodeDefs.Opcodes
-local Builtins = BytecodeDefs.Builtins
-local Types = BytecodeDefs.Types
-local CaptureTypes = BytecodeDefs.Captures
-local ConstantType = CompilerBuiltins.ConstantType
-local GlobalState = CompilerBuiltins.GlobalState
-
-local kInvalidReg = 255
-local kInvalidUpvalue = -1
-local kMaxUpvalueCount = 200
-local EMPTY_TABLE_SHAPE: CompilerFolding.TableShapePrediction = { arraySize = 0, hashSize = 0 }
+local K, OP, Builtins, Types, Captures =
+	Arena.Kinds, BytecodeDefs.Opcodes, BytecodeDefs.Builtins, BytecodeDefs.Types, BytecodeDefs.Captures
+local O = OP :: { [string]: number }
+local CT, GlobalState = CompilerBuiltins.ConstantType, CompilerBuiltins.GlobalState
+local kInvalidReg, kInvalidUpvalue, kMaxUpvalueCount = 255, -1, 200
+local EMPTY_SHAPE: CompilerFolding.TableShapePrediction = { arraySize = 0, hashSize = 0 }
 local FORMAT_HASH = BytecodeBuilder.getStringHash("format")
-local bcbEmitABC = BytecodeBuilder.emitABC
-local bcbEmitAD = BytecodeBuilder.emitAD
-local bcbEmitAux = BytecodeBuilder.emitAux
-local bcbEmitLabel = BytecodeBuilder.emitLabel
-local bcbUndoEmit = BytecodeBuilder.undoEmit
-local bcbAddConstStr = BytecodeBuilder.addConstantString
-local bcbAddConstNum = BytecodeBuilder.addConstantNumber
-
-local band = bit32.band
-local rshift = bit32.rshift
-
-local K_AstExprGroup = 2
-local K_AstExprConstantNil = 3
-local K_AstExprConstantBool = 4
-local K_AstExprConstantNumber = 5
-local K_AstExprConstantString = 6
-local K_AstExprLocal = 7
-local K_AstExprGlobal = 8
-local K_AstExprVarargs = 9
-local K_AstExprCall = 10
-local K_AstExprIndexName = 11
-local K_AstExprIndexExpr = 12
-local K_AstExprFunction = 13
-local K_AstExprTable = 14
-local K_AstExprUnary = 15
-local K_AstExprBinary = 16
-local K_AstExprTypeAssertion = 17
-local K_AstExprIfElse = 18
-local K_AstExprInterpString = 19
-local K_AstExprInstantiate = 21
-local CT_Unknown = 0
-local TY_NUMBER = 2
-local TY_VECTOR = 8
-local LOP_LOADNIL = Opcodes.LOP_LOADNIL
-local LOP_LOADB = Opcodes.LOP_LOADB
-local LOP_MOVE = Opcodes.LOP_MOVE
-local LOP_GETUPVAL = Opcodes.LOP_GETUPVAL
-local LOP_GETVARARGS = Opcodes.LOP_GETVARARGS
-local LOP_CONCAT = Opcodes.LOP_CONCAT
-local LOP_SUBRK = Opcodes.LOP_SUBRK
-local LOP_DIVRK = Opcodes.LOP_DIVRK
-local LOP_COVERAGE = Opcodes.LOP_COVERAGE
-
-assert(
-	K_AstExprGroup == K.AstExprGroup
-		and K_AstExprInstantiate == K.AstExprInstantiate
-		and CT_Unknown == ConstantType.Unknown
-		and TY_NUMBER == Types.LBC_TYPE_NUMBER
-		and TY_VECTOR == Types.LBC_TYPE_VECTOR,
-	"CompilerExpr constant mismatch"
-)
-
-local LValueKind = {
-	Local = 1,
-	Upvalue = 2,
-	Global = 3,
-	IndexName = 4,
-	IndexNumber = 5,
-	IndexExpr = 6,
-	PrivateField = 7,
-}
-
-local UNARY_OPS: { [string]: number } = table.freeze({
-	["Not"] = Opcodes.LOP_NOT,
-	["Minus"] = Opcodes.LOP_MINUS,
-	["Len"] = Opcodes.LOP_LENGTH,
-} :: { [string]: number })
-
-local BINARY_ARITH_OPS: { [string]: number } = table.freeze({
-	["Add"] = Opcodes.LOP_ADD,
-	["Sub"] = Opcodes.LOP_SUB,
-	["Mul"] = Opcodes.LOP_MUL,
-	["Div"] = Opcodes.LOP_DIV,
-	["FloorDiv"] = Opcodes.LOP_IDIV,
-	["Mod"] = Opcodes.LOP_MOD,
-	["Pow"] = Opcodes.LOP_POW,
-} :: { [string]: number })
-
-local BINARY_ARITHK_OPS: { [string]: number } = table.freeze({
-	["Add"] = Opcodes.LOP_ADDK,
-	["Sub"] = Opcodes.LOP_SUBK,
-	["Mul"] = Opcodes.LOP_MULK,
-	["Div"] = Opcodes.LOP_DIVK,
-	["FloorDiv"] = Opcodes.LOP_IDIVK,
-	["Mod"] = Opcodes.LOP_MODK,
-	["Pow"] = Opcodes.LOP_POWK,
-} :: { [string]: number })
-
-export type AssignScratch = {
-	lvKinds: { number },
-	lvRegs: { number },
-	lvAuxs: { number },
-	lvNames: { string? },
-	lvSymIds: { number },
-	lvStarts: { number },
-	lvFinishes: { number },
-	conflictRegs: { number },
-	valueRegs: { number },
-	conflict: { [number]: boolean },
-	assigned: { [number]: boolean },
-}
-
-export type InlineFrame = {
-	func: number,
-	oldLocals: number,
-	target: number,
-	targetCount: number,
-	resultLocal: number,
-	returnJumps: { number },
-	oldBuiltinTop: number,
-	oldExprChangeTop: number,
-	oldLocalChangeTop: number,
-}
-
-export type CompilerCtx = {
-	bytecode: BytecodeBuilder.BytecodeBuilderImpl,
-	arena: Arena.ArenaImpl,
-	arenaSymbolMap: { [string]: number }?,
-	origNodeCount: number,
-	origBindingCount: number,
-	origSymbolCount: number,
-	nodes: { [number]: PublicTypes.Node },
-	kinds: { number },
-	starts: { number },
-	finishes: { number },
-	listFirsts: { number },
-	listCounts: { number },
-	listValues: { [number]: any },
-	bindings: { [number]: PublicTypes.Binding },
-	symbols: { [number]: string },
-	symbolByName: { [string]: number },
-	symbolHashes: { [number]: number },
-	symbolStrRefs: { [number]: number },
-	lineStarts: { number },
-	lastLineIdx: number,
-	lastLineStart: number,
-	lastLineEnd: number,
-	lastLineNum: number,
-	opts: PublicTypes.CompileOptions,
-	optimizationLevel: number,
-	debugLevel: number,
-	typeInfoLevel: number,
-	recordDebug: boolean,
-	coverageLevel: number,
-	vectorPrecision: number,
-	flags: { [string]: any },
-	flagExpIfLocal: boolean,
-	flagExpWhileLocal: boolean,
-	flagDebugClasses: boolean,
-	mainFlags: number,
-	rootId: number,
-	getfenvUsed: boolean,
-	setfenvUsed: boolean,
-	hasTypeAliases: boolean,
-	hasClasses: boolean,
-	funcHasCalls: { [number]: boolean },
-	funcReadTableLocal: { [number]: boolean },
-	alwaysTermCache: { [number]: boolean },
-	shareClosureCache: { [number]: boolean },
-	shareClosureVisiting: { [number]: boolean },
-	constTableFieldCache: { [number]: { [string]: number } },
-	builtinInitVisited: { [number]: boolean },
-	trialDepth: number,
-	functions: { [number]: any },
-	localReg: { [number]: number },
-	localAllocated: { [number]: boolean },
-	localCaptured: { [number]: boolean },
-	localReused: { [number]: boolean },
-	localDebugPc: { [number]: number },
-	localAllocPc: { [number]: number },
-	globals: { [number]: number },
-	vars: CompilerFolding.VariableTable,
-	constTypes: { [number]: number },
-	constVals: { [number]: any },
-	locstantTypes: { [number]: number },
-	locstantVals: { [number]: any },
-	tableConstants: { [number]: number },
-	tableShapes: { [number]: CompilerFolding.TableShapePrediction },
-	builtins: { [number]: number },
-	builtinsFold: { [number]: number }?,
-	builtinsFoldLibraryK: boolean?,
-	userdataTypes: { [string]: number },
-	functionTypes: { [number]: string },
-	localTypes: { [number]: number },
-	exprTypes: { [number]: number },
-	inlineBuiltins: { [number]: number },
-	inlineBuiltinKeys: { number },
-	inlineBuiltinOldVals: { number },
-	inlineBuiltinTop: number,
-	inlineArgLocalIds: { number },
-	inlineArgRegs: { number },
-	inlineArgAllocPcs: { number },
-	inlineArgInits: { number },
-	inlineArgTypes: { number },
-	inlineArgVals: { any },
-	inlineArgTop: number,
-	inlineFramePool: { InlineFrame },
-	exprChanges: CompilerFolding.ChangeStack,
-	localChanges: CompilerFolding.ChangeStack,
-	exportTableLocalId: number,
-	exports: {
-		exportedClasses: { [number]: number },
-		exportedFunctions: { [number]: boolean },
-		exportedVariables: { number },
-		exportedTableCid: number,
-		hasExports: boolean,
-		hasTypeExports: boolean,
-		hasModuleReturn: boolean,
-	},
-	regTop: number,
-	stackSize: number,
-	argCount: number,
-	hasLoops: boolean,
-	hasMultiRet: boolean,
-	hasRequire: boolean,
-	currentFunctionId: number,
-	currentFunctionNode: any?,
-	blockDepth: number,
-	localStack: { number },
-	regCaptured: { [number]: boolean },
-	activeLocals: number,
-	upvals: { number },
-	upvalMap: { [number]: number },
-	enclosingClasses: { [number]: { number } },
-	classPrivateFieldOffsets: { [number]: { [number]: { offset: number, isStatic: boolean } } },
-	currClasses: { number }?,
-	inlineVarc: { boolean },
-	loopJumpTypes: { number },
-	loopJumpLabels: { number },
-	loopJumpCount: number,
-	loopLocalOffsets: { number },
-	loopLocalOffsetsContinue: { number },
-	loopContinueUsed: { number },
-	loopDepth: number,
-	inlineFrames: { InlineFrame },
-	captureTypes: { number },
-	captureData: { number },
-	jumpListPool: { { number } },
-	keyValMapPool: { { [number]: number } },
-	concatPool: { { number } },
-	assignScratchPool: { AssignScratch },
-	scratchKeyValOrder: { number },
-	scratchTableShape: BytecodeBuilder.TableShape,
-	localUses: { [number]: number },
-	freeCount: number,
-	freeRegs: { number },
-	freeAstLocals: { number },
-	freeDebugPcs: { number },
-	freeAllocPcs: { number },
-	freeIsArgs: { boolean },
-	curBlockOwner: number,
-	curBlockBase: number,
-	curBlockMinFinish: number,
-	blockLiveCount: number,
-	blockLiveLocalIds: { number },
-	blockLiveStackIdx: { number },
-	blockLiveFinishes: { number },
-}
-
-local raiseCompileError: (CompilerCtx, number, number, string) -> never
-local allocReg: (CompilerCtx, number, number) -> number
-local getLocalReg: (CompilerCtx, number) -> number
-local getExprLocalReg: (CompilerCtx, number) -> number
-local getUpval: (CompilerCtx, number) -> number
-local setDebugLineOffset: (CompilerCtx, number) -> ()
-local needsCoverage: (CompilerCtx, number) -> boolean
-local boundHintTemporaryExprRegType: (CompilerCtx, number, number, number, number) -> ()
-local patchJump: (CompilerCtx, number, number, number) -> ()
-local patchJumps: (CompilerCtx, number, { number }, number) -> ()
-local patchSkipCOrThrow: (CompilerCtx, any, number, number) -> ()
-local boundCheckConstantNode: (CompilerCtx, number, number) -> ()
-local isConstant: (CompilerCtx, number) -> boolean
-local isConstantTrue: (CompilerCtx, number) -> boolean
-local isConstantVector: (CompilerCtx, number) -> boolean
-local getConstant: (CompilerCtx, number) -> (number, any)
-local getConstantNumber: (CompilerCtx, number) -> number
-local getConstantIndex: (CompilerCtx, number, number?, any?) -> number
-local emitLoadK: (CompilerCtx, number, number) -> ()
-local acquireJumpList: (CompilerCtx) -> { number }
-local releaseJumpList: (CompilerCtx, { number }) -> ()
-local acquireKeyValMap: (CompilerCtx) -> { [number]: number }
-local releaseKeyValMap: (CompilerCtx, { [number]: number }) -> ()
-local acquireConcatList: (CompilerCtx) -> { number }
-local releaseConcatList: (CompilerCtx, { number }) -> ()
-local getExportTableReg: (CompilerCtx, number) -> number
-local closeLocals: (CompilerCtx, number) -> ()
-local pushLocal: (CompilerCtx, number, number, number) -> ()
-local popLocals: (CompilerCtx, number) -> ()
-local tryInlineCallExpr: (CompilerCtx, number, any, number, number, boolean) -> boolean
-local computePrivateFieldInfo: (CompilerCtx, number, number, number) -> (number, number, boolean)
-local compilePrivateFieldAccess: (CompilerCtx, any, number, number, boolean?) -> ()
-
-local function bind(deps: {
-	raiseCompileError: (CompilerCtx, number, number, string) -> never,
-	allocReg: (CompilerCtx, number, number) -> number,
-	getLocalReg: (CompilerCtx, number) -> number,
-	getExprLocalReg: (CompilerCtx, number) -> number,
-	getUpval: (CompilerCtx, number) -> number,
-	setDebugLineOffset: (CompilerCtx, number) -> (),
-	needsCoverage: (CompilerCtx, number) -> boolean,
-	hintTemporaryExprRegType: (CompilerCtx, number, number, number, number) -> (),
-	patchJump: (CompilerCtx, number, number, number) -> (),
-	patchJumps: (CompilerCtx, number, { number }, number) -> (),
-	patchSkipCOrThrow: (CompilerCtx, any, number, number) -> (),
-	checkConstantNode: (CompilerCtx, number, number) -> (),
-	isConstant: (CompilerCtx, number) -> boolean,
-	isConstantTrue: (CompilerCtx, number) -> boolean,
-	isConstantVector: (CompilerCtx, number) -> boolean,
-	getConstant: (CompilerCtx, number) -> (number, any),
-	getConstantNumber: (CompilerCtx, number) -> number,
-	getConstantIndex: (CompilerCtx, number, number?, any?) -> number,
-	emitLoadK: (CompilerCtx, number, number) -> (),
-	acquireJumpList: (CompilerCtx) -> { number },
-	releaseJumpList: (CompilerCtx, { number }) -> (),
-	acquireKeyValMap: (CompilerCtx) -> { [number]: number },
-	releaseKeyValMap: (CompilerCtx, { [number]: number }) -> (),
-	acquireConcatList: (CompilerCtx) -> { number },
-	releaseConcatList: (CompilerCtx, { number }) -> (),
-	getExportTableReg: (CompilerCtx, number) -> number,
-	closeLocals: (CompilerCtx, number) -> (),
-	pushLocal: (CompilerCtx, number, number, number) -> (),
-	popLocals: (CompilerCtx, number) -> (),
-	tryInlineCallExpr: (CompilerCtx, number, any, number, number, boolean) -> boolean,
-	computePrivateFieldInfo: (CompilerCtx, number, number, number) -> (number, number, boolean),
-	compilePrivateFieldAccess: (CompilerCtx, any, number, number, boolean?) -> (),
+local bcbEmitABC, bcbEmitAD, bcbEmitAux = BytecodeBuilder.emitABC, BytecodeBuilder.emitAD, BytecodeBuilder.emitAux
+local bcbEmitLabel, bcbUndoEmit = BytecodeBuilder.emitLabel, BytecodeBuilder.undoEmit
+local bcbAddConstStr, bcbAddConstNum = BytecodeBuilder.addConstantString, BytecodeBuilder.addConstantNumber
+local TY_NUM, TY_VEC, TY_TBL, CT_Unk = Types.LBC_TYPE_NUMBER, Types.LBC_TYPE_VECTOR, Types.LBC_TYPE_TABLE, CT.Unknown
+local LV_LOC, LV_UPV, LV_GLB, LV_IDXN, LV_IDXNUM, LV_IDXE, LV_PRIV = 1, 2, 3, 4, 5, 6, 7
+local K_Loc, K_Num, K_Str, K_Bool =
+	K.AstExprLocal, K.AstExprConstantNumber, K.AstExprConstantString, K.AstExprConstantBool
+local K_Grp, K_Var, K_Bin, K_Call = K.AstExprGroup, K.AstExprVarargs, K.AstExprBinary, K.AstExprCall
+local K_IdxN, K_IdxE, K_Tbl, K_Glb = K.AstExprIndexName, K.AstExprIndexExpr, K.AstExprTable, K.AstExprGlobal
+local K_Fn, K_TA, K_Inst = K.AstExprFunction, K.AstExprTypeAssertion, K.AstExprInstantiate
+local UNARY_OPS: { [string]: number } =
+	table.freeze({ Not = OP.LOP_NOT, Minus = OP.LOP_MINUS, Len = OP.LOP_LENGTH } :: { [string]: number })
+local JUMPXEQK_OP: { [number]: number } = table.freeze({
+	[CT.Nil] = OP.LOP_JUMPXEQKNIL,
+	[CT.Boolean] = OP.LOP_JUMPXEQKB,
+	[CT.Number] = OP.LOP_JUMPXEQKN,
+	[CT.String] = OP.LOP_JUMPXEQKS,
 })
-	raiseCompileError = deps.raiseCompileError
-	allocReg = deps.allocReg
-	getLocalReg = deps.getLocalReg
-	getExprLocalReg = deps.getExprLocalReg
-	getUpval = deps.getUpval
-	setDebugLineOffset = deps.setDebugLineOffset
-	needsCoverage = deps.needsCoverage
-	boundHintTemporaryExprRegType = deps.hintTemporaryExprRegType
-	patchJump = deps.patchJump
-	patchJumps = deps.patchJumps
-	patchSkipCOrThrow = deps.patchSkipCOrThrow
-	boundCheckConstantNode = deps.checkConstantNode
-	isConstant = deps.isConstant
-	isConstantTrue = deps.isConstantTrue
-	isConstantVector = deps.isConstantVector
-	getConstant = deps.getConstant
-	getConstantNumber = deps.getConstantNumber
-	getConstantIndex = deps.getConstantIndex
-	emitLoadK = deps.emitLoadK
-	acquireJumpList = deps.acquireJumpList
-	releaseJumpList = deps.releaseJumpList
-	acquireKeyValMap = deps.acquireKeyValMap
-	releaseKeyValMap = deps.releaseKeyValMap
-	acquireConcatList = deps.acquireConcatList
-	releaseConcatList = deps.releaseConcatList
-	getExportTableReg = deps.getExportTableReg
-	closeLocals = deps.closeLocals
-	pushLocal = deps.pushLocal
-	popLocals = deps.popLocals
-	tryInlineCallExpr = deps.tryInlineCallExpr
-	computePrivateFieldInfo = deps.computePrivateFieldInfo
-	compilePrivateFieldAccess = deps.compilePrivateFieldAccess
+local BIN_ARITH: { [string]: number }, BIN_ARITHK: { [string]: number } = {}, {}
+for k, v in string.gmatch("Add:ADD Sub:SUB Mul:MUL Div:DIV FloorDiv:IDIV Mod:MOD Pow:POW", "(%w+):(%w+)") do
+	local ks, vs = k :: string, v :: string
+	BIN_ARITH[ks], BIN_ARITHK[ks] = O["LOP_" .. vs], O["LOP_" .. vs .. "K"]
 end
-
-@native
-local function fastExprLocalReg(ctx: CompilerCtx, nodeId: number): number
-	local k = ctx.kinds[nodeId]
-	if k == K.AstExprLocal then
-		local localId = ctx.nodes[nodeId]["local"]
-		return if ctx.localAllocated[localId] then ctx.localReg[localId] else -1
-	elseif k ~= K.AstExprGroup and k ~= K.AstExprTypeAssertion then
-		return -1
-	end
-	return getExprLocalReg(ctx, nodeId)
+local JUMP_CMP_POS: { [string]: number }, JUMP_CMP_NEG: { [string]: number } = {}, {}
+local CMP_SPEC =
+	"CompareNe:NOTEQ:EQ CompareEq:EQ:NOTEQ CompareLt:LT:NOTLT CompareGt:LT:NOTLT CompareLe:LE:NOTLE CompareGe:LE:NOTLE"
+for k, p, n in string.gmatch(CMP_SPEC, "(%w+):(%w+):(%w+)") do
+	local ks, ps, ns = k :: string, p :: string, n :: string
+	JUMP_CMP_POS[ks], JUMP_CMP_NEG[ks] = O["LOP_JUMPIF" .. ps], O["LOP_JUMPIF" .. ns]
 end
-
-@native
-local function fastDebugLineOffset(ctx: CompilerCtx, offset: number)
-	if ctx.debugLevel >= 1 then
-		if offset >= ctx.lastLineStart and offset < ctx.lastLineEnd then
-			ctx.bytecode.debugLine = ctx.lastLineNum
-			return
-		end
-		setDebugLineOffset(ctx, offset)
+table.freeze(BIN_ARITH)
+table.freeze(BIN_ARITHK)
+table.freeze(JUMP_CMP_POS)
+table.freeze(JUMP_CMP_NEG)
+export type AssignScratch = any
+export type InlineFrame = any
+export type CompilerCtx = any
+type Ctx = CompilerCtx
+local D: any = nil
+local allocReg: (Ctx, number, number) -> number
+local getConstantIndex: (Ctx, number, number?, any?) -> number
+local emitLoadK: (Ctx, number, number) -> ()
+local setDebugLineOffset: (Ctx, number) -> ()
+local patchJump: (Ctx, number, number, number) -> ()
+local cNodes: { any }, cKinds: { number }, cStarts: { number }, cFinishes: { number }
+local cLf: { number }, cLc: { number }, cLv: { any }, cBc: any
+local cCT: { [number]: number }, cCV: { [number]: any }, cLA: { [number]: boolean }, cLR: { [number]: number }
+local cBind: { any }, cSym: { string }, cExprT: { [number]: number }
+local function setActiveCtx(ctx: Ctx?)
+	if ctx ~= nil then
+		cNodes, cKinds, cStarts, cFinishes = ctx.nodes, ctx.kinds, ctx.starts, ctx.finishes
+		cLf, cLc, cLv, cBc = ctx.listFirsts, ctx.listCounts, ctx.listValues, ctx.bytecode
+		cCT, cCV, cLA, cLR = ctx.constTypes, ctx.constVals, ctx.localAllocated, ctx.localReg
+		cBind, cSym, cExprT = ctx.bindings, ctx.symbols, ctx.exprTypes
+	else
+		local n: any = nil
+		cNodes, cKinds, cStarts, cFinishes, cLf, cLc, cLv, cBc = n, n, n, n, n, n, n, n
+		cCT, cCV, cLA, cLR, cBind, cSym, cExprT = n, n, n, n, n, n, n
 	end
 end
-
-@native
-local function fastDebugLine(ctx: CompilerCtx, nodeId: number)
-	if ctx.debugLevel >= 1 and nodeId ~= 0 then
-		local offset = ctx.starts[nodeId]
-		if offset ~= nil then
-			if offset >= ctx.lastLineStart and offset < ctx.lastLineEnd then
-				ctx.bytecode.debugLine = ctx.lastLineNum
-				return
-			end
-			setDebugLineOffset(ctx, offset)
-		end
+local function bind(deps: any)
+	D = deps
+	allocReg, getConstantIndex, emitLoadK = deps.allocReg, deps.getConstantIndex, deps.emitLoadK
+	setDebugLineOffset, patchJump = deps.setDebugLineOffset, deps.patchJump
+end
+local function emitABCAux(op: number, a: number, b: number, c: number, aux: number)
+	bcbEmitABC(cBc, op, a, b, c)
+	bcbEmitAux(cBc, aux)
+end
+local function emitJump(op: number, a: number): number
+	local l = bcbEmitLabel(cBc)
+	bcbEmitAD(cBc, op, a, 0)
+	return l
+end
+local function emitNil(reg: number, count: number)
+	for i = 0, count - 1 do
+		bcbEmitABC(cBc, OP.LOP_LOADNIL, reg + i, 0, 0)
 	end
 end
-
-@native
-local function fastDebugLineEnd(ctx: CompilerCtx, nodeId: number)
-	if ctx.debugLevel >= 1 and nodeId ~= 0 then
-		local finish = ctx.finishes[nodeId]
-		if finish ~= nil then
-			if finish >= ctx.lastLineStart and finish < ctx.lastLineEnd then
-				ctx.bytecode.debugLine = ctx.lastLineNum
-				return
-			end
-			setDebugLineOffset(ctx, finish)
-		end
+local function remark(ctx: Ctx, fmt: string, ...: any)
+	if ctx.needsRemarks then
+		cBc:addDebugRemark(if select("#", ...) > 0 then string.format(fmt, ...) else fmt)
 	end
 end
-
-@native
-local function getSymHash(ctx: CompilerCtx, symId: number, name: string): number
-	local hashes = ctx.symbolHashes
-	local h = hashes[symId]
-	if h == nil then
-		h = BytecodeBuilder.getStringHash(name)
-		hashes[symId] = h
-	end
-	return h
+local function isConstant(id: number): boolean
+	local ct = cCT[id]
+	return ct ~= nil and ct ~= CT_Unk
 end
-
-@native
-local function addConstantSym(ctx: CompilerCtx, symId: number): (number, number)
-	local strRef = ctx.symbolStrRefs[symId]
-	if strRef ~= nil then
-		local h = ctx.symbolHashes[symId]
-		if h ~= nil then
-			return ctx.bytecode:addConstantStringRef(strRef), h
-		end
-	end
-	local name = ctx.symbols[symId]
-	local bc = ctx.bytecode
-	if strRef == nil then
-		strRef = bc:addStringTableEntry(name)
-		ctx.symbolStrRefs[symId] = strRef
-	end
-	local h = ctx.symbolHashes[symId]
-	if h == nil then
-		h = BytecodeBuilder.getStringHash(name)
-		ctx.symbolHashes[symId] = h
-	end
-	return bc:addConstantStringRef(strRef), h
-end
-
-@native
-local function checkConstantNode(ctx: CompilerCtx, cid: number, nodeId: number)
+local function checkConst(ctx: Ctx, cid: number, nodeId: number)
 	if cid < 0 then
-		boundCheckConstantNode(ctx, cid, nodeId)
+		D.checkConstantNode(ctx, cid, nodeId)
 	end
 end
-
-@native
-local function hintTemporaryExprRegType(
-	ctx: CompilerCtx,
-	exprId: number,
-	reg: number,
-	expectedType: number,
-	instLength: number
-)
-	local ty = ctx.exprTypes[exprId]
-	if ty ~= nil and ty ~= expectedType then
-		boundHintTemporaryExprRegType(ctx, exprId, reg, expectedType, instLength)
+local function getConstNum(ctx: Ctx, id: number): number
+	if cCT[id] == CT.Number then
+		local cid = bcbAddConstNum(cBc, cCV[id] :: number)
+		checkConst(ctx, cid, id)
+		return cid
+	end
+	return -1
+end
+local function listSpan(id: number): (number, number)
+	return if id ~= 0 then cLf[id] else 0, if id ~= 0 then cLc[id] else 0
+end
+local function fastLocReg(ctx: Ctx, id: number): number
+	local k = cKinds[id]
+	if k == K_Loc then
+		local lid = cNodes[id]["local"]
+		return if cLA[lid] then cLR[lid] else -1
+	end
+	return if k == K_Grp or k == K_TA then D.getExprLocalReg(ctx, id) else -1
+end
+local function fastDbgOff(ctx: Ctx, off: number)
+	if ctx.debugLevel >= 1 then
+		if off >= ctx.lastLineStart and off < ctx.lastLineEnd then
+			cBc.debugLine = ctx.lastLineNum
+		else
+			setDebugLineOffset(ctx, off)
+		end
 	end
 end
-
-local compileExpr: (CompilerCtx, number, number, boolean?) -> ()
-local compileExprTemp: (CompilerCtx, number, number) -> ()
-local compileExprAutoTemp: (CompilerCtx, number, number, number?) -> number
-local compileExprAuto: (CompilerCtx, number) -> number
-local compileExprTempMultRet: (CompilerCtx, number, number) -> boolean
-local compileExprTempTop: (CompilerCtx, number, number) -> ()
-local compileExprVarargs: (CompilerCtx, number, number, number, boolean?) -> ()
-local compileExprCall: (CompilerCtx, number, number, number, boolean?, boolean?) -> ()
-local compileExprFunction: (CompilerCtx, number, number, number?) -> ()
-local compileExprTable: (CompilerCtx, number, number, boolean, number) -> ()
-local compileLValueIndexUnboxed: (CompilerCtx, number, number) -> (number, number, number, string?, number, number, number)
-local compileLValueUnboxed: (CompilerCtx, number) -> (number, number, number, string?, number, number, number)
-local compileLValueUseUnboxed: (
-	CompilerCtx,
-	number,
-	number,
-	number,
-	string?,
-	number,
-	number,
-	number,
-	number,
-	boolean,
-	number
-) -> ()
-
-@native
-local function getJumpOpCompare(op: string, notFlag: boolean): number
-	if op == "CompareNe" then
-		return if notFlag then Opcodes.LOP_JUMPIFEQ else Opcodes.LOP_JUMPIFNOTEQ
-	elseif op == "CompareEq" then
-		return if notFlag then Opcodes.LOP_JUMPIFNOTEQ else Opcodes.LOP_JUMPIFEQ
-	elseif op == "CompareLt" or op == "CompareGt" then
-		return if notFlag then Opcodes.LOP_JUMPIFNOTLT else Opcodes.LOP_JUMPIFLT
-	elseif op == "CompareLe" or op == "CompareGe" then
-		return if notFlag then Opcodes.LOP_JUMPIFNOTLE else Opcodes.LOP_JUMPIFLE
+local function fastDbgAt(ctx: Ctx, offs: { number }, id: number)
+	if ctx.debugLevel >= 1 and id ~= 0 and offs[id] ~= nil then
+		fastDbgOff(ctx, offs[id])
 	end
-	return Opcodes.LOP_NOP
 end
-
-@native
+local function addConstSym(ctx: Ctx, symId: number): (number, number)
+	local strRef, h = ctx.symbolStrRefs[symId], ctx.symbolHashes[symId]
+	if strRef == nil or h == nil then
+		local name = cSym[symId]
+		strRef = strRef or cBc:addStringTableEntry(name)
+		h = h or BytecodeBuilder.getStringHash(name)
+		ctx.symbolStrRefs[symId], ctx.symbolHashes[symId] = strRef, h
+	end
+	return cBc:addConstantStringRef(strRef), h
+end
+local function tryEmitImport(_ctx: Ctx, target: number, id0: number, id1: number?, id2: number?): boolean
+	if id0 < 1024 and (id1 == nil or id1 < 1024) and (id2 == nil or id2 < 1024) then
+		local iid = BytecodeBuilder.getImportId(id0, id1, id2)
+		local cid = cBc:addImport(iid)
+		if cid >= 0 and cid < 32768 then
+			bcbEmitAD(cBc, OP.LOP_GETIMPORT, target, cid)
+			bcbEmitAux(cBc, iid)
+			return true
+		end
+	end
+	return false
+end
+local function hintTempType(ctx: Ctx, id: number, reg: number, expTy: number, instLen: number)
+	local ty = cExprT[id]
+	if ty ~= nil and ty ~= expTy then
+		D.hintTemporaryExprRegType(ctx, id, reg, expTy, instLen)
+	end
+end
 local function encodeHashSize(hashSize: number): number
 	if hashSize == 0 then
 		return 0
 	end
-	local hashSizeLog2 = 0
-	while bit32.lshift(1, hashSizeLog2) < hashSize do
-		hashSizeLog2 += 1
+	local log2 = 0
+	while bit32.lshift(1, log2) < hashSize do
+		log2 += 1
 	end
-	return hashSizeLog2 + 1
+	return log2 + 1
 end
-
-local function escapePercent(s: string): string
-	if string.find(s, "%", 1, true) then
-		return (string.gsub(s, "%%", "%%%%"))
-	end
-	return s
-end
-
-@native
-local function moveCallResults(ctx: CompilerCtx, target: number, regs: number, targetCount: number)
-	local bytecode = ctx.bytecode
-	for i = 0, targetCount - 1 do
-		bytecode:emitABC(Opcodes.LOP_MOVE, target + i, regs + i, 0)
+local function finishCall(target: number, regs: number, cnt: number, isTop: boolean)
+	if not isTop then
+		for i = 0, cnt - 1 do
+			bcbEmitABC(cBc, OP.LOP_MOVE, target + i, regs + i, 0)
+		end
 	end
 end
 
-@native
-local function tryIndexConstantTable(ctx: CompilerCtx, exprId: number): number
-	local expr = ctx.nodes[exprId]
-	local tableLocalId = CompilerFolding.unwrapExprOfType(ctx.arena, expr.expr, K.AstExprLocal)
-	if tableLocalId == 0 then
+local compileExpr: (Ctx, number, number, boolean?) -> ()
+local compileExprAutoTemp: (Ctx, number, number, number?) -> number
+local compileExprAuto: (Ctx, number) -> number
+local compileExprTempMultRet: (Ctx, number, number) -> boolean
+local compileExprTempTop: (Ctx, number, number) -> ()
+local compileExprVarargs: (Ctx, number, number, number, boolean?) -> ()
+local compileExprCall: (Ctx, number, number, number, boolean?, boolean?) -> ()
+local compileExprFunction: (Ctx, number, number, number?) -> ()
+local compileExprTable: (Ctx, number, number, boolean, number) -> ()
+local compileLValueIndexUnboxed: (Ctx, number, number) -> (number, number, number, any, number, number)
+local compileLValueUnboxed: (Ctx, number) -> (number, number, number, any, number, number)
+local compileLValueUseUnboxed: (Ctx, number, number, number, any, number, number, number, boolean, number) -> ()
+
+local function tryIndexConstantTable(ctx: Ctx, exprId: number): number
+	local expr = cNodes[exprId]
+	local tblLocId = CompilerFolding.unwrapExprOfType(ctx.arena, expr.expr, K_Loc)
+	if tblLocId == 0 then
 		return 0
 	end
-	local localId = ctx.nodes[tableLocalId]["local"]
-	if ctx.vars.owner[localId] == nil or ctx.vars.written[localId] then
+	local lid, vars = cNodes[tblLocId]["local"], ctx.vars
+	local initId = vars.init[lid]
+	if vars.owner[lid] == nil or vars.written[lid] or initId == 0 or ctx.tableConstants[lid] ~= 1 then
 		return 0
 	end
-	local initId = ctx.vars.init[localId]
-	if initId == 0 then
+	local tblId = CompilerFolding.unwrapExprOfType(ctx.arena, initId, K_Tbl)
+	if tblId == 0 or cNodes[tblId].items == 0 then
 		return 0
 	end
-	local tableKind = ctx.tableConstants[localId]
-	if tableKind ~= CompilerFolding.TableConstantKind.ConstantTable then
-		return 0
-	end
-	local tblId = CompilerFolding.unwrapExprOfType(ctx.arena, initId, K.AstExprTable)
-	if tblId == 0 then
-		return 0
-	end
-	local tblNode = ctx.nodes[tblId]
-	if tblNode.items == 0 then
-		return 0
-	end
-	local cache = ctx.constTableFieldCache
-	local fieldMap = cache[tblId]
-	if fieldMap == nil then
-		fieldMap = {}
-		local itemsFirst = ctx.listFirsts[tblNode.items]
-		local itemsCount = ctx.listCounts[tblNode.items]
-		local listValues = ctx.listValues
-		local constTypes = ctx.constTypes
-		local constVals = ctx.constVals
-		for i = 0, itemsCount - 1 do
-			local item = listValues[itemsFirst + i]
-			if item.kind == "Record" or item.kind == "General" then
-				local kt = constTypes[item.key]
-				if kt == nil or kt == ConstantType.Unknown then
-					if next(fieldMap) ~= nil then
-						table.clear(fieldMap)
-					end
-				elseif kt == ConstantType.String then
-					local ks = (constVals[item.key] :: string?) or ""
-					if #ks ~= 0 then
-						fieldMap[ks] = item.value
-					end
+	local fmap = ctx.constTableFieldCache[tblId]
+	if fmap == nil then
+		fmap = {}
+		local f, cnt = listSpan(cNodes[tblId].items)
+		for i = f, f + cnt - 1 do
+			local it = cLv[i]
+			if it.kind == "Record" or it.kind == "General" then
+				local kt = cCT[it.key]
+				if kt == nil or kt == CT_Unk then
+					table.clear(fmap)
+				elseif kt == CT.String and #((cCV[it.key] :: string?) or "") ~= 0 then
+					fmap[cCV[it.key] :: string] = it.value
 				end
 			end
 		end
-		cache[tblId] = fieldMap
+		ctx.constTableFieldCache[tblId] = fmap
 	end
-	local indexStr = ctx.symbols[expr.index]
-	return fieldMap[indexStr] or 0
+	return fmap[cSym[expr.index]] or 0
 end
-
-@native
-local function getFunctionExpr(ctx: CompilerCtx, nodeId: number): number
-	local k = ctx.kinds[nodeId]
-	if k == K.AstExprLocal then
-		local localId = ctx.nodes[nodeId]["local"]
-		if ctx.vars.owner[localId] == nil or ctx.vars.written[localId] then
-			return 0
-		end
-		local initId = ctx.vars.init[localId]
-		if initId == 0 then
-			return 0
-		end
-		return getFunctionExpr(ctx, initId)
-	elseif k == K.AstExprIndexName then
-		local node = ctx.nodes[nodeId]
-		if not ctx.flagDebugClasses or not node.privateAccess then
-			local valueId = tryIndexConstantTable(ctx, nodeId)
-			if valueId ~= 0 then
-				return getFunctionExpr(ctx, valueId)
-			end
-		end
-		return 0
-	elseif k == K.AstExprGroup or k == K.AstExprTypeAssertion or k == K.AstExprInstantiate then
-		return getFunctionExpr(ctx, ctx.nodes[nodeId].expr)
-	elseif k == K.AstExprFunction then
-		return nodeId
-	else
-		return 0
+local function getFunctionExpr(ctx: Ctx, id: number): number
+	local k = cKinds[id]
+	if k == K_Loc then
+		local lid, v = cNodes[id]["local"], ctx.vars
+		return if v.owner[lid] ~= nil
+				and not v.written[lid]
+				and v.init[lid] ~= 0
+			then getFunctionExpr(ctx, v.init[lid])
+			else 0
+	elseif k == K_IdxN then
+		local vid = if not ctx.flagDebugClasses or not cNodes[id].privateAccess
+			then tryIndexConstantTable(ctx, id)
+			else 0
+		return if vid ~= 0 then getFunctionExpr(ctx, vid) else 0
+	elseif k == K_Grp or k == K_TA or k == K_Inst then
+		return getFunctionExpr(ctx, cNodes[id].expr)
 	end
+	return if k == K_Fn then id else 0
 end
-
-@native
-local function isExprMultRet(ctx: CompilerCtx, nodeId: number): boolean
-	local k = ctx.kinds[nodeId]
-	if k ~= K.AstExprCall then
-		return k == K.AstExprVarargs
-	end
-	if ctx.optimizationLevel <= 1 then
+local function isExprMultRet(ctx: Ctx, id: number): boolean
+	local k = cKinds[id]
+	if k ~= K_Call then
+		return k == K_Var
+	elseif ctx.optimizationLevel <= 1 then
 		return true
-	end
-	if isConstant(ctx, nodeId) then
+	elseif isConstant(id) then
 		return false
 	end
-	if ctx.optimizationLevel >= 2 then
-		local bfid = ctx.builtins[nodeId]
-		if bfid and bfid ~= Builtins.LBF_NONE then
-			return CompilerBuiltins.getBuiltinInfo(bfid).results ~= 1
-		end
+	local bfid = ctx.builtins[id]
+	if bfid and bfid ~= 0 then
+		return CompilerBuiltins.getBuiltinInfo(bfid).results ~= 1
 	end
-	local funcId = getFunctionExpr(ctx, ctx.nodes[nodeId].func)
-	local fi = if funcId ~= 0 then ctx.functions[funcId] else nil
-	if fi and fi.returnsOne then
-		return false
-	end
-	return true
+	local fid = getFunctionExpr(ctx, cNodes[id].func)
+	return not (fid ~= 0 and ctx.functions[fid] and ctx.functions[fid].returnsOne)
 end
-
-@native
-local function compileCompareJump(ctx: CompilerCtx, exprId: number, not_: boolean?): number
-	local isNot = not_ == true
-	local oldTop = ctx.regTop
-	local expr = ctx.nodes[exprId]
-	local op = expr.op
-	local isEq = op == "CompareEq" or op == "CompareNe"
-	local leftId = expr.left
-	local rightId = expr.right
-
-	local operandIsConstant = isConstant(ctx, rightId)
-	if isEq and not operandIsConstant then
-		operandIsConstant = isConstant(ctx, leftId)
-		if operandIsConstant then
-			leftId, rightId = rightId, leftId
-		end
+local function compileCompareJump(ctx: Ctx, exprId: number, not_: boolean?): number
+	local isNot, oldTop, expr = not_ == true, ctx.regTop, cNodes[exprId]
+	local op, leftId, rightId = expr.op, expr.left, expr.right
+	local isEq, opConst = op == "CompareEq" or op == "CompareNe", isConstant(rightId)
+	if isEq and not opConst and isConstant(leftId) then
+		opConst, leftId, rightId = true, rightId, leftId
 	end
-
-	if operandIsConstant and isConstantVector(ctx, rightId) then
-		operandIsConstant = false
+	if opConst and (cCT[rightId] == CT.Vectorf or cCT[rightId] == CT.Vectord) then
+		opConst = false
 	end
-
 	local rl = compileExprAuto(ctx, leftId)
-
-	if isEq and operandIsConstant then
-		local ct = ctx.constTypes[rightId]
-		local opc = Opcodes.LOP_NOP
-		local cid = -1
-		local flip = if (op == "CompareEq") == isNot then 0x80000000 else 0
-
-		if ct == ConstantType.Nil then
-			opc = Opcodes.LOP_JUMPXEQKNIL
-			cid = 0
-		elseif ct == ConstantType.Boolean then
-			opc = Opcodes.LOP_JUMPXEQKB
-			cid = if ctx.constVals[rightId] then 1 else 0
-		elseif ct == ConstantType.Number then
-			opc = Opcodes.LOP_JUMPXEQKN
-			cid = getConstantIndex(ctx, rightId)
-		elseif ct == ConstantType.String then
-			opc = Opcodes.LOP_JUMPXEQKS
-			cid = getConstantIndex(ctx, rightId)
-		else
-			error("Unexpected constant type")
-		end
-
-		checkConstantNode(ctx, cid, exprId)
-
-		local bc = ctx.bytecode
-		local jumpLabel = bcbEmitLabel(bc)
-		bcbEmitAD(bc, opc, rl, 0)
-		bcbEmitAux(bc, bit32.bor(cid, flip))
+	if isEq and opConst then
+		local ct = cCT[rightId]
+		local opc = JUMPXEQK_OP[ct] or error("Unexpected constant type")
+		local cid = if ct == CT.Nil
+			then 0
+			elseif ct == CT.Boolean then (if cCV[rightId] then 1 else 0)
+			else getConstantIndex(ctx, rightId)
+		checkConst(ctx, cid, exprId)
+		local jl = emitJump(opc, rl)
+		bcbEmitAux(cBc, bit32.bor(cid, if (op == "CompareEq") == isNot then 0x80000000 else 0))
 		ctx.regTop = oldTop
-		return jumpLabel
-	else
-		local opc = getJumpOpCompare(op, isNot)
-		local rr = compileExprAuto(ctx, rightId)
-		local bc = ctx.bytecode
-		local jumpLabel = bcbEmitLabel(bc)
-		if op == "CompareGt" or op == "CompareGe" then
-			bcbEmitAD(bc, opc, rr, 0)
-			bcbEmitAux(bc, rl)
-		else
-			bcbEmitAD(bc, opc, rl, 0)
-			bcbEmitAux(bc, rr)
-		end
-		ctx.regTop = oldTop
-		return jumpLabel
+		return jl
 	end
+	local rr, swap = compileExprAuto(ctx, rightId), op == "CompareGt" or op == "CompareGe"
+	local jl = emitJump((if isNot then JUMP_CMP_NEG else JUMP_CMP_POS)[op] or OP.LOP_NOP, if swap then rr else rl)
+	bcbEmitAux(cBc, if swap then rl else rr)
+	ctx.regTop = oldTop
+	return jl
 end
-
-@native
-local function compileConditionValue(
-	ctx: CompilerCtx,
-	nodeId: number,
-	target: number?,
-	skipJump: { number },
-	onlyTruth: boolean
-)
-	local ct = ctx.constTypes[nodeId]
-	if ct ~= nil and ct ~= ConstantType.Unknown then
-		if CompilerFolding.isTruthfulVal(ct, ctx.constVals[nodeId]) == onlyTruth then
+local function compileConditionValue(ctx: Ctx, id: number, target: number?, skipJump: { number }, onlyTruth: boolean)
+	local ct = cCT[id]
+	if ct ~= nil and ct ~= CT_Unk then
+		if CompilerFolding.isTruthfulVal(ct, cCV[id]) == onlyTruth then
 			if target ~= nil then
-				compileExprTemp(ctx, nodeId, target)
+				compileExpr(ctx, id, target, true)
 			end
-			local bc = ctx.bytecode
-			skipJump[#skipJump + 1] = bcbEmitLabel(bc)
-			bcbEmitAD(bc, Opcodes.LOP_JUMP, 0, 0)
+			skipJump[#skipJump + 1] = emitJump(OP.LOP_JUMP, 0)
 		end
 		return
 	end
-
-	local node = ctx.nodes[nodeId]
-	local k = ctx.kinds[nodeId]
-	if k == K.AstExprBinary then
+	local node, k = cNodes[id], cKinds[id]
+	if k == K_Bin then
 		local op = node.op
 		if op == "And" or op == "Or" then
 			if onlyTruth == (op == "And") then
-				local elseJump = acquireJumpList(ctx)
-				compileConditionValue(ctx, node.left, nil, elseJump, not onlyTruth)
+				local ej = D.popPool(ctx.jumpListPool)
+				compileConditionValue(ctx, node.left, nil, ej, not onlyTruth)
 				compileConditionValue(ctx, node.right, target, skipJump, onlyTruth)
-				local elseLabel = ctx.bytecode:emitLabel()
-				patchJumps(ctx, nodeId, elseJump, elseLabel)
-				releaseJumpList(ctx, elseJump)
+				D.patchJumps(ctx, id, ej, bcbEmitLabel(cBc))
+				D.pushPool(ctx.jumpListPool, ej)
 			else
 				compileConditionValue(ctx, node.left, target, skipJump, onlyTruth)
 				compileConditionValue(ctx, node.right, target, skipJump, onlyTruth)
 			end
 			return
-		elseif
-			op == "CompareNe"
-			or op == "CompareEq"
-			or op == "CompareLt"
-			or op == "CompareLe"
-			or op == "CompareGt"
-			or op == "CompareGe"
-		then
+		elseif JUMP_CMP_POS[op] ~= nil then
 			if target ~= nil then
-				ctx.bytecode:emitABC(Opcodes.LOP_LOADB, target, if onlyTruth then 1 else 0, 0)
+				bcbEmitABC(cBc, OP.LOP_LOADB, target, if onlyTruth then 1 else 0, 0)
 			end
-			skipJump[#skipJump + 1] = compileCompareJump(ctx, nodeId, not onlyTruth)
+			skipJump[#skipJump + 1] = compileCompareJump(ctx, id, not onlyTruth)
 			return
 		end
-	elseif k == K.AstExprUnary then
-		if target == nil and node.op == "Not" then
-			compileConditionValue(ctx, node.expr, target, skipJump, not onlyTruth)
-			return
-		end
-	elseif k == K.AstExprGroup then
-		compileConditionValue(ctx, node.expr, target, skipJump, onlyTruth)
+	elseif (k == K.AstExprUnary and target == nil and node.op == "Not") or k == K_Grp then
+		compileConditionValue(ctx, node.expr, target, skipJump, if k == K_Grp then onlyTruth else not onlyTruth)
 		return
 	end
-
-	local oldTop = ctx.regTop
-	local reg: number
+	local oldTop, reg = ctx.regTop, target or 0
 	if target ~= nil then
-		reg = target
-		compileExprTemp(ctx, nodeId, reg)
+		compileExpr(ctx, id, reg, true)
 	else
-		reg = compileExprAuto(ctx, nodeId)
+		reg = compileExprAuto(ctx, id)
 	end
-	skipJump[#skipJump + 1] = ctx.bytecode:emitLabel()
-	ctx.bytecode:emitAD(if onlyTruth then Opcodes.LOP_JUMPIF else Opcodes.LOP_JUMPIFNOT, reg, 0)
+	skipJump[#skipJump + 1] = emitJump(if onlyTruth then OP.LOP_JUMPIF else OP.LOP_JUMPIFNOT, reg)
 	ctx.regTop = oldTop
 end
-
-@native
-local function isConditionFast(ctx: CompilerCtx, nodeId: number): boolean
-	local ct = ctx.constTypes[nodeId]
-	if ct ~= nil and ct ~= ConstantType.Unknown then
+local function isConditionFast(id: number): boolean
+	if isConstant(id) then
 		return true
 	end
-	local k = ctx.kinds[nodeId]
-	if k == K.AstExprBinary then
-		local op = ctx.nodes[nodeId].op
-		return op == "And"
-			or op == "Or"
-			or op == "CompareNe"
-			or op == "CompareEq"
-			or op == "CompareLt"
-			or op == "CompareLe"
-			or op == "CompareGt"
-			or op == "CompareGe"
-	elseif k == K.AstExprGroup then
-		return isConditionFast(ctx, ctx.nodes[nodeId].expr)
+	local k = cKinds[id]
+	if k == K_Bin then
+		local op = cNodes[id].op
+		return op == "And" or op == "Or" or JUMP_CMP_POS[op] ~= nil
 	end
-	return false
+	return k == K_Grp and isConditionFast(cNodes[id].expr)
 end
-
-@native
-local function compileExprAndOr(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean)
-	local expr = ctx.nodes[exprId]
-	local and_ = expr.op == "And"
-	local oldTop = ctx.regTop
-
-	local clt = ctx.constTypes[expr.left]
-	if clt ~= nil and clt ~= ConstantType.Unknown then
-		compileExpr(
-			ctx,
-			if and_ == CompilerFolding.isTruthfulVal(clt, ctx.constVals[expr.left]) then expr.right else expr.left,
-			target,
-			targetTemp
-		)
-		ctx.regTop = oldTop
-		return
-	end
-
-	if not isConditionFast(ctx, expr.left) then
-		local reg = fastExprLocalReg(ctx, expr.right)
-		if reg >= 0 then
-			local lr = compileExprAuto(ctx, expr.left)
-			ctx.bytecode:emitABC(if and_ then Opcodes.LOP_AND else Opcodes.LOP_OR, target, lr, reg)
-			ctx.regTop = oldTop
-			return
-		end
-
-		local cid = getConstantIndex(ctx, expr.right)
-		if cid >= 0 and cid <= 255 then
-			local lr = compileExprAuto(ctx, expr.left)
-			ctx.bytecode:emitABC(if and_ then Opcodes.LOP_ANDK else Opcodes.LOP_ORK, target, lr, cid)
-			ctx.regTop = oldTop
-			return
-		end
-	end
-
-	local reg = if targetTemp then target else allocReg(ctx, exprId, 1)
-	local skipJump = acquireJumpList(ctx)
-	compileConditionValue(ctx, expr.left, reg, skipJump, not and_)
-	compileExprTemp(ctx, expr.right, reg)
-	local moveLabel = ctx.bytecode:emitLabel()
-	patchJumps(ctx, exprId, skipJump, moveLabel)
-	releaseJumpList(ctx, skipJump)
-	if target ~= reg then
-		ctx.bytecode:emitABC(Opcodes.LOP_MOVE, target, reg, 0)
-	end
-	ctx.regTop = oldTop
-end
-
-@native
-local function compileExprUnary(ctx: CompilerCtx, exprId: number, target: number)
-	local oldTop = ctx.regTop
-	local expr = ctx.nodes[exprId]
-	local re = compileExprAuto(ctx, expr.expr)
-	ctx.bytecode:emitABC(UNARY_OPS[expr.op], target, re, 0)
-	ctx.regTop = oldTop
-end
-
-@native
-local function unrollConcats(ctx: CompilerCtx, args: { number })
-	local nodes = ctx.nodes
-	local kinds = ctx.kinds
+local function unrollConcats(_ctx: Ctx, args: { number })
 	while true do
 		local n = #args
-		local backId = args[n]
-		if kinds[backId] ~= K.AstExprBinary then
+		local back = args[n]
+		if cKinds[back] ~= K_Bin or cNodes[back].op ~= "Concat" then
 			break
 		end
-		local be = nodes[backId]
-		if be.op ~= "Concat" then
-			break
-		end
-		args[n] = be.left
-		args[n + 1] = be.right
+		args[n], args[n + 1] = cNodes[back].left, cNodes[back].right
 	end
 end
-
-@native
-local function compileExprBinary(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean)
-	local oldTop = ctx.regTop
-	local expr = ctx.nodes[exprId]
-	local op = expr.op
-	local arithKOp = BINARY_ARITHK_OPS[op]
-	if arithKOp ~= nil then
-		local bc = ctx.bytecode
-		local rc = getConstantNumber(ctx, expr.right)
+local function compileExprBinary(ctx: Ctx, eid: number, target: number, tt: boolean)
+	local oldTop, expr = ctx.regTop, cNodes[eid]
+	local op, arithK = expr.op, BIN_ARITHK[expr.op]
+	if arithK ~= nil then
+		local rc = getConstNum(ctx, expr.right)
 		if rc >= 0 and rc <= 255 then
 			local rl = compileExprAuto(ctx, expr.left)
-			bcbEmitABC(bc, arithKOp, target, rl, rc)
-			hintTemporaryExprRegType(ctx, expr.left, rl, TY_NUMBER, 1)
+			bcbEmitABC(cBc, arithK, target, rl, rc)
+			hintTempType(ctx, expr.left, rl, TY_NUM, 1)
 		else
-			if op == "Sub" or op == "Div" then
-				local lc = getConstantNumber(ctx, expr.left)
-				if lc >= 0 and lc <= 255 then
-					local rr = compileExprAuto(ctx, expr.right)
-					bcbEmitABC(bc, if op == "Sub" then LOP_SUBRK else LOP_DIVRK, target, lc, rr)
-					hintTemporaryExprRegType(ctx, expr.right, rr, TY_NUMBER, 1)
-					ctx.regTop = oldTop
-					return
-				end
-			elseif ctx.optimizationLevel >= 2 and (op == "Add" or op == "Mul") then
-				local ty = ctx.exprTypes[exprId]
-				if ty == TY_NUMBER or (ty == TY_VECTOR and op == "Mul") then
-					local lc = getConstantNumber(ctx, expr.left)
-					if lc >= 0 and lc <= 255 then
-						local rr = compileExprAuto(ctx, expr.right)
-						bcbEmitABC(bc, arithKOp, target, rr, lc)
-						hintTemporaryExprRegType(ctx, expr.right, rr, TY_NUMBER, 1)
-						ctx.regTop = oldTop
-						return
-					end
-				end
+			local ty, isSD = cExprT[eid], op == "Sub" or op == "Div"
+			local isComm = ctx.optimizationLevel >= 2
+				and (op == "Add" or op == "Mul")
+				and (ty == TY_NUM or (ty == TY_VEC and op == "Mul"))
+			local lc = if isSD or isComm then getConstNum(ctx, expr.left) else -1
+			if lc >= 0 and lc <= 255 then
+				local rr = compileExprAuto(ctx, expr.right)
+				local kop = if isSD then (if op == "Sub" then OP.LOP_SUBRK else OP.LOP_DIVRK) else arithK
+				bcbEmitABC(cBc, kop, target, if isSD then lc else rr, if isSD then rr else lc)
+				hintTempType(ctx, expr.right, rr, TY_NUM, 1)
+			else
+				local rl, rr = compileExprAuto(ctx, expr.left), compileExprAuto(ctx, expr.right)
+				bcbEmitABC(cBc, BIN_ARITH[op], target, rl, rr)
+				hintTempType(ctx, expr.left, rl, TY_NUM, 1)
+				hintTempType(ctx, expr.right, rr, TY_NUM, 1)
 			end
-
-			local rl = compileExprAuto(ctx, expr.left)
-			local rr = compileExprAuto(ctx, expr.right)
-			bcbEmitABC(bc, BINARY_ARITH_OPS[op], target, rl, rr)
-			hintTemporaryExprRegType(ctx, expr.left, rl, TY_NUMBER, 1)
-			hintTemporaryExprRegType(ctx, expr.right, rr, TY_NUMBER, 1)
 		end
 	elseif op == "Concat" then
-		local args = acquireConcatList(ctx)
-		args[1] = expr.left
-		args[2] = expr.right
+		local args = D.popPool(ctx.concatPool)
+		args[1], args[2] = expr.left, expr.right
 		unrollConcats(ctx, args)
 		local argc = #args
-		local regs = allocReg(ctx, exprId, argc)
+		local regs = allocReg(ctx, eid, argc)
 		for i = 1, argc do
 			compileExprTempTop(ctx, args[i], regs + i - 1)
 		end
-		releaseConcatList(ctx, args)
-		bcbEmitABC(ctx.bytecode, LOP_CONCAT, target, regs, regs + argc - 1)
-	elseif
-		op == "CompareNe"
-		or op == "CompareEq"
-		or op == "CompareLt"
-		or op == "CompareLe"
-		or op == "CompareGt"
-		or op == "CompareGe"
-	then
-		local bc = ctx.bytecode
-		local jumpLabel = compileCompareJump(ctx, exprId, false)
-		bcbEmitABC(bc, LOP_LOADB, target, 0, 1)
-		local thenLabel = bc.insnCount
-		bcbEmitABC(bc, LOP_LOADB, target, 1, 0)
-		patchJump(ctx, exprId, jumpLabel, thenLabel)
+		D.pushPool(ctx.concatPool, args)
+		bcbEmitABC(cBc, OP.LOP_CONCAT, target, regs, regs + argc - 1)
+	elseif JUMP_CMP_POS[op] ~= nil then
+		local jl = compileCompareJump(ctx, eid, false)
+		bcbEmitABC(cBc, OP.LOP_LOADB, target, 0, 1)
+		local tl = cBc.insnCount
+		bcbEmitABC(cBc, OP.LOP_LOADB, target, 1, 0)
+		patchJump(ctx, eid, jl, tl)
 	elseif op == "And" or op == "Or" then
-		compileExprAndOr(ctx, exprId, target, targetTemp)
+		local and_, clt = op == "And", cCT[expr.left]
+		if clt ~= nil and clt ~= CT_Unk then
+			local branch = if and_ == CompilerFolding.isTruthfulVal(clt, cCV[expr.left]) then expr.right else expr.left
+			compileExpr(ctx, branch, target, tt)
+		elseif not isConditionFast(expr.left) and fastLocReg(ctx, expr.right) >= 0 then
+			local lop = if and_ then OP.LOP_AND else OP.LOP_OR
+			bcbEmitABC(cBc, lop, target, compileExprAuto(ctx, expr.left), fastLocReg(ctx, expr.right))
+		else
+			local cid = if not isConditionFast(expr.left) then getConstantIndex(ctx, expr.right) else -1
+			if cid >= 0 and cid <= 255 then
+				bcbEmitABC(cBc, if and_ then OP.LOP_ANDK else OP.LOP_ORK, target, compileExprAuto(ctx, expr.left), cid)
+			else
+				local reg, sj = if tt then target else allocReg(ctx, eid, 1), D.popPool(ctx.jumpListPool)
+				compileConditionValue(ctx, expr.left, reg, sj, not and_)
+				compileExpr(ctx, expr.right, reg, true)
+				D.patchJumps(ctx, eid, sj, bcbEmitLabel(cBc))
+				D.pushPool(ctx.jumpListPool, sj)
+				if target ~= reg then
+					bcbEmitABC(cBc, OP.LOP_MOVE, target, reg, 0)
+				end
+			end
+		end
 	else
 		error("Unexpected binary operation")
 	end
 	ctx.regTop = oldTop
 end
-
-local function compileExprIfElseAndOr(ctx: CompilerCtx, and_: boolean, creg: number, otherId: number, target: number)
-	local cid = getConstantIndex(ctx, otherId)
-	if cid >= 0 and cid <= 255 then
-		ctx.bytecode:emitABC(if and_ then Opcodes.LOP_ANDK else Opcodes.LOP_ORK, target, creg, cid)
-	else
-		local oldTop = ctx.regTop
-		local oreg = compileExprAuto(ctx, otherId)
-		ctx.bytecode:emitABC(if and_ then Opcodes.LOP_AND else Opcodes.LOP_OR, target, creg, oreg)
-		ctx.regTop = oldTop
-	end
-end
-
-local function compileExprIfElseLocal(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean)
-	local expr = ctx.nodes[exprId]
-	local skipElse = isConstantTrue(ctx, expr.condition)
-	local oldLocals = #ctx.localStack
-	local elseJump = 0
-
-	do
-		local oldTop = ctx.regTop
-		local reg = allocReg(ctx, exprId, 1)
-		local allocpc = ctx.bytecode.insnCount
-
-		compileExprTemp(ctx, expr.condition, reg)
-		pushLocal(ctx, expr.conditionLocal, reg, allocpc)
-
-		if not skipElse then
-			elseJump = ctx.bytecode:emitLabel()
-			ctx.bytecode:emitAD(Opcodes.LOP_JUMPIFNOT, reg, 0)
-		end
-
-		compileExpr(ctx, expr.trueExpr, target, targetTemp)
-
-		closeLocals(ctx, oldLocals)
-		popLocals(ctx, oldLocals)
-		ctx.regTop = oldTop
-	end
-
-	if skipElse then
-		return
-	end
-
-	local thenLabel = ctx.bytecode:emitLabel()
-	ctx.bytecode:emitAD(Opcodes.LOP_JUMP, 0, 0)
-
-	local elseLabel = ctx.bytecode:emitLabel()
-	compileExpr(ctx, expr.falseExpr, target, targetTemp)
-	local endLabel = ctx.bytecode:emitLabel()
-
-	patchJump(ctx, exprId, elseJump, elseLabel)
-	patchJump(ctx, exprId, thenLabel, endLabel)
-end
-
-local function compileExprIfElse(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean)
-	local expr = ctx.nodes[exprId]
+local function compileExprIfElse(ctx: Ctx, eid: number, target: number, tt: boolean)
+	local expr = cNodes[eid]
 	if ctx.flagExpIfLocal and expr.conditionLocal and expr.conditionLocal ~= 0 then
-		compileExprIfElseLocal(ctx, exprId, target, targetTemp)
+		local skipE, oldL, oldTop =
+			CompilerFolding.isConstantTrue(cCT, cCV, expr.condition), #ctx.localStack, ctx.regTop
+		local reg, apc = allocReg(ctx, eid, 1), cBc.insnCount
+		compileExpr(ctx, expr.condition, reg, true)
+		D.pushLocal(ctx, expr.conditionLocal, reg, apc)
+		local ej = if skipE then 0 else emitJump(OP.LOP_JUMPIFNOT, reg)
+		compileExpr(ctx, expr.trueExpr, target, tt)
+		D.closeLocals(ctx, oldL)
+		D.popLocals(ctx, oldL)
+		ctx.regTop = oldTop
+		if not skipE then
+			local tl, el = emitJump(OP.LOP_JUMP, 0), bcbEmitLabel(cBc)
+			compileExpr(ctx, expr.falseExpr, target, tt)
+			patchJump(ctx, eid, ej, el)
+			patchJump(ctx, eid, tl, bcbEmitLabel(cBc))
+		end
+		return
+	elseif isConstant(expr.condition) then
+		local br = if CompilerFolding.isConstantTrue(cCT, cCV, expr.condition) then expr.trueExpr else expr.falseExpr
+		compileExpr(ctx, br, target, tt)
 		return
 	end
-
-	if isConstant(ctx, expr.condition) then
-		if isConstantTrue(ctx, expr.condition) then
-			compileExpr(ctx, expr.trueExpr, target, targetTemp)
-		else
-			compileExpr(ctx, expr.falseExpr, target, targetTemp)
-		end
-	else
-		local creg = fastExprLocalReg(ctx, expr.condition)
-		if creg >= 0 then
-			if
-				creg == fastExprLocalReg(ctx, expr.trueExpr)
-				and (fastExprLocalReg(ctx, expr.falseExpr) >= 0 or isConstant(ctx, expr.falseExpr))
-			then
-				compileExprIfElseAndOr(ctx, false, creg, expr.falseExpr, target)
-				return
-			elseif
-				creg == fastExprLocalReg(ctx, expr.falseExpr)
-				and (fastExprLocalReg(ctx, expr.trueExpr) >= 0 or isConstant(ctx, expr.trueExpr))
-			then
-				compileExprIfElseAndOr(ctx, true, creg, expr.trueExpr, target)
-				return
+	local creg = fastLocReg(ctx, expr.condition)
+	if creg >= 0 then
+		local isOr = creg == fastLocReg(ctx, expr.trueExpr)
+		local other = if isOr then expr.falseExpr else expr.trueExpr
+		if (isOr or creg == fastLocReg(ctx, expr.falseExpr)) and (fastLocReg(ctx, other) >= 0 or isConstant(other)) then
+			local cid = getConstantIndex(ctx, other)
+			if cid >= 0 and cid <= 255 then
+				bcbEmitABC(cBc, if isOr then OP.LOP_ORK else OP.LOP_ANDK, target, creg, cid)
+			else
+				local oldTop = ctx.regTop
+				bcbEmitABC(cBc, if isOr then OP.LOP_OR else OP.LOP_AND, target, creg, compileExprAuto(ctx, other))
+				ctx.regTop = oldTop
 			end
+			return
 		end
-
-		local elseJump = acquireJumpList(ctx)
-		compileConditionValue(ctx, expr.condition, nil, elseJump, false)
-		compileExpr(ctx, expr.trueExpr, target, targetTemp)
-
-		local thenLabel = ctx.bytecode:emitLabel()
-		ctx.bytecode:emitAD(Opcodes.LOP_JUMP, 0, 0)
-
-		local elseLabel = ctx.bytecode:emitLabel()
-		compileExpr(ctx, expr.falseExpr, target, targetTemp)
-		local endLabel = ctx.bytecode:emitLabel()
-
-		patchJumps(ctx, exprId, elseJump, elseLabel)
-		releaseJumpList(ctx, elseJump)
-		patchJump(ctx, exprId, thenLabel, endLabel)
 	end
+	local ej = D.popPool(ctx.jumpListPool)
+	compileConditionValue(ctx, expr.condition, nil, ej, false)
+	compileExpr(ctx, expr.trueExpr, target, tt)
+	local tl, el = emitJump(OP.LOP_JUMP, 0), bcbEmitLabel(cBc)
+	compileExpr(ctx, expr.falseExpr, target, tt)
+	D.patchJumps(ctx, eid, ej, el)
+	D.pushPool(ctx.jumpListPool, ej)
+	patchJump(ctx, eid, tl, bcbEmitLabel(cBc))
 end
-
-local function compileExprInterpString(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean)
-	local expr = ctx.nodes[exprId]
-	local strFirst = if expr.strings ~= 0 then ctx.listFirsts[expr.strings] else 0
-	local strCount = if expr.strings ~= 0 then ctx.listCounts[expr.strings] else 0
-	local expFirst = if expr.expressions ~= 0 then ctx.listFirsts[expr.expressions] else 0
-	local expCount = if expr.expressions ~= 0 then ctx.listCounts[expr.expressions] else 0
-	local listValues = ctx.listValues
-	local constTypes = ctx.constTypes
-	local constVals = ctx.constVals
-
-	local skippedSubExpr = 0
-	for i = 0, expCount - 1 do
-		if constTypes[listValues[expFirst + i]] == ConstantType.String then
-			skippedSubExpr += 1
-		end
-	end
-
-	local parts = table.create(strCount + expCount)
-	local p = 0
-	for idx = 0, strCount - 1 do
+local function escapePercent(s: string): string
+	return if string.find(s, "%", 1, true) then (string.gsub(s, "%%", "%%%%")) else s
+end
+local function compileExprInterpString(ctx: Ctx, eid: number, target: number, tt: boolean)
+	local expr = cNodes[eid]
+	local sf, sc = listSpan(expr.strings)
+	local ef, ec = listSpan(expr.expressions)
+	local skippedSub, parts, p = 0, table.create(sc + ec), 0
+	for i = 0, sc - 1 do
 		p += 1
-		parts[p] = escapePercent(listValues[strFirst + idx])
-		if idx < expCount then
-			local subId = listValues[expFirst + idx]
+		parts[p] = escapePercent(cLv[sf + i])
+		if i < ec then
+			local sub = cLv[ef + i]
 			p += 1
-			if constTypes[subId] == ConstantType.String then
-				parts[p] = escapePercent((constVals[subId] :: string?) or "")
+			if cCT[sub] == CT.String then
+				skippedSub, parts[p] = skippedSub + 1, escapePercent((cCV[sub] :: string?) or "")
 			else
 				parts[p] = "%*"
 			end
 		end
 	end
-
-	local formatString = table.concat(parts)
-	local formatStringIndex = bcbAddConstStr(ctx.bytecode, formatString)
-	checkConstantNode(ctx, formatStringIndex, exprId)
-
-	local oldTop = ctx.regTop
-	local regCount = 2 + expCount - skippedSubExpr
-	local targetTop = targetTemp and target == ctx.regTop - 1
-	local baseReg = if targetTop then allocReg(ctx, exprId, regCount - 1) - 1 else allocReg(ctx, exprId, regCount)
-
-	emitLoadK(ctx, baseReg, formatStringIndex)
-
-	local skipped = 0
-	for idx = 0, expCount - 1 do
-		local subExprId = listValues[expFirst + idx]
-		if constTypes[subExprId] ~= ConstantType.String then
-			compileExprTempTop(ctx, subExprId, baseReg + 2 + idx - skipped)
+	local fmtCid = bcbAddConstStr(cBc, table.concat(parts))
+	checkConst(ctx, fmtCid, eid)
+	local oldTop, regCnt = ctx.regTop, 2 + ec - skippedSub
+	local base = if tt and target == oldTop - 1 then allocReg(ctx, eid, regCnt - 1) - 1 else allocReg(ctx, eid, regCnt)
+	emitLoadK(ctx, base, fmtCid)
+	local sk = 0
+	for i = 0, ec - 1 do
+		local sub = cLv[ef + i]
+		if cCT[sub] ~= CT.String then
+			compileExprTempTop(ctx, sub, base + 2 + i - sk)
 		else
-			skipped += 1
+			sk += 1
 		end
 	end
-
-	local bc = ctx.bytecode
-	local formatMethodIndex = bcbAddConstStr(bc, "format")
-	checkConstantNode(ctx, formatMethodIndex, exprId)
-
-	bcbEmitABC(bc, Opcodes.LOP_NAMECALL, baseReg, baseReg, FORMAT_HASH)
-	bcbEmitAux(bc, formatMethodIndex)
-	bcbEmitABC(bc, Opcodes.LOP_CALL, baseReg, expCount + 2 - skippedSubExpr, 2)
-	if target ~= baseReg then
-		bcbEmitABC(bc, Opcodes.LOP_MOVE, target, baseReg, 0)
+	local fmCid = bcbAddConstStr(cBc, "format")
+	checkConst(ctx, fmCid, eid)
+	emitABCAux(OP.LOP_NAMECALL, base, base, FORMAT_HASH, fmCid)
+	bcbEmitABC(cBc, OP.LOP_CALL, base, regCnt, 2)
+	if target ~= base then
+		bcbEmitABC(cBc, OP.LOP_MOVE, target, base, 0)
 	end
 	ctx.regTop = oldTop
 end
 
-local function countTableShape(
-	ctx: CompilerCtx,
-	itemsFirst: number,
-	itemCount: number
-): (number, number, number, number)
-	local arraySize = 0
-	local hashSize = 0
-	local recordSize = 0
-	local indexSize = 0
-	local listValues = ctx.listValues
-
+function compileExprTable(ctx: Ctx, eid: number, target: number, tt: boolean, constructReg: number)
+	local itemsF, itemCount = listSpan(cNodes[eid].items)
+	if itemCount == 0 then
+		local shape = ctx.tableShapes[eid] or EMPTY_SHAPE
+		remark(ctx, "allocation: table hash %d", shape.hashSize)
+		emitABCAux(OP.LOP_NEWTABLE, target, encodeHashSize(shape.hashSize), 0, shape.arraySize)
+		return
+	end
+	local aSz, hSz, rSz, iSz = 0, 0, 0, 0
 	for i = 0, itemCount - 1 do
-		local item = listValues[itemsFirst + i]
-		if item.kind == "List" then
-			arraySize += 1
+		local kind = cLv[itemsF + i].kind
+		if kind == "List" then
+			aSz += 1
 		else
-			hashSize += 1
-			if item.kind == "Record" then
-				recordSize += 1
-			end
+			hSz, rSz = hSz + 1, rSz + (if kind == "Record" then 1 else 0)
 		end
 	end
-
-	if arraySize == 0 and hashSize > 0 then
-		local constTypes = ctx.constTypes
-		local constVals = ctx.constVals
+	if aSz == 0 and hSz > 0 then
 		for i = 0, itemCount - 1 do
-			local item = listValues[itemsFirst + i]
-			if constTypes[item.key] == ConstantType.Number and constVals[item.key] == indexSize + 1 then
-				indexSize += 1
+			local key = cLv[itemsF + i].key
+			iSz += if cCT[key] == CT.Number and cCV[key] == iSz + 1 then 1 else 0
+		end
+		hSz, iSz = if hSz == rSz + iSz then rSz else hSz, if hSz == rSz + iSz then iSz else 0
+	end
+	local encH, oldTop, lastKV: any, hasLKV = encodeHashSize(hSz), ctx.regTop, nil, false
+	local reg = if tt then target else allocReg(ctx, eid, 1)
+	if aSz == 0 and iSz == 0 and hSz == rSz and rSz >= 1 and rSz <= 32 then
+		local kv, order, shape = D.popPool(ctx.keyValMapPool), ctx.scratchKeyValOrder, ctx.scratchTableShape
+		table.clear(order)
+		for i = 0, itemCount - 1 do
+			local it = cLv[itemsF + i]
+			local kcid = bcbAddConstStr(cBc, cNodes[it.key].value)
+			checkConst(ctx, kcid, it.key)
+			local vcid = getConstantIndex(ctx, it.value)
+			if kv[kcid] ~= -1 then
+				if kv[kcid] == nil then
+					order[#order + 1] = kcid
+				end
+				kv[kcid] = vcid
 			end
 		end
-		if hashSize == recordSize + indexSize then
-			hashSize = recordSize
+		local sLen, sHasC = #order, false
+		for i = 1, sLen do
+			local kcid = order[i]
+			local vcid = kv[kcid]
+			shape.keys[i], shape.constants[i], sHasC = kcid, vcid, sHasC or vcid >= 0
+		end
+		table.clear(order)
+		shape.length, shape.hasConstants = sLen, sHasC
+		local tid = cBc:addConstantTable(shape)
+		checkConst(ctx, tid, eid)
+		remark(ctx, "allocation: table template %d", hSz)
+		lastKV, hasLKV = kv, sLen > 0
+		if ctx.flagDebugClasses and constructReg ~= kInvalidReg then
+			emitABCAux(OP.LOP_CONSTRUCT, reg, constructReg, 0, cBc:addConstructSlot(tid))
+		elseif tid < 32768 then
+			bcbEmitAD(cBc, OP.LOP_DUPTABLE, reg, tid)
 		else
-			indexSize = 0
+			table.clear(kv)
+			hasLKV = false
+			emitABCAux(OP.LOP_NEWTABLE, reg, encH, 0, 0)
 		end
-	end
-
-	return arraySize, hashSize, recordSize, indexSize
-end
-
-local function tryEmitTableTemplate(
-	ctx: CompilerCtx,
-	exprId: number,
-	reg: number,
-	constructReg: number,
-	itemsFirst: number,
-	itemCount: number,
-	hashSize: number,
-	encodedHashSize: number
-): ({ [number]: number }, boolean)
-	local lastKeyValMap = acquireKeyValMap(ctx)
-	local lastKeyValOrder = ctx.scratchKeyValOrder
-	table.clear(lastKeyValOrder)
-	local listValues = ctx.listValues
-	local nodes = ctx.nodes
-	local bytecode = ctx.bytecode
-
-	for i = 0, itemCount - 1 do
-		local item = listValues[itemsFirst + i]
-		local ckey = nodes[item.key]
-		local keyCid = bytecode:addConstantString(ckey.value)
-		checkConstantNode(ctx, keyCid, item.key)
-
-		local valueCid = getConstantIndex(ctx, item.value)
-		if lastKeyValMap[keyCid] ~= nil and lastKeyValMap[keyCid] == -1 then
-			continue
-		end
-		if lastKeyValMap[keyCid] == nil then
-			lastKeyValOrder[#lastKeyValOrder + 1] = keyCid
-		end
-		lastKeyValMap[keyCid] = valueCid
-	end
-
-	local shapeLength = #lastKeyValOrder
-	local hasLastKeyVal = shapeLength > 0
-	local scratchShape = ctx.scratchTableShape
-	local shapeKeys = scratchShape.keys
-	local shapeConstants = scratchShape.constants
-	local shapeHasConstants = false
-
-	for i = 1, shapeLength do
-		local keyCid = lastKeyValOrder[i]
-		local valueCid = lastKeyValMap[keyCid]
-		shapeKeys[i] = keyCid
-		shapeConstants[i] = valueCid
-		if valueCid >= 0 then
-			shapeHasConstants = true
-		end
-	end
-	table.clear(lastKeyValOrder)
-
-	scratchShape.length = shapeLength
-	scratchShape.hasConstants = shapeHasConstants
-	local tid = bytecode:addConstantTable(scratchShape)
-	checkConstantNode(ctx, tid, exprId)
-
-	if bytecode:needsDebugRemarks() then
-		bytecode:addDebugRemark(string.format("allocation: table template %d", hashSize))
-	end
-
-	if ctx.flagDebugClasses and constructReg ~= kInvalidReg then
-		local fbSlot = bytecode:addConstructSlot(tid)
-		bytecode:emitABC(Opcodes.LOP_CONSTRUCT, reg, constructReg, 0)
-		bytecode:emitAux(fbSlot)
-	elseif tid < 32768 then
-		bytecode:emitAD(Opcodes.LOP_DUPTABLE, reg, tid)
 	else
-		table.clear(lastKeyValMap)
-		hasLastKeyVal = false
-		bytecode:emitABC(Opcodes.LOP_NEWTABLE, reg, encodedHashSize, 0)
-		bytecode:emitAux(0)
-	end
-
-	return lastKeyValMap, hasLastKeyVal
-end
-
-local function emitNewTableAlloc(
-	ctx: CompilerCtx,
-	reg: number,
-	itemsFirst: number,
-	itemCount: number,
-	arraySize: number,
-	hashSize: number,
-	indexSize: number,
-	encodedHashSize: number
-)
-	local lastItem = if itemCount > 0 then ctx.listValues[itemsFirst + itemCount - 1] else nil
-	local trailingVarargs = lastItem ~= nil
-		and lastItem.kind == "List"
-		and ctx.kinds[lastItem.value] == K.AstExprVarargs
-	local arrayAllocation = arraySize - (if trailingVarargs then 1 else 0) + indexSize
-
-	if ctx.bytecode:needsDebugRemarks() then
-		if hashSize == 0 then
-			ctx.bytecode:addDebugRemark(string.format("allocation: table array %d", arrayAllocation))
-		elseif arrayAllocation == 0 then
-			ctx.bytecode:addDebugRemark(string.format("allocation: table hash %d", hashSize))
-		else
-			ctx.bytecode:addDebugRemark(string.format("allocation: table hash %d array %d", hashSize, arrayAllocation))
+		local last = cLv[itemsF + itemCount - 1]
+		local aAlloc = aSz - (if last and last.kind == "List" and cKinds[last.value] == K_Var then 1 else 0) + iSz
+		if ctx.needsRemarks then
+			local fmt = if hSz == 0
+				then "allocation: table array %d"
+				elseif aAlloc == 0 then "allocation: table hash %d"
+				else "allocation: table hash %d array %d"
+			remark(ctx, fmt, if hSz == 0 then aAlloc else hSz, aAlloc)
 		end
+		emitABCAux(OP.LOP_NEWTABLE, reg, encH, 0, aAlloc)
 	end
-
-	ctx.bytecode:emitABC(Opcodes.LOP_NEWTABLE, reg, encodedHashSize, 0)
-	ctx.bytecode:emitAux(arrayAllocation)
-end
-
-local function populateTableItems(
-	ctx: CompilerCtx,
-	exprId: number,
-	reg: number,
-	itemsFirst: number,
-	itemCount: number,
-	arraySize: number,
-	lastKeyValMap: { [number]: number }?,
-	hasLastKeyVal: boolean
-)
-	local arrayChunkSize = math.min(16, arraySize)
-	local arrayChunkReg = allocReg(ctx, exprId, arrayChunkSize)
-	local arrayChunkCurrent = 0
-	local arrayIndex = 1
-	local multRet = false
-	local listValues = ctx.listValues
-	local nodes = ctx.nodes
-	local bytecode = ctx.bytecode
-
+	local chunkSz = math.min(16, aSz)
+	local chunkReg, chunkCur, arrIdx, multRet = allocReg(ctx, eid, chunkSz), 0, 1, false
 	for i = 0, itemCount - 1 do
-		local item = listValues[itemsFirst + i]
-		local keyId = item.key
-		local valueId = item.value
-
-		if hasLastKeyVal and lastKeyValMap ~= nil and keyId ~= 0 and ctx.kinds[keyId] == K.AstExprConstantString then
-			local ckey = nodes[keyId]
-			local keyCid = bytecode:addConstantString(ckey.value)
-			local valueCid = lastKeyValMap[keyCid]
-			if valueCid ~= nil and valueCid >= 0 then
+		local it = cLv[itemsF + i]
+		local keyId, valId = it.key, it.value
+		if hasLKV and lastKV ~= nil and keyId ~= 0 and cKinds[keyId] == K_Str then
+			local vcid = lastKV[bcbAddConstStr(cBc, cNodes[keyId].value)]
+			if vcid ~= nil and vcid >= 0 then
 				continue
 			end
 		end
-
-		fastDebugLine(ctx, valueId)
+		fastDbgAt(ctx, cStarts, valId)
 		if ctx.coverageLevel >= 2 then
-			bytecode:emitABC(Opcodes.LOP_COVERAGE, 0, 0, 0)
+			bcbEmitABC(cBc, OP.LOP_COVERAGE, 0, 0, 0)
 		end
-
-		if arrayChunkCurrent > 0 and (keyId ~= 0 or arrayChunkCurrent == arrayChunkSize) then
-			bytecode:emitABC(Opcodes.LOP_SETLIST, reg, arrayChunkReg, arrayChunkCurrent + 1)
-			bytecode:emitAux(arrayIndex)
-			arrayIndex += arrayChunkCurrent
-			arrayChunkCurrent = 0
+		if chunkCur > 0 and (keyId ~= 0 or chunkCur == chunkSz) then
+			emitABCAux(OP.LOP_SETLIST, reg, chunkReg, chunkCur + 1, arrIdx)
+			arrIdx, chunkCur = arrIdx + chunkCur, 0
 		end
-
 		if keyId ~= 0 then
 			local rsiTop = ctx.regTop
-			local lvKind, lvReg, lvAux, lvName, lvSymId, lvStart, lvFinish = compileLValueIndexUnboxed(ctx, reg, keyId)
-			local rv = compileExprAuto(ctx, valueId)
-			compileLValueUseUnboxed(ctx, lvKind, lvReg, lvAux, lvName, lvSymId, lvStart, lvFinish, rv, true, 0)
+			local lvK, lvR, lvA, lvKey, lvSt, lvFi = compileLValueIndexUnboxed(ctx, reg, keyId)
+			compileLValueUseUnboxed(ctx, lvK, lvR, lvA, lvKey, lvSt, lvFi, compileExprAuto(ctx, valId), true, 0)
 			ctx.regTop = rsiTop
 		else
-			local temp = arrayChunkReg + arrayChunkCurrent
 			if i + 1 == itemCount then
-				multRet = compileExprTempMultRet(ctx, valueId, temp)
+				multRet = compileExprTempMultRet(ctx, valId, chunkReg + chunkCur)
 			else
-				compileExprTempTop(ctx, valueId, temp)
+				compileExprTempTop(ctx, valId, chunkReg + chunkCur)
 			end
-			arrayChunkCurrent += 1
+			chunkCur += 1
 		end
 	end
-
-	if arrayChunkCurrent > 0 then
-		bytecode:emitABC(Opcodes.LOP_SETLIST, reg, arrayChunkReg, if multRet then 0 else arrayChunkCurrent + 1)
-		bytecode:emitAux(arrayIndex)
+	if chunkCur > 0 then
+		emitABCAux(OP.LOP_SETLIST, reg, chunkReg, if multRet then 0 else chunkCur + 1, arrIdx)
 	end
-end
-
-function compileExprTable(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean, constructReg: number)
-	local expr = ctx.nodes[exprId]
-	local itemsFirst = if expr.items ~= 0 then ctx.listFirsts[expr.items] else 0
-	local itemCount = if expr.items ~= 0 then ctx.listCounts[expr.items] else 0
-	if itemCount == 0 then
-		local shape = ctx.tableShapes[exprId] or EMPTY_TABLE_SHAPE
-		if ctx.bytecode:needsDebugRemarks() then
-			ctx.bytecode:addDebugRemark(string.format("allocation: table hash %d", shape.hashSize))
-		end
-		ctx.bytecode:emitABC(Opcodes.LOP_NEWTABLE, target, encodeHashSize(shape.hashSize), 0)
-		ctx.bytecode:emitAux(shape.arraySize)
-		return
+	if lastKV ~= nil then
+		D.pushPool(ctx.keyValMapPool, lastKV)
 	end
-
-	local arraySize, hashSize, recordSize, indexSize = countTableShape(ctx, itemsFirst, itemCount)
-	local encodedHashSize = encodeHashSize(hashSize)
-	local oldTop = ctx.regTop
-	local reg = if targetTemp then target else allocReg(ctx, exprId, 1)
-
-	local lastKeyValMap: { [number]: number }? = nil
-	local hasLastKeyVal = false
-
-	if arraySize == 0 and indexSize == 0 and hashSize == recordSize and recordSize >= 1 and recordSize <= 32 then
-		lastKeyValMap, hasLastKeyVal =
-			tryEmitTableTemplate(ctx, exprId, reg, constructReg, itemsFirst, itemCount, hashSize, encodedHashSize)
-	else
-		emitNewTableAlloc(ctx, reg, itemsFirst, itemCount, arraySize, hashSize, indexSize, encodedHashSize)
-	end
-
-	populateTableItems(ctx, exprId, reg, itemsFirst, itemCount, arraySize, lastKeyValMap, hasLastKeyVal)
-	if lastKeyValMap ~= nil then
-		releaseKeyValMap(ctx, lastKeyValMap)
-	end
-
 	if target ~= reg then
-		ctx.bytecode:emitABC(Opcodes.LOP_MOVE, target, reg, 0)
+		bcbEmitABC(cBc, OP.LOP_MOVE, target, reg, 0)
 	end
 	ctx.regTop = oldTop
 end
 
-local function canImport(ctx: CompilerCtx, exprId: number): boolean
-	return ctx.optimizationLevel >= 1
-		and CompilerBuiltins.getGlobalState(ctx.globals, ctx.nodes[exprId].name) ~= GlobalState.Written
-end
-
-local function canImportChain(ctx: CompilerCtx, exprId: number): boolean
-	return ctx.optimizationLevel >= 1
-		and CompilerBuiltins.getGlobalState(ctx.globals, ctx.nodes[exprId].name) == GlobalState.Default
-end
-
-@native
-local function compileExprIndexName(ctx: CompilerCtx, exprId: number, target: number, targetTemp: boolean?)
-	local isTargetTemp = targetTemp == true
-	fastDebugLine(ctx, exprId)
-	local expr = ctx.nodes[exprId]
-
-	local importRootId = 0
-	local import1Id = 0
-	local import2Id = 0
-
-	local kinds = ctx.kinds
-	local innerKind = kinds[expr.expr]
-	if innerKind == K.AstExprIndexName then
-		local inner = ctx.nodes[expr.expr]
-		if kinds[inner.expr] == K.AstExprGlobal then
-			importRootId = inner.expr
-			import1Id = expr.expr
-			import2Id = exprId
-		end
-	elseif innerKind == K.AstExprGlobal then
-		importRootId = expr.expr
-		import1Id = exprId
+local function compileExprIndexName(ctx: Ctx, eid: number, target: number, tt: boolean?)
+	fastDbgAt(ctx, cStarts, eid)
+	local expr, rootId, id1N, id2N = cNodes[eid], 0, 0, 0
+	local innerK = cKinds[expr.expr]
+	if innerK == K_IdxN and cKinds[cNodes[expr.expr].expr] == K_Glb then
+		rootId, id1N, id2N = cNodes[expr.expr].expr, expr.expr, eid
+	elseif innerK == K_Glb then
+		rootId, id1N = expr.expr, eid
 	end
-
-	if importRootId ~= 0 and canImportChain(ctx, importRootId) then
-		if
-			ctx.flagDebugClasses
-			and (ctx.nodes[import1Id].privateAccess or (import2Id ~= 0 and ctx.nodes[import2Id].privateAccess))
-		then
-			raiseCompileError(ctx, expr.start, expr.finish, "Attempt to access private field of a global")
+	if rootId ~= 0 and ctx.optimizationLevel >= 1 and (ctx.globals[cNodes[rootId].name] or 0) == 0 then
+		if ctx.flagDebugClasses and (cNodes[id1N].privateAccess or (id2N ~= 0 and cNodes[id2N].privateAccess)) then
+			D.raiseCompileError(ctx, expr.start, expr.finish, "Attempt to access private field of a global")
 		end
-		local id0 = ctx.bytecode:addConstantString(ctx.symbols[ctx.nodes[importRootId].name])
-		local id1 = ctx.bytecode:addConstantString(ctx.symbols[ctx.nodes[import1Id].index])
-		local id2 = if import2Id ~= 0
-			then ctx.bytecode:addConstantString(ctx.symbols[ctx.nodes[import2Id].index])
-			else -1
-
-		if id0 < 0 or id1 < 0 or (import2Id ~= 0 and id2 < 0) then
-			raiseCompileError(ctx, expr.start, expr.finish, "Exceeded constant limit; simplify the code to compile")
-		end
-
-		if id0 < 1024 and id1 < 1024 and id2 < 1024 then
-			local iid = if import2Id ~= 0
-				then BytecodeBuilder.getImportId(id0, id1, id2)
-				else BytecodeBuilder.getImportId(id0, id1)
-			local cid = ctx.bytecode:addImport(iid)
-			if cid >= 0 and cid < 32768 then
-				ctx.bytecode:emitAD(Opcodes.LOP_GETIMPORT, target, cid)
-				ctx.bytecode:emitAux(iid)
-				return
-			end
+		local id0, id1 = bcbAddConstStr(cBc, cSym[cNodes[rootId].name]), bcbAddConstStr(cBc, cSym[cNodes[id1N].index])
+		local id2 = if id2N ~= 0 then bcbAddConstStr(cBc, cSym[cNodes[id2N].index]) else nil
+		checkConst(ctx, math.min(id0, id1, id2 or 0), eid)
+		if tryEmitImport(ctx, target, id0, id1, id2) then
+			return
 		end
 	end
-
-	local oldTop = ctx.regTop
-	local reg = target
-	local localReg = fastExprLocalReg(ctx, expr.expr)
-	if localReg >= 0 then
-		reg = localReg
-	elseif isTargetTemp then
-		reg = compileExprAutoTemp(ctx, expr.expr, target)
-	else
-		reg = compileExprAuto(ctx, expr.expr)
-	end
-
-	fastDebugLineOffset(ctx, expr.indexStart or expr.start)
-
+	local oldTop, locReg = ctx.regTop, fastLocReg(ctx, expr.expr)
+	local reg = if locReg >= 0
+		then locReg
+		elseif tt then compileExprAutoTemp(ctx, expr.expr, target)
+		else compileExprAuto(ctx, expr.expr)
+	fastDbgOff(ctx, expr.indexStart or expr.start)
 	if ctx.flagDebugClasses and expr.privateAccess then
-		compilePrivateFieldAccess(ctx, expr, target, reg, false)
-		ctx.regTop = oldTop
-		return
+		D.compilePrivateFieldAccess(ctx, expr, target, reg, false)
+	else
+		local cid, h = addConstSym(ctx, expr.index)
+		checkConst(ctx, cid, eid)
+		emitABCAux(OP.LOP_GETTABLEKS, target, reg, h, cid)
+		hintTempType(ctx, expr.expr, reg, TY_TBL, 2)
 	end
-
-	local cid, h = addConstantSym(ctx, expr.index)
-	checkConstantNode(ctx, cid, exprId)
-
-	ctx.bytecode:emitABC(Opcodes.LOP_GETTABLEKS, target, reg, h)
-	ctx.bytecode:emitAux(cid)
-
-	hintTemporaryExprRegType(ctx, expr.expr, reg, Types.LBC_TYPE_TABLE, 2)
 	ctx.regTop = oldTop
 end
-
-@native
-local function compileExprIndexExpr(ctx: CompilerCtx, exprId: number, target: number)
-	local oldTop = ctx.regTop
-	local expr = ctx.nodes[exprId]
-	local ct, cv = getConstant(ctx, expr.index)
-
-	if
-		ct == ConstantType.Number
-		and (cv :: number) >= 1
-		and (cv :: number) <= 256
-		and math.floor(cv :: number) == cv
-	then
-		local i = (cv :: number) - 1
+local function compileExprIndexExpr(ctx: Ctx, eid: number, target: number)
+	local oldTop, expr = ctx.regTop, cNodes[eid]
+	local ct, cv = cCT[expr.index] or CT_Unk, cCV[expr.index]
+	if ct == CT.Number and (cv :: number) >= 1 and (cv :: number) <= 256 and math.floor(cv :: number) == cv then
 		local rt = compileExprAuto(ctx, expr.expr)
-		fastDebugLine(ctx, expr.index)
-		bcbEmitABC(ctx.bytecode, Opcodes.LOP_GETTABLEN, target, rt, i)
-		hintTemporaryExprRegType(ctx, expr.expr, rt, Types.LBC_TYPE_TABLE, 1)
-	elseif ct == ConstantType.String then
+		fastDbgAt(ctx, cStarts, expr.index)
+		bcbEmitABC(cBc, OP.LOP_GETTABLEN, target, rt, (cv :: number) - 1)
+		hintTempType(ctx, expr.expr, rt, TY_TBL, 1)
+	elseif ct == CT.String then
 		local iname = (cv :: string?) or ""
-		local cid = bcbAddConstStr(ctx.bytecode, iname)
-		checkConstantNode(ctx, cid, exprId)
+		local cid = bcbAddConstStr(cBc, iname)
+		checkConst(ctx, cid, eid)
 		local rt = compileExprAuto(ctx, expr.expr)
-		fastDebugLine(ctx, expr.index)
-		local bc = ctx.bytecode
-		bcbEmitABC(bc, Opcodes.LOP_GETTABLEKS, target, rt, BytecodeBuilder.getStringHash(iname))
-		bcbEmitAux(bc, cid)
-		hintTemporaryExprRegType(ctx, expr.expr, rt, Types.LBC_TYPE_TABLE, 2)
+		fastDbgAt(ctx, cStarts, expr.index)
+		emitABCAux(OP.LOP_GETTABLEKS, target, rt, BytecodeBuilder.getStringHash(iname), cid)
+		hintTempType(ctx, expr.expr, rt, TY_TBL, 2)
 	else
-		local rt = compileExprAuto(ctx, expr.expr)
-		local ri = compileExprAuto(ctx, expr.index)
-		bcbEmitABC(ctx.bytecode, Opcodes.LOP_GETTABLE, target, rt, ri)
-		hintTemporaryExprRegType(ctx, expr.expr, rt, Types.LBC_TYPE_TABLE, 1)
-		hintTemporaryExprRegType(ctx, expr.index, ri, Types.LBC_TYPE_NUMBER, 1)
+		local rt, ri = compileExprAuto(ctx, expr.expr), compileExprAuto(ctx, expr.index)
+		bcbEmitABC(cBc, OP.LOP_GETTABLE, target, rt, ri)
+		hintTempType(ctx, expr.expr, rt, TY_TBL, 1)
+		hintTempType(ctx, expr.index, ri, TY_NUM, 1)
 	end
 	ctx.regTop = oldTop
 end
-
-@native
-local function compileExprGlobal(ctx: CompilerCtx, exprId: number, target: number)
-	local expr = ctx.nodes[exprId]
-	local gsym = expr.name
-	local gname = ctx.symbols[gsym]
-	if canImport(ctx, exprId) then
-		local bc = ctx.bytecode
-		local id0 = bcbAddConstStr(bc, gname)
-		checkConstantNode(ctx, id0, exprId)
-		if id0 < 1024 then
-			local iid = BytecodeBuilder.getImportId(id0)
-			local cid = bc:addImport(iid)
-			if cid >= 0 and cid < 32768 then
-				bcbEmitAD(bc, Opcodes.LOP_GETIMPORT, target, cid)
-				bcbEmitAux(bc, iid)
-				return
-			end
+local function compileExprConstant(ctx: Ctx, id: number, ct: number, cv: any, target: number)
+	if ct == CT.Nil then
+		bcbEmitABC(cBc, OP.LOP_LOADNIL, target, 0, 0)
+	elseif ct == CT.Boolean then
+		bcbEmitABC(cBc, OP.LOP_LOADB, target, if cv then 1 else 0, 0)
+	elseif ct == CT.Number then
+		local d = cv :: number
+		if d >= -32768 and d <= 32767 and math.floor(d) == d and (d ~= 0 or 1 / d > 0) then
+			bcbEmitAD(cBc, OP.LOP_LOADN, target, d)
+			return
 		end
-	end
-
-	local cid, h = addConstantSym(ctx, gsym)
-	checkConstantNode(ctx, cid, exprId)
-	local bc = ctx.bytecode
-	bcbEmitABC(bc, Opcodes.LOP_GETGLOBAL, target, 0, h)
-	bcbEmitAux(bc, cid)
-end
-
-@native
-local function compileExprConstant(ctx: CompilerCtx, nodeId: number, ct: number, cv: any, target: number)
-	if ct == ConstantType.Nil then
-		bcbEmitABC(ctx.bytecode, Opcodes.LOP_LOADNIL, target, 0, 0)
-	elseif ct == ConstantType.Boolean then
-		bcbEmitABC(ctx.bytecode, Opcodes.LOP_LOADB, target, if cv then 1 else 0, 0)
+		local cid = bcbAddConstNum(cBc, d)
+		checkConst(ctx, cid, id)
+		emitLoadK(ctx, target, cid)
+	elseif ct == CT.String then
+		local cid = bcbAddConstStr(cBc, (cv :: string?) or "")
+		checkConst(ctx, cid, id)
+		emitLoadK(ctx, target, cid)
 	else
-		if ct == ConstantType.Number then
-			local d = cv :: number
-			if d >= -32768 and d <= 32767 and math.floor(d) == d and (d ~= 0 or 1 / d > 0) then
-				bcbEmitAD(ctx.bytecode, Opcodes.LOP_LOADN, target, d)
-				return
-			end
-		end
-		local cid = getConstantIndex(ctx, nodeId, ct, cv)
+		local cid = getConstantIndex(ctx, id, ct, cv)
 		if cid >= 0 then
 			emitLoadK(ctx, target, cid)
 		end
 	end
 end
-
-@native
-local function compileExprLocal(ctx: CompilerCtx, nodeId: number, node: PublicTypes.Node, target: number)
-	local localId = node["local"]
-	local b = ctx.bindings[localId]
-	if
-		ctx.flags.LuauExportValueSyntax
-		and b.isExported
-		and not ctx.exports.exportedClasses[localId]
-		and (not ctx.flags.LuauOptimizeExportTable or not ctx.exports.exportedFunctions[localId])
-	then
-		local nameSym = b.name
-		local nameStr = ctx.symbols[nameSym]
-		local cid = ctx.bytecode:addConstantString(nameStr)
-		checkConstantNode(ctx, cid, nodeId)
-		local nameHash = getSymHash(ctx, nameSym, nameStr)
-		local tableReg = getLocalReg(ctx, ctx.exportTableLocalId)
-		if tableReg >= 0 then
-			ctx.bytecode:emitABC(Opcodes.LOP_GETTABLEKS, target, tableReg, nameHash)
-			ctx.bytecode:emitAux(cid)
-		else
-			local upval = getUpval(ctx, ctx.exportTableLocalId)
-			ctx.bytecode:emitABC(Opcodes.LOP_GETUPVAL, target, upval, 0)
-			ctx.bytecode:emitABC(Opcodes.LOP_GETTABLEKS, target, target, nameHash)
-			ctx.bytecode:emitAux(cid)
-		end
-	else
-		local reg = fastExprLocalReg(ctx, nodeId)
-		if reg >= 0 then
-			if ctx.optimizationLevel == 0 or target ~= reg then
-				bcbEmitABC(ctx.bytecode, LOP_MOVE, target, reg, 0)
-			end
-		else
-			local uid = getUpval(ctx, localId)
-			bcbEmitABC(ctx.bytecode, LOP_GETUPVAL, target, uid, 0)
-		end
-	end
+function compileExprVarargs(ctx: Ctx, eid: number, target: number, tc: number, mr: boolean?)
+	fastDbgAt(ctx, cStarts, eid)
+	bcbEmitABC(cBc, OP.LOP_GETVARARGS, target, if mr then 0 else tc + 1, 0)
 end
 
-@native
-function compileExprVarargs(ctx: CompilerCtx, exprId: number, target: number, targetCount: number, multRet: boolean?)
-	fastDebugLine(ctx, exprId)
-	bcbEmitABC(ctx.bytecode, LOP_GETVARARGS, target, if multRet then 0 else targetCount + 1, 0)
-end
-
-@native
-function compileExpr(ctx: CompilerCtx, nodeId: number, target: number, targetTemp: boolean?)
-	local isTargetTemp = targetTemp == true
-	fastDebugLine(ctx, nodeId)
-	if ctx.coverageLevel >= 2 and needsCoverage(ctx, nodeId) then
-		bcbEmitABC(ctx.bytecode, LOP_COVERAGE, 0, 0, 0)
+function compileExpr(ctx: Ctx, id: number, target: number, targetTemp: boolean?)
+	local isTT = targetTemp == true
+	fastDbgAt(ctx, cStarts, id)
+	if ctx.coverageLevel >= 2 then
+		bcbEmitABC(cBc, OP.LOP_COVERAGE, 0, 0, 0)
 	end
-
-	local ct = ctx.constTypes[nodeId]
-	if ct ~= nil and ct ~= CT_Unknown then
-		compileExprConstant(ctx, nodeId, ct, ctx.constVals[nodeId], target)
+	local ct = cCT[id]
+	if ct ~= nil and ct ~= CT_Unk then
+		compileExprConstant(ctx, id, ct, cCV[id], target)
 		return
 	end
-
-	local node = ctx.nodes[nodeId]
-	local k = ctx.kinds[nodeId]
-	if k <= K_AstExprVarargs then
-		if k == K_AstExprLocal then
-			compileExprLocal(ctx, nodeId, node, target)
-		elseif k == K_AstExprConstantNumber then
-			local cid = bcbAddConstNum(ctx.bytecode, node.value)
-			checkConstantNode(ctx, cid, nodeId)
+	local node, k = cNodes[id], cKinds[id]
+	if k <= K_Var then
+		if k == K_Loc then
+			local lid, ex = node["local"], ctx.exports
+			local isEx = ctx.flagExportValue and cBind[lid].isExported and not ex.exportedClasses[lid]
+			if isEx and (not ctx.flags.LuauOptimizeExportTable or not ex.exportedFunctions[lid]) then
+				local cid, h = addConstSym(ctx, cBind[lid].name)
+				checkConst(ctx, cid, id)
+				local tr = D.getLocalReg(ctx, ctx.exportTableLocalId)
+				if tr < 0 then
+					bcbEmitABC(cBc, OP.LOP_GETUPVAL, target, D.getUpval(ctx, ctx.exportTableLocalId), 0)
+					tr = target
+				end
+				emitABCAux(OP.LOP_GETTABLEKS, target, tr, h, cid)
+			elseif cLA[lid] then
+				if ctx.optimizationLevel == 0 or target ~= cLR[lid] then
+					bcbEmitABC(cBc, OP.LOP_MOVE, target, cLR[lid], 0)
+				end
+			else
+				bcbEmitABC(cBc, OP.LOP_GETUPVAL, target, D.getUpval(ctx, lid), 0)
+			end
+		elseif k == K_Num or k == K_Str then
+			local cid = if k == K_Num then bcbAddConstNum(cBc, node.value) else bcbAddConstStr(cBc, node.value)
+			checkConst(ctx, cid, id)
 			emitLoadK(ctx, target, cid)
-		elseif k == K_AstExprConstantString then
-			local cid = bcbAddConstStr(ctx.bytecode, node.value)
-			checkConstantNode(ctx, cid, nodeId)
-			emitLoadK(ctx, target, cid)
-		elseif k == K_AstExprGlobal then
-			compileExprGlobal(ctx, nodeId, target)
-		elseif k == K_AstExprConstantBool then
-			bcbEmitABC(ctx.bytecode, LOP_LOADB, target, if node.value then 1 else 0, 0)
-		elseif k == K_AstExprConstantNil then
-			bcbEmitABC(ctx.bytecode, LOP_LOADNIL, target, 0, 0)
-		elseif k == K_AstExprGroup then
-			compileExpr(ctx, node.expr, target, isTargetTemp)
-		elseif k == K_AstExprVarargs then
-			compileExprVarargs(ctx, nodeId, target, 1)
+		elseif k == K_Glb then
+			local gsym = node.name
+			if ctx.optimizationLevel >= 1 and (ctx.globals[gsym] or 0) ~= GlobalState.Written then
+				local id0 = bcbAddConstStr(cBc, cSym[gsym])
+				checkConst(ctx, id0, id)
+				if tryEmitImport(ctx, target, id0) then
+					return
+				end
+			end
+			local cid, h = addConstSym(ctx, gsym)
+			checkConst(ctx, cid, id)
+			emitABCAux(OP.LOP_GETGLOBAL, target, 0, h, cid)
+		elseif k == K_Bool then
+			bcbEmitABC(cBc, OP.LOP_LOADB, target, if node.value then 1 else 0, 0)
+		elseif k == K.AstExprConstantNil then
+			bcbEmitABC(cBc, OP.LOP_LOADNIL, target, 0, 0)
+		elseif k == K_Grp then
+			compileExpr(ctx, node.expr, target, isTT)
+		elseif k == K_Var then
+			compileExprVarargs(ctx, id, target, 1)
 		else
 			error("Unknown expression type: " .. tostring(k))
 		end
-	elseif k == K_AstExprBinary then
-		compileExprBinary(ctx, nodeId, target, isTargetTemp)
-	elseif k == K_AstExprCall then
-		if isTargetTemp and target == ctx.regTop - 1 then
-			compileExprCall(ctx, nodeId, target, 1, true)
-		else
-			compileExprCall(ctx, nodeId, target, 1)
-		end
-	elseif k == K_AstExprIndexName then
-		compileExprIndexName(ctx, nodeId, target, isTargetTemp)
-	elseif k == K_AstExprIndexExpr then
-		compileExprIndexExpr(ctx, nodeId, target)
-	elseif k == K_AstExprTable then
-		compileExprTable(ctx, nodeId, target, isTargetTemp, kInvalidReg)
-	elseif k == K_AstExprUnary then
-		compileExprUnary(ctx, nodeId, target)
-	elseif k == K_AstExprFunction then
-		compileExprFunction(ctx, nodeId, target)
-	elseif k == K_AstExprIfElse then
-		compileExprIfElse(ctx, nodeId, target, isTargetTemp)
-	elseif k == K_AstExprTypeAssertion or k == K_AstExprInstantiate then
-		compileExpr(ctx, node.expr, target, isTargetTemp)
-	elseif k == K_AstExprInterpString then
-		compileExprInterpString(ctx, nodeId, target, isTargetTemp)
+	elseif k == K_Bin then
+		compileExprBinary(ctx, id, target, isTT)
+	elseif k == K_Call then
+		compileExprCall(ctx, id, target, 1, isTT and target == ctx.regTop - 1)
+	elseif k == K_IdxN then
+		compileExprIndexName(ctx, id, target, isTT)
+	elseif k == K_IdxE then
+		compileExprIndexExpr(ctx, id, target)
+	elseif k == K_Tbl then
+		compileExprTable(ctx, id, target, isTT, kInvalidReg)
+	elseif k == K.AstExprUnary then
+		local oldTop = ctx.regTop
+		bcbEmitABC(cBc, UNARY_OPS[node.op], target, compileExprAuto(ctx, node.expr), 0)
+		ctx.regTop = oldTop
+	elseif k == K_Fn then
+		compileExprFunction(ctx, id, target)
+	elseif k == K.AstExprIfElse then
+		compileExprIfElse(ctx, id, target, isTT)
+	elseif k == K_TA or k == K_Inst then
+		compileExpr(ctx, node.expr, target, isTT)
+	elseif k == K.AstExprInterpString then
+		compileExprInterpString(ctx, id, target, isTT)
 	else
 		error("Unknown expression type: " .. tostring(k))
 	end
 end
 
-@native
-function compileExprTemp(ctx: CompilerCtx, nodeId: number, target: number)
-	compileExpr(ctx, nodeId, target, true)
-end
-
-@native
-function compileExprAutoTemp(ctx: CompilerCtx, nodeId: number, target: number, forbiddenSourceReg: number?): number
-	local forbidden = forbiddenSourceReg or kInvalidReg
+function compileExprAutoTemp(ctx: Ctx, id: number, target: number, forbidden: number?): number
 	if ctx.optimizationLevel == 0 then
-		compileExprTemp(ctx, nodeId, target)
+		compileExpr(ctx, id, target, true)
 		return target
 	end
-
-	local bc = ctx.bytecode
-	local marker = bc.insnCount
-	compileExprTemp(ctx, nodeId, target)
-
-	if bc.insnCount == marker + 1 then
-		local insn = buffer.readu32(bc.insnBuf, marker * 4)
-		if band(insn, 0xff) == LOP_MOVE and band(rshift(insn, 8), 0xff) == target then
-			local src = band(rshift(insn, 16), 0xff)
-			if not ctx.regCaptured[src] and src ~= forbidden then
-				bcbUndoEmit(bc, LOP_MOVE)
-				target = src
+	local marker = cBc.insnCount
+	compileExpr(ctx, id, target, true)
+	if cBc.insnCount == marker + 1 then
+		local insn = buffer.readu32(cBc.insnBuf, marker * 4)
+		if bit32.band(insn, 0xff) == OP.LOP_MOVE and bit32.band(bit32.rshift(insn, 8), 0xff) == target then
+			local src = bit32.band(bit32.rshift(insn, 16), 0xff)
+			if not ctx.regCaptured[src] and src ~= (forbidden or kInvalidReg) then
+				bcbUndoEmit(cBc, OP.LOP_MOVE)
+				return src
 			end
 		end
 	end
 	return target
 end
-
-@native
-function compileExprAuto(ctx: CompilerCtx, nodeId: number): number
-	local reg = fastExprLocalReg(ctx, nodeId)
-	if reg >= 0 then
-		return reg
+function compileExprAuto(ctx: Ctx, id: number): number
+	local k = cKinds[id]
+	if k == K_Loc then
+		local lid = cNodes[id]["local"]
+		if cLA[lid] then
+			return cLR[lid]
+		end
+	elseif k == K_Grp or k == K_TA then
+		local reg = D.getExprLocalReg(ctx, id)
+		if reg >= 0 then
+			return reg
+		end
 	end
-	local r = allocReg(ctx, nodeId, 1)
-	return compileExprAutoTemp(ctx, nodeId, r)
+	return compileExprAutoTemp(ctx, id, allocReg(ctx, id, 1))
 end
-
-@native
-local function compileExprSide(ctx: CompilerCtx, nodeId: number)
-	local k = ctx.kinds[nodeId]
-	if
-		k == K.AstExprLocal
-		or k == K.AstExprGlobal
-		or k == K.AstExprVarargs
-		or k == K.AstExprFunction
-		or isConstant(ctx, nodeId)
-	then
+local function compileExprSide(ctx: Ctx, id: number)
+	local k = cKinds[id]
+	if k == K_Loc or k == K_Glb or k == K_Var or k == K_Fn or isConstant(id) then
 		return
 	end
-	if k ~= K.AstExprCall and ctx.bytecode:needsDebugRemarks() then
-		ctx.bytecode:addDebugRemark("expression only compiled for side effects")
+	if k ~= K_Call then
+		remark(ctx, "expression only compiled for side effects")
 	end
 	local oldTop = ctx.regTop
-	compileExprAuto(ctx, nodeId)
+	compileExprAuto(ctx, id)
 	ctx.regTop = oldTop
 end
-
-@native
-local function compileExprTempN(
-	ctx: CompilerCtx,
-	nodeId: number,
-	target: number,
-	targetCount: number,
-	targetTop: boolean
-)
-	if targetCount == 255 then
-		raiseCompileError(
+local function compileExprTempN(ctx: Ctx, id: number, target: number, tc: number, top: boolean)
+	if tc == 255 then
+		D.raiseCompileError(
 			ctx,
-			ctx.starts[nodeId],
-			ctx.finishes[nodeId],
+			cStarts[id],
+			cFinishes[id],
 			"Exceeded result count limit; simplify the code to compile"
 		)
 	end
-	local k = ctx.kinds[nodeId]
-	if k == K.AstExprCall then
-		compileExprCall(ctx, nodeId, target, targetCount, targetTop)
-	elseif k == K.AstExprVarargs then
-		compileExprVarargs(ctx, nodeId, target, targetCount)
+	local k = cKinds[id]
+	if k == K_Call then
+		compileExprCall(ctx, id, target, tc, top)
+	elseif k == K_Var then
+		compileExprVarargs(ctx, id, target, tc)
 	else
-		compileExprTemp(ctx, nodeId, target)
-		for i = 1, targetCount - 1 do
-			ctx.bytecode:emitABC(Opcodes.LOP_LOADNIL, target + i, 0, 0)
-		end
+		compileExpr(ctx, id, target, true)
+		emitNil(target + 1, tc - 1)
 	end
 end
-
-@native
-local function compileExprListTemp(
-	ctx: CompilerCtx,
-	listId: number,
-	target: number,
-	targetCount: number,
-	targetTop: boolean
-)
-	local first = if listId ~= 0 then ctx.listFirsts[listId] else 0
-	local size = if listId ~= 0 then ctx.listCounts[listId] else 0
-	local listValues = ctx.listValues
-	if size == targetCount then
-		for i = 0, size - 1 do
-			compileExprTemp(ctx, listValues[first + i], target + i)
+local function compileExprListTemp(ctx: Ctx, listId: number, target: number, tc: number, top: boolean)
+	local f, sz = listSpan(listId)
+	if sz == 0 then
+		emitNil(target, tc)
+	elseif sz >= tc then
+		for i = 0, tc - 1 do
+			compileExpr(ctx, cLv[f + i], target + i, true)
 		end
-	elseif size > targetCount then
-		for i = 0, targetCount - 1 do
-			compileExprTemp(ctx, listValues[first + i], target + i)
+		for i = tc, sz - 1 do
+			compileExprSide(ctx, cLv[f + i])
 		end
-		for i = targetCount, size - 1 do
-			compileExprSide(ctx, listValues[first + i])
-		end
-	elseif size > 0 then
-		for i = 0, size - 2 do
-			compileExprTemp(ctx, listValues[first + i], target + i)
-		end
-		compileExprTempN(ctx, listValues[first + size - 1], target + size - 1, targetCount - (size - 1), targetTop)
 	else
-		for i = 0, targetCount - 1 do
-			ctx.bytecode:emitABC(Opcodes.LOP_LOADNIL, target + i, 0, 0)
+		for i = 0, sz - 2 do
+			compileExpr(ctx, cLv[f + i], target + i, true)
 		end
+		compileExprTempN(ctx, cLv[f + sz - 1], target + sz - 1, tc - (sz - 1), top)
 	end
 end
-
-@native
-function compileExprTempMultRet(ctx: CompilerCtx, nodeId: number, target: number): boolean
-	local k = ctx.kinds[nodeId]
-	if k == K.AstExprCall then
-		if ctx.optimizationLevel >= 2 and not isExprMultRet(ctx, nodeId) then
-			compileExprTemp(ctx, nodeId, target)
+function compileExprTempMultRet(ctx: Ctx, id: number, target: number): boolean
+	local k = cKinds[id]
+	if k == K_Call or k == K_Var then
+		if k == K_Call and ctx.optimizationLevel >= 2 and not isExprMultRet(ctx, id) then
+			compileExpr(ctx, id, target, true)
 			return false
 		end
 		local oldTop = ctx.regTop
 		ctx.regTop = target
-		compileExprCall(ctx, nodeId, target, 0, true, true)
+		if k == K_Call then
+			compileExprCall(ctx, id, target, 0, true, true)
+		else
+			compileExprVarargs(ctx, id, target, 0, true)
+		end
 		ctx.regTop = oldTop
 		return true
-	elseif k == K.AstExprVarargs then
-		local oldTop = ctx.regTop
-		ctx.regTop = target
-		compileExprVarargs(ctx, nodeId, target, 0, true)
-		ctx.regTop = oldTop
-		return true
-	else
-		compileExprTemp(ctx, nodeId, target)
-		return false
 	end
+	compileExpr(ctx, id, target, true)
+	return false
 end
-
-@native
-function compileExprTempTop(ctx: CompilerCtx, nodeId: number, target: number)
+function compileExprTempTop(ctx: Ctx, id: number, target: number)
 	local oldTop = ctx.regTop
 	ctx.regTop = target + 1
-	compileExprTemp(ctx, nodeId, target)
+	compileExpr(ctx, id, target, true)
 	ctx.regTop = oldTop
 end
 
-local function compileExprSelectVararg(
-	ctx: CompilerCtx,
-	exprId: number,
-	target: number,
-	targetCount: number,
-	targetTop: boolean,
-	multRet: boolean,
-	regs: number
-)
-	assert(not multRet, "select vararg cannot be multRet")
-	assert(targetCount == 1, "select vararg requires targetCount == 1")
-	local expr = ctx.nodes[exprId]
-	assert(not expr.self, "select vararg cannot be method call")
-	assert(expr.args ~= 0 and ctx.listCounts[expr.args] == 2, "select vararg requires 2 arguments")
-
-	local arg0Id = ctx.listValues[ctx.listFirsts[expr.args]]
-	local argreg: number
-	local localReg = fastExprLocalReg(ctx, arg0Id)
-	if localReg >= 0 then
-		argreg = localReg
-	else
-		argreg = regs + 1
-		compileExprTempTop(ctx, arg0Id, argreg)
-	end
-
-	local fastcallLabel = ctx.bytecode:emitLabel()
-	ctx.bytecode:emitABC(Opcodes.LOP_FASTCALL1, Builtins.LBF_SELECT_VARARG, argreg, 0)
-
-	compileExprTemp(ctx, expr.func, regs)
-
-	if argreg ~= regs + 1 then
-		ctx.bytecode:emitABC(Opcodes.LOP_MOVE, regs + 1, argreg, 0)
-	end
-
-	ctx.bytecode:emitABC(Opcodes.LOP_GETVARARGS, regs + 2, 0, 0)
-
-	local callLabel = ctx.bytecode:emitLabel()
-	patchSkipCOrThrow(ctx, ctx.nodes[expr.func], fastcallLabel, callLabel)
-
-	ctx.bytecode:emitABC(Opcodes.LOP_CALL, regs, 0, if multRet then 0 else targetCount + 1)
-
-	if not targetTop then
-		moveCallResults(ctx, target, regs, targetCount)
-	end
-end
-
-@native
-local function prepareFastcallArgs(
-	ctx: CompilerCtx,
-	exprId: number,
-	argsFirst: number,
-	argsCount: number,
-	opc: number,
-	regs: number
-): (number, number, number)
-	local arg0 = 0
-	local arg1 = 0
-	local arg2 = 0
-	local listValues = ctx.listValues
-	for i = 0, argsCount - 1 do
-		local argId = listValues[argsFirst + i]
-		local val: number
-		if i > 0 and opc == Opcodes.LOP_FASTCALL2K then
-			local cid = getConstantIndex(ctx, argId)
-			checkConstantNode(ctx, cid, exprId)
-			val = cid
-		else
-			local reg = fastExprLocalReg(ctx, argId)
-			if reg >= 0 then
-				val = reg
-			else
-				local dst = regs + 1 + i
-				local savedTop = ctx.regTop
-				ctx.regTop = dst + 1
-				val = compileExprAutoTemp(ctx, argId, dst)
-				ctx.regTop = savedTop
-			end
-		end
-		if i == 0 then
-			arg0 = val
-		elseif i == 1 then
-			arg1 = val
-		else
-			arg2 = val
-		end
-	end
-	return arg0, arg1, arg2
-end
-
-@native
 local function compileExprFastcallN(
-	ctx: CompilerCtx,
-	exprId: number,
+	ctx: Ctx,
+	eid: number,
 	target: number,
-	targetCount: number,
-	targetTop: boolean,
-	multRet: boolean,
+	tc: number,
+	top: boolean,
+	mr: boolean,
 	regs: number,
 	bfid: number,
 	bfk: number?
 )
-	local k = bfk or -1
-	local expr = ctx.nodes[exprId]
-	assert(not expr.self, "fastcall cannot be method call")
-	local argsFirst = if expr.args ~= 0 then ctx.listFirsts[expr.args] else 0
-	local argsCount = if expr.args ~= 0 then ctx.listCounts[expr.args] else 0
-	assert(argsCount >= 1 and argsCount <= 3, "fastcall requires 1..3 arguments")
-	assert(bfid == Builtins.LBF_BIT32_EXTRACTK or k < 0, "invalid fastcall constant")
-
-	local opc = Opcodes.LOP_NOP
-	if argsCount == 1 then
-		opc = Opcodes.LOP_FASTCALL1
-	elseif k >= 0 or (argsCount == 2 and isConstant(ctx, ctx.listValues[argsFirst + 1])) then
-		opc = Opcodes.LOP_FASTCALL2K
-	elseif argsCount == 2 then
-		opc = Opcodes.LOP_FASTCALL2
-	else
-		opc = Opcodes.LOP_FASTCALL3
-	end
-
-	local arg0, arg1, arg2 = prepareFastcallArgs(ctx, exprId, argsFirst, argsCount, opc, regs)
-
-	local fastcallLabel = ctx.bytecode:emitLabel()
-	ctx.bytecode:emitABC(opc, bfid, arg0, 0)
-	if opc == Opcodes.LOP_FASTCALL3 then
-		assert(k < 0, "fastcall3 cannot use constant k")
-		ctx.bytecode:emitAux(bit32.bor(arg1, bit32.lshift(arg2, 8)))
-	elseif opc ~= Opcodes.LOP_FASTCALL1 then
-		ctx.bytecode:emitAux(if k >= 0 then k else arg1)
-	end
-
-	if arg0 ~= regs + 1 then
-		ctx.bytecode:emitABC(Opcodes.LOP_MOVE, regs + 1, arg0, 0)
-	end
-	if argsCount >= 2 then
-		if opc == Opcodes.LOP_FASTCALL2K then
-			emitLoadK(ctx, regs + 2, arg1)
-		elseif arg1 ~= regs + 2 then
-			ctx.bytecode:emitABC(Opcodes.LOP_MOVE, regs + 2, arg1, 0)
-		end
-	end
-	if argsCount >= 3 then
-		if opc == Opcodes.LOP_FASTCALL2K then
-			emitLoadK(ctx, regs + 3, arg2)
-		elseif arg2 ~= regs + 3 then
-			ctx.bytecode:emitABC(Opcodes.LOP_MOVE, regs + 3, arg2, 0)
-		end
-	end
-
-	compileExprTemp(ctx, expr.func, regs)
-
-	local callLabel = ctx.bytecode:emitLabel()
-	patchSkipCOrThrow(ctx, ctx.nodes[expr.func], fastcallLabel, callLabel)
-
-	ctx.bytecode:emitABC(Opcodes.LOP_CALL, regs, argsCount + 1, if multRet then 0 else targetCount + 1)
-
-	if not targetTop then
-		moveCallResults(ctx, target, regs, targetCount)
-	end
-end
-
-local function emitBuiltinRemark(ctx: CompilerCtx, expr: PublicTypes.Node, argsFirst: number, argsCount: number)
-	local bObj, bMethod = CompilerBuiltins.getBuiltin(expr.func, ctx.arena, ctx.globals, ctx.vars)
-	local lastMult: boolean = argsCount > 0 and isExprMultRet(ctx, ctx.listValues[argsFirst + argsCount - 1])
-	local suffix = if lastMult then "+" else ""
-	if bObj ~= nil then
-		local m = bMethod or ""
-		ctx.bytecode:addDebugRemark("builtin " .. bObj .. "." .. m .. "/" .. tostring(argsCount) .. suffix)
-	elseif bMethod ~= nil then
-		ctx.bytecode:addDebugRemark("builtin " .. bMethod .. "/" .. tostring(argsCount) .. suffix)
-	end
-end
-
-@native
-local function tryCompileFastcallExpr(
-	ctx: CompilerCtx,
-	exprId: number,
-	bfid: number,
-	argsFirst: number,
-	argsCount: number,
-	target: number,
-	targetCount: number,
-	isTargetTop: boolean,
-	isMultRet: boolean,
-	regs: number
-): (boolean, number)
-	if bfid == Builtins.LBF_SELECT_VARARG then
-		if not isMultRet and targetCount == 1 then
-			compileExprSelectVararg(ctx, exprId, target, targetCount, isTargetTop, isMultRet, regs)
-			return true, bfid
+	local k, expr = bfk or -1, cNodes[eid]
+	local af, ac = cLf[expr.args], cLc[expr.args]
+	local is2K = k >= 0 or (ac == 2 and isConstant(cLv[af + 1]))
+	local opc = if ac == 1
+		then OP.LOP_FASTCALL1
+		elseif is2K then OP.LOP_FASTCALL2K
+		elseif ac == 2 then OP.LOP_FASTCALL2
+		else OP.LOP_FASTCALL3
+	local a0, a1, a2 = 0, 0, 0
+	for i = 0, ac - 1 do
+		local argId, val: number = cLv[af + i], 0
+		if i > 0 and opc == OP.LOP_FASTCALL2K then
+			val = getConstantIndex(ctx, argId)
+			checkConst(ctx, val, eid)
 		else
-			bfid = -1
+			val = fastLocReg(ctx, argId)
+			if val < 0 then
+				local dst, saved = regs + 1 + i, ctx.regTop
+				ctx.regTop = dst + 1
+				val = compileExprAutoTemp(ctx, argId, dst)
+				ctx.regTop = saved
+			end
+		end
+		if i == 0 then
+			a0 = val
+		elseif i == 1 then
+			a1 = val
+		else
+			a2 = val
 		end
 	end
-
+	local fcL = bcbEmitLabel(cBc)
+	bcbEmitABC(cBc, opc, bfid, a0, 0)
+	if opc == OP.LOP_FASTCALL3 then
+		bcbEmitAux(cBc, bit32.bor(a1, bit32.lshift(a2, 8)))
+	elseif opc ~= OP.LOP_FASTCALL1 then
+		bcbEmitAux(cBc, if k >= 0 then k else a1)
+	end
+	if a0 ~= regs + 1 then
+		bcbEmitABC(cBc, OP.LOP_MOVE, regs + 1, a0, 0)
+	end
+	for i = 2, ac do
+		local av = if i == 2 then a1 else a2
+		if opc == OP.LOP_FASTCALL2K then
+			emitLoadK(ctx, regs + i, av)
+		elseif av ~= regs + i then
+			bcbEmitABC(cBc, OP.LOP_MOVE, regs + i, av, 0)
+		end
+	end
+	compileExpr(ctx, expr.func, regs, true)
+	D.patchSkipCOrThrow(ctx, cNodes[expr.func], fcL, bcbEmitLabel(cBc))
+	bcbEmitABC(cBc, OP.LOP_CALL, regs, ac + 1, if mr then 0 else tc + 1)
+	finishCall(target, regs, tc, top)
+end
+function compileExprCall(ctx: Ctx, eid: number, target: number, tc: number, targetTop: boolean?, multRet: boolean?)
+	local isTop, isMR, expr, optL = targetTop == true, multRet == true, cNodes[eid], ctx.optimizationLevel
+	assert(tc < 255 and (not isTop or target + tc == ctx.regTop), "invalid call target")
+	fastDbgAt(ctx, cStarts, eid)
+	if ctx.flags.LuauCompileRequireNoInline and not expr.self and cKinds[expr.func] == K_Glb then
+		ctx.hasRequire = ctx.hasRequire or cSym[cNodes[expr.func].name] == "require"
+	end
 	if
-		bfid == Builtins.LBF_BIT32_EXTRACT
-		and argsCount == 3
-		and isConstant(ctx, ctx.listValues[argsFirst + 1])
-		and isConstant(ctx, ctx.listValues[argsFirst + 2])
+		optL >= 2
+		and not expr.self
+		and (ctx.hasInlineable or ctx.needsRemarks)
+		and D.tryInlineCallExpr(ctx, eid, expr, target, tc, isMR)
 	then
-		local ft, fv = getConstant(ctx, ctx.listValues[argsFirst + 1])
-		local wt, wv = getConstant(ctx, ctx.listValues[argsFirst + 2])
-		local fi = if ft == ConstantType.Number then math.modf(fv :: number) else -1
-		local wi = if wt == ConstantType.Number then math.modf(wv :: number) else -1
+		return
+	end
+	local oldTop, af, ac = ctx.regTop, listSpan(expr.args)
+	local sOff = if expr.self then 1 else 0
+	local regCnt = math.max(1 + sOff + ac, tc)
+	local regs = if isTop then allocReg(ctx, eid, regCnt - tc) - tc else allocReg(ctx, eid, regCnt)
+	local bfid = if optL >= 1 and not expr.self and (ctx.builtins[eid] or 0) ~= 0 then ctx.builtins[eid] else -1
+	if bfid >= 0 and ctx.needsRemarks then
+		local bo, bm = CompilerBuiltins.getBuiltin(expr.func, ctx.arena, ctx.globals, ctx.vars)
+		if bm ~= nil then
+			local suf = if ac > 0 and isExprMultRet(ctx, cLv[af + ac - 1]) then "+" else ""
+			remark(ctx, "builtin %s%s/%d%s", if bo ~= nil then bo .. "." else "", bm, ac, suf)
+		end
+	end
+	if bfid == Builtins.LBF_SELECT_VARARG then
+		if not isMR and tc == 1 then
+			local areg = fastLocReg(ctx, cLv[af])
+			if areg < 0 then
+				areg = regs + 1
+				compileExprTempTop(ctx, cLv[af], areg)
+			end
+			local fcL = bcbEmitLabel(cBc)
+			bcbEmitABC(cBc, OP.LOP_FASTCALL1, Builtins.LBF_SELECT_VARARG, areg, 0)
+			compileExpr(ctx, expr.func, regs, true)
+			if areg ~= regs + 1 then
+				bcbEmitABC(cBc, OP.LOP_MOVE, regs + 1, areg, 0)
+			end
+			bcbEmitABC(cBc, OP.LOP_GETVARARGS, regs + 2, 0, 0)
+			D.patchSkipCOrThrow(ctx, cNodes[expr.func], fcL, bcbEmitLabel(cBc))
+			bcbEmitABC(cBc, OP.LOP_CALL, regs, 0, 2)
+			finishCall(target, regs, 1, isTop)
+			ctx.regTop = oldTop
+			return
+		end
+		bfid = -1
+	elseif
+		bfid == Builtins.LBF_BIT32_EXTRACT
+		and ac == 3
+		and cCT[cLv[af + 1]] == CT.Number
+		and cCT[cLv[af + 2]] == CT.Number
+	then
+		local fi, wi = math.modf(cCV[cLv[af + 1]] :: number), math.modf(cCV[cLv[af + 2]] :: number)
 		if fi >= 0 and wi > 0 and fi + wi <= 32 then
-			local fwp = bit32.bor(fi, bit32.lshift(wi - 1, 5))
-			local cid = ctx.bytecode:addConstantNumber(fwp)
-			checkConstantNode(ctx, cid, exprId)
-			compileExprFastcallN(
-				ctx,
-				exprId,
-				target,
-				targetCount,
-				isTargetTop,
-				isMultRet,
-				regs,
-				Builtins.LBF_BIT32_EXTRACTK,
-				cid
-			)
-			return true, bfid
+			local cid = bcbAddConstNum(cBc, bit32.bor(fi, bit32.lshift(wi - 1, 5)))
+			checkConst(ctx, cid, eid)
+			compileExprFastcallN(ctx, eid, target, tc, isTop, isMR, regs, Builtins.LBF_BIT32_EXTRACTK, cid)
+			ctx.regTop = oldTop
+			return
 		end
 	end
-
-	local maxFastcallArgs = 2
-	if bfid >= 0 and argsCount == 3 then
-		local listValues = ctx.listValues
-		for i = 0, argsCount - 1 do
-			if fastExprLocalReg(ctx, listValues[argsFirst + i]) >= 0 then
-				maxFastcallArgs = 3
-				break
+	if bfid >= 0 and ac >= 1 and ac <= 3 then
+		if
+			ac <= 2
+			or fastLocReg(ctx, cLv[af]) >= 0
+			or fastLocReg(ctx, cLv[af + 1]) >= 0
+			or fastLocReg(ctx, cLv[af + 2]) >= 0
+		then
+			local lastM = isExprMultRet(ctx, cLv[af + ac - 1])
+			local info = if lastM and optL >= 2 then CompilerBuiltins.getBuiltinInfo(bfid) else nil
+			if
+				not lastM
+				or (info ~= nil and ac == info.params and bit32.btest(info.flags, CompilerBuiltins.Flag_NoneSafe))
+			then
+				compileExprFastcallN(ctx, eid, target, tc, isTop, isMR, regs, bfid)
+				ctx.regTop = oldTop
+				return
 			end
 		end
 	end
-
-	if bfid >= 0 and argsCount >= 1 and argsCount <= maxFastcallArgs then
-		if not isExprMultRet(ctx, ctx.listValues[argsFirst + argsCount - 1]) then
-			compileExprFastcallN(ctx, exprId, target, targetCount, isTargetTop, isMultRet, regs, bfid)
-			return true, bfid
-		elseif ctx.optimizationLevel >= 2 then
-			local info = CompilerBuiltins.getBuiltinInfo(bfid)
-			if argsCount == info.params and bit32.band(info.flags, CompilerBuiltins.Flag_NoneSafe) ~= 0 then
-				compileExprFastcallN(ctx, exprId, target, targetCount, isTargetTop, isMultRet, regs, bfid)
-				return true, bfid
-			end
+	local fastPcall = -1
+	if optL >= 1 and not expr.self and cKinds[expr.func] == K_Glb then
+		local fn = cNodes[expr.func]
+		if (ctx.globals[fn.name] or 0) ~= GlobalState.Written then
+			local gn = cSym[fn.name]
+			fastPcall = if gn == "pcall" and ac >= 1 then 0 elseif gn == "xpcall" and ac >= 2 then 1 else -1
 		end
 	end
-
-	return false, bfid
-end
-
-@native
-local function compileCallFuncAndArgs(
-	ctx: CompilerCtx,
-	expr: PublicTypes.Node,
-	bfid: number,
-	fastPcallId: number,
-	regs: number,
-	selfOffset: number,
-	argsFirst: number,
-	argsCount: number
-): (number, boolean, boolean)
-	local selfreg = 0
+	local selfreg, multCall, constructCall = 0, false, false
 	if expr.self then
-		assert(ctx.kinds[expr.func] == K.AstExprIndexName, "method call func must be IndexName")
-		local fi = ctx.nodes[expr.func]
-		local reg = fastExprLocalReg(ctx, fi.expr)
-		if reg >= 0 then
-			selfreg = reg
-		else
+		local fi = cNodes[expr.func]
+		selfreg = fastLocReg(ctx, fi.expr)
+		if selfreg < 0 then
 			selfreg = regs
 			compileExprTempTop(ctx, fi.expr, selfreg)
 		end
-	elseif bfid < 0 and fastPcallId < 0 then
+	elseif bfid < 0 and fastPcall < 0 then
 		compileExprTempTop(ctx, expr.func, regs)
 	end
-
-	local multCall = false
-	local constructCall = false
-
-	if ctx.flags.DebugLuauUserDefinedClasses and not expr.self and expr.tableCall and bfid < 0 and fastPcallId < 0 then
-		assert(argsCount == 1, "table call requires 1 argument")
-		local arg0Id = ctx.listValues[argsFirst]
-		assert(ctx.kinds[arg0Id] == K.AstExprTable, "table call argument must be AstExprTable")
-		local arg = regs + 1
-		local savedTop = ctx.regTop
-		ctx.regTop = arg + 1
-		compileExprTable(ctx, arg0Id, arg, true, regs)
-		ctx.regTop = savedTop
-		constructCall = true
-	else
-		local listValues = ctx.listValues
-		for i = 0, argsCount - 1 do
-			local argId = listValues[argsFirst + i]
-			local dst = regs + 1 + selfOffset + i
-			if i + 1 == argsCount then
-				multCall = compileExprTempMultRet(ctx, argId, dst)
-			else
-				compileExprTempTop(ctx, argId, dst)
-			end
+	if ctx.flagDebugClasses and not expr.self and expr.tableCall and bfid < 0 and fastPcall < 0 then
+		local saved = ctx.regTop
+		ctx.regTop = regs + 2
+		compileExprTable(ctx, cLv[af], regs + 1, true, regs)
+		ctx.regTop, constructCall = saved, true
+	elseif ac > 0 then
+		for i = 0, ac - 2 do
+			compileExprTempTop(ctx, cLv[af + i], regs + 1 + sOff + i)
 		end
+		multCall = compileExprTempMultRet(ctx, cLv[af + ac - 1], regs + sOff + ac)
 	end
-
-	return selfreg, multCall, constructCall
-end
-
-@native
-local function emitCallPreambles(
-	ctx: CompilerCtx,
-	expr: PublicTypes.Node,
-	bfid: number,
-	fastPcallId: number,
-	regs: number,
-	selfreg: number,
-	argsCount: number,
-	multCall: boolean
-)
-	fastDebugLineEnd(ctx, expr.func)
-
+	fastDbgAt(ctx, cFinishes, expr.func)
 	if expr.self then
-		assert(ctx.kinds[expr.func] == K.AstExprIndexName, "method call func must be IndexName")
-		local fi = ctx.nodes[expr.func]
+		local fi = cNodes[expr.func]
 		if fi.indexStart ~= nil then
-			fastDebugLineOffset(ctx, fi.indexStart)
+			fastDbgOff(ctx, fi.indexStart)
 		end
 		if ctx.flagDebugClasses and fi.privateAccess then
-			compilePrivateFieldAccess(ctx, fi, regs, selfreg, true)
+			D.compilePrivateFieldAccess(ctx, fi, regs, selfreg, true)
 		else
-			local cid, h = addConstantSym(ctx, fi.index)
-			checkConstantNode(ctx, cid, expr.func)
-
-			ctx.bytecode:emitABC(Opcodes.LOP_NAMECALL, regs, selfreg, h)
-			ctx.bytecode:emitAux(cid)
-
-			hintTemporaryExprRegType(ctx, fi.expr, selfreg, Types.LBC_TYPE_TABLE, 2)
+			local cid, h = addConstSym(ctx, fi.index)
+			checkConst(ctx, cid, expr.func)
+			emitABCAux(OP.LOP_NAMECALL, regs, selfreg, h, cid)
+			hintTempType(ctx, fi.expr, selfreg, TY_TBL, 2)
 		end
-	elseif bfid >= 0 or fastPcallId >= 0 then
-		local fastcallLabel = ctx.bytecode:emitLabel()
-		if fastPcallId >= 0 then
-			local explicitArgs = argsCount - (if multCall then 1 else 0)
-			ctx.bytecode:emitABC(Opcodes.LOP_FASTPCALL, fastPcallId, explicitArgs, 0)
-		else
-			ctx.bytecode:emitABC(Opcodes.LOP_FASTCALL, bfid, 0, 0)
-		end
-
-		compileExprTemp(ctx, expr.func, regs)
-
-		local callLabel = ctx.bytecode:emitLabel()
-		patchSkipCOrThrow(ctx, ctx.nodes[expr.func], fastcallLabel, callLabel)
+	elseif bfid >= 0 or fastPcall >= 0 then
+		local fcL, isP = bcbEmitLabel(cBc), fastPcall >= 0
+		local fop, fa, fb =
+			if isP then OP.LOP_FASTPCALL else OP.LOP_FASTCALL,
+			if isP then fastPcall else bfid,
+			if isP then ac - (if multCall then 1 else 0) else 0
+		bcbEmitABC(cBc, fop, fa, fb, 0)
+		compileExpr(ctx, expr.func, regs, true)
+		D.patchSkipCOrThrow(ctx, cNodes[expr.func], fcL, bcbEmitLabel(cBc))
 	end
-end
-
-@native
-local function emitCallInstruction(
-	ctx: CompilerCtx,
-	expr: PublicTypes.Node,
-	bfid: number,
-	fastPcallId: number,
-	regs: number,
-	selfOffset: number,
-	argsCount: number,
-	targetCount: number,
-	multCall: boolean,
-	isMultRet: boolean,
-	constructCall: boolean
-)
-	local jumpLabel = ctx.bytecode:emitLabel()
+	local jumpL = bcbEmitLabel(cBc)
 	if constructCall then
-		assert(not expr.self, "construct call cannot be method call")
-		ctx.bytecode:emitABC(Opcodes.LOP_FINCONSTRUCT, regs + 1, 0, 0)
+		bcbEmitABC(cBc, OP.LOP_FINCONSTRUCT, regs + 1, 0, 0)
 	end
-
-	local callLabel = ctx.bytecode:emitLabel()
-	local curFunc = ctx.currentFunctionNode
-	local canInline = (curFunc ~= nil and curFunc.functionDepth ~= 0) and not multCall and not isMultRet
-	if (bfid < 0 and fastPcallId < 0) and canInline and not constructCall then
-		local fbSlot = ctx.bytecode:addCallTargetSlot(ctx.bytecode.insnCount)
-		ctx.bytecode:emitABC(
-			Opcodes.LOP_CALLFB,
-			regs,
-			if multCall then 0 else selfOffset + argsCount + 1,
-			if isMultRet then 0 else targetCount + 1
-		)
-		ctx.bytecode:emitAux(fbSlot)
+	local callL, cf = bcbEmitLabel(cBc), ctx.currentFunctionNode
+	local nArgs, nRets = if multCall then 0 else sOff + ac + 1, if isMR then 0 else tc + 1
+	local useFB = bfid < 0
+		and fastPcall < 0
+		and cf ~= nil
+		and cf.functionDepth ~= 0
+		and not multCall
+		and not isMR
+		and not constructCall
+	if useFB then
+		emitABCAux(OP.LOP_CALLFB, regs, nArgs, nRets, cBc:addCallTargetSlot(cBc.insnCount))
 	else
-		ctx.bytecode:emitABC(
-			Opcodes.LOP_CALL,
-			regs,
-			if multCall then 0 else selfOffset + argsCount + 1,
-			if isMultRet then 0 else targetCount + 1
-		)
+		bcbEmitABC(cBc, OP.LOP_CALL, regs, nArgs, nRets)
 	end
-
 	if constructCall then
-		patchSkipCOrThrow(ctx, expr, jumpLabel, callLabel)
+		D.patchSkipCOrThrow(ctx, expr, jumpL, callL)
 	end
-end
-
-@native
-local function resolveBuiltinCallId(
-	ctx: CompilerCtx,
-	exprId: number,
-	expr: PublicTypes.Node,
-	argsFirst: number,
-	argsCount: number
-): number
-	local bfid = -1
-	if ctx.optimizationLevel >= 1 and not expr.self then
-		local id = ctx.builtins[exprId]
-		if id ~= nil and id ~= Builtins.LBF_NONE then
-			bfid = id
-		end
-	end
-	if bfid >= 0 and ctx.bytecode:needsDebugRemarks() then
-		emitBuiltinRemark(ctx, expr, argsFirst, argsCount)
-	end
-	return bfid
-end
-
-@native
-local function detectFastPcall(ctx: CompilerCtx, expr: PublicTypes.Node, argsCount: number): number
-	if ctx.optimizationLevel >= 1 and not expr.self then
-		if ctx.kinds[expr.func] == K.AstExprGlobal then
-			local fnNode = ctx.nodes[expr.func]
-			if CompilerBuiltins.getGlobalState(ctx.globals, fnNode.name) ~= GlobalState.Written then
-				local gname = ctx.symbols[fnNode.name]
-				if gname == "pcall" and argsCount >= 1 or gname == "xpcall" and argsCount >= 2 then
-					return if gname == "pcall" then 0 else 1
-				end
-			end
-		end
-	end
-	return -1
-end
-
-@native
-function compileExprCall(
-	ctx: CompilerCtx,
-	exprId: number,
-	target: number,
-	targetCount: number,
-	targetTop: boolean?,
-	multRet: boolean?
-)
-	local isTargetTop = targetTop == true
-	local isMultRet = multRet == true
-	assert(targetCount < 255, "targetCount must be < 255")
-	assert(not isTargetTop or target + targetCount == ctx.regTop, "targetTop mismatch")
-
-	fastDebugLine(ctx, exprId)
-	local expr = ctx.nodes[exprId]
-
-	if ctx.flags.LuauCompileRequireNoInline and not expr.self then
-		if ctx.kinds[expr.func] == K.AstExprGlobal and ctx.symbols[ctx.nodes[expr.func].name] == "require" then
-			ctx.hasRequire = true
-		end
-	end
-
-	if
-		ctx.optimizationLevel >= 2
-		and not expr.self
-		and tryInlineCallExpr(ctx, exprId, expr, target, targetCount, isMultRet)
-	then
-		return
-	end
-
-	local oldTop = ctx.regTop
-	local argsFirst = if expr.args ~= 0 then ctx.listFirsts[expr.args] else 0
-	local argsCount = if expr.args ~= 0 then ctx.listCounts[expr.args] else 0
-	local selfOffset = if expr.self then 1 else 0
-	local regCount = math.max(1 + selfOffset + argsCount, targetCount)
-
-	local regs = if isTargetTop
-		then allocReg(ctx, exprId, regCount - targetCount) - targetCount
-		else allocReg(ctx, exprId, regCount)
-
-	local bfid = resolveBuiltinCallId(ctx, exprId, expr, argsFirst, argsCount)
-	local handledFastcall: boolean
-	handledFastcall, bfid = tryCompileFastcallExpr(
-		ctx,
-		exprId,
-		bfid,
-		argsFirst,
-		argsCount,
-		target,
-		targetCount,
-		isTargetTop,
-		isMultRet,
-		regs
-	)
-	if handledFastcall then
-		ctx.regTop = oldTop
-		return
-	end
-
-	local fastPcallId = detectFastPcall(ctx, expr, argsCount)
-	local selfreg, multCall, constructCall =
-		compileCallFuncAndArgs(ctx, expr, bfid, fastPcallId, regs, selfOffset, argsFirst, argsCount)
-
-	emitCallPreambles(ctx, expr, bfid, fastPcallId, regs, selfreg, argsCount, multCall)
-	emitCallInstruction(
-		ctx,
-		expr,
-		bfid,
-		fastPcallId,
-		regs,
-		selfOffset,
-		argsCount,
-		targetCount,
-		multCall,
-		isMultRet,
-		constructCall
-	)
-
-	if not isTargetTop then
-		moveCallResults(ctx, target, regs, targetCount)
-	end
+	finishCall(target, regs, tc, isTop)
 	ctx.regTop = oldTop
 end
-
-@native
-local function shouldShareClosure(ctx: CompilerCtx, funcId: number): boolean
+local function shouldShareClosure(ctx: Ctx, funcId: number): boolean
 	local cache = ctx.shareClosureCache
-	local cached = cache[funcId]
-	if cached ~= nil then
-		return cached
-	end
-	local visiting = ctx.shareClosureVisiting
-	if visiting[funcId] then
+	if cache[funcId] ~= nil then
+		return cache[funcId]
+	elseif ctx.shareClosureVisiting[funcId] then
 		return true
 	end
 	local f = ctx.functions[funcId]
 	if not f then
 		return false
-	end
-	if ctx.flagDebugClasses and ctx.enclosingClasses[funcId] ~= nil then
+	elseif ctx.flagDebugClasses and ctx.enclosingClasses[funcId] ~= nil then
 		cache[funcId] = false
 		return false
 	end
-	visiting[funcId] = true
-	local vars = ctx.vars
-	local varOwner = vars.owner
-	local varWritten = vars.written
-	local varInit = vars.init
-	local res = true
+	ctx.shareClosureVisiting[funcId] = true
+	local vo, vw, vi, res = ctx.vars.owner, ctx.vars.written, ctx.vars.init, true
 	for _, uv in f.upvals do
 		if uv == kInvalidUpvalue then
 			continue
-		end
-		if varOwner[uv] == nil or varWritten[uv] then
+		elseif vo[uv] == nil or vw[uv] then
 			res = false
 			break
 		end
-		local b = ctx.bindings[uv]
+		local b = cBind[uv]
 		if b.functionDepth ~= 0 or b.loopDepth ~= 0 then
-			local initId = varInit[uv]
-			local uf = if initId ~= 0 and ctx.kinds[initId] == K.AstExprFunction then initId else 0
-			if uf == 0 then
-				res = false
-				break
-			end
-			if uf ~= funcId and not shouldShareClosure(ctx, uf) then
+			local uf = if vi[uv] ~= 0 and cKinds[vi[uv]] == K_Fn then vi[uv] else 0
+			if uf == 0 or (uf ~= funcId and not shouldShareClosure(ctx, uf)) then
 				res = false
 				break
 			end
 		end
 	end
-	visiting[funcId] = nil
-	cache[funcId] = res
+	ctx.shareClosureVisiting[funcId], cache[funcId] = nil, res
 	return res
 end
-
-@native
-function compileExprFunction(ctx: CompilerCtx, exprId: number, target: number, classReg: number?)
-	local oldTop = ctx.regTop
-	local expr = ctx.nodes[exprId]
-	local f = ctx.functions[exprId]
-	assert(f, "missing function info")
-
-	local pid = ctx.bytecode:addChildFunction(f.id)
+function compileExprFunction(ctx: Ctx, eid: number, target: number, classReg: number?)
+	local oldTop, expr = ctx.regTop, cNodes[eid]
+	local f = assert(ctx.functions[eid], "missing function info")
+	local pid = cBc:addChildFunction(f.id)
 	if pid < 0 then
-		raiseCompileError(ctx, expr.start, expr.finish, "Exceeded closure limit; simplify the code to compile")
+		D.raiseCompileError(ctx, expr.start, expr.finish, "Exceeded closure limit; simplify the code to compile")
 	end
-
-	local upvals = f.upvals
+	local upvals, capTypes, capData = f.upvals, ctx.captureTypes, ctx.captureData
 	local upvalCount = #upvals
-	local captureTypes = ctx.captureTypes
-	local captureData = ctx.captureData
 	if upvalCount > 0 then
-		local resolvedClassReg = if classReg ~= nil then classReg else kInvalidReg
-		local startUpval = 1
-		if ctx.flagDebugClasses then
-			local classes = ctx.enclosingClasses[exprId]
-			if classes then
-				local classCount = #classes
-				for j = 1, classCount - 1 do
-					captureTypes[j] = CaptureTypes.LCT_UPVAL
-					captureData[j] = j - 1
-				end
-				if resolvedClassReg ~= kInvalidReg then
-					captureTypes[classCount] = CaptureTypes.LCT_VAL
-					captureData[classCount] = resolvedClassReg
-				else
-					captureTypes[classCount] = CaptureTypes.LCT_UPVAL
-					captureData[classCount] = classCount - 1
-				end
-				startUpval = classCount + 1
+		local rClass, startUv = classReg or kInvalidReg, 1
+		if ctx.flagDebugClasses and ctx.enclosingClasses[eid] then
+			local cc = #ctx.enclosingClasses[eid]
+			for j = 1, cc - 1 do
+				capTypes[j], capData[j] = Captures.LCT_UPVAL, j - 1
 			end
+			local hasC = rClass ~= kInvalidReg
+			capTypes[cc] = if hasC then Captures.LCT_VAL else Captures.LCT_UPVAL
+			capData[cc], startUv = if hasC then rClass else cc - 1, cc + 1
 		end
-
-		local varWritten = ctx.vars.written
-		for i = startUpval, upvalCount do
+		local vw = ctx.vars.written
+		for i = startUv, upvalCount do
 			local uv = upvals[i]
-			local b = ctx.bindings[uv]
-			assert(b.functionDepth < expr.functionDepth, "invalid upvalue function depth")
-			local reg = getLocalReg(ctx, uv)
-			if reg >= 0 then
-				local immutable = not varWritten[uv]
-				captureTypes[i] = if immutable then CaptureTypes.LCT_VAL else CaptureTypes.LCT_REF
-				captureData[i] = reg
-			elseif ctx.locstantTypes[uv] ~= nil and ctx.locstantTypes[uv] ~= ConstantType.Unknown then
-				local ut = ctx.locstantTypes[uv]
-				local uc = ctx.locstantVals[uv]
-				local cReg = allocReg(ctx, exprId, 1)
-				compileExprConstant(ctx, exprId, ut, uc, cReg)
-				captureTypes[i] = CaptureTypes.LCT_VAL
-				captureData[i] = cReg
+			if cLA[uv] then
+				capTypes[i], capData[i] = if not vw[uv] then Captures.LCT_VAL else Captures.LCT_REF, cLR[uv]
+			elseif ctx.locstantTypes[uv] ~= nil and ctx.locstantTypes[uv] ~= CT_Unk then
+				local cReg = allocReg(ctx, eid, 1)
+				compileExprConstant(ctx, eid, ctx.locstantTypes[uv], ctx.locstantVals[uv], cReg)
+				capTypes[i], capData[i] = Captures.LCT_VAL, cReg
 			else
-				assert(b.functionDepth < expr.functionDepth - 1, "invalid transitive upvalue function depth")
-				local uid = getUpval(ctx, uv)
-				captureTypes[i] = CaptureTypes.LCT_UPVAL
-				captureData[i] = uid
+				capTypes[i], capData[i] = Captures.LCT_UPVAL, D.getUpval(ctx, uv)
 			end
 		end
-
 		if ctx.flagDebugClasses and upvalCount >= kMaxUpvalueCount then
-			local dbgNameId = expr.debugname
-			local dbgName: string = if type(dbgNameId) == "number" and dbgNameId ~= 0
-				then ctx.symbols[dbgNameId]
-				else ""
-			raiseCompileError(
-				ctx,
-				expr.start,
-				expr.finish,
-				string.format(
-					"Out of upvalue registers when trying to allocate %s: exceeded limit %d",
-					dbgName,
-					kMaxUpvalueCount
-				)
-			)
+			local dn = if type(expr.debugname) == "number" and expr.debugname ~= 0 then cSym[expr.debugname] else ""
+			local fmt = "Out of upvalue registers when trying to allocate %s: exceeded limit %d"
+			D.raiseCompileError(ctx, expr.start, expr.finish, string.format(fmt, dn, kMaxUpvalueCount))
 		end
 	end
-
 	local shared = -1
-	if ctx.optimizationLevel >= 1 and shouldShareClosure(ctx, exprId) and not ctx.setfenvUsed then
-		local cid = ctx.bytecode:addConstantClosure(f.id)
-		if cid >= 0 and cid < 32768 then
-			shared = cid
-		end
+	if ctx.optimizationLevel >= 1 and shouldShareClosure(ctx, eid) and not ctx.setfenvUsed then
+		local cid = cBc:addConstantClosure(f.id)
+		shared = if cid >= 0 and cid < 32768 then cid else -1
 	end
-
-	if shared < 0 and ctx.bytecode:needsDebugRemarks() then
-		ctx.bytecode:addDebugRemark(string.format("allocation: closure with %d upvalues", upvalCount))
+	if shared < 0 then
+		remark(ctx, "allocation: closure with %d upvalues", upvalCount)
 	end
-
-	if shared >= 0 then
-		ctx.bytecode:emitAD(Opcodes.LOP_DUPCLOSURE, target, shared)
-	else
-		ctx.bytecode:emitAD(Opcodes.LOP_NEWCLOSURE, target, pid)
-	end
-
+	local cop, cd = if shared >= 0 then OP.LOP_DUPCLOSURE else OP.LOP_NEWCLOSURE, if shared >= 0 then shared else pid
+	bcbEmitAD(cBc, cop, target, cd)
 	for i = 1, upvalCount do
-		ctx.bytecode:emitABC(Opcodes.LOP_CAPTURE, captureTypes[i], captureData[i], 0)
+		bcbEmitABC(cBc, OP.LOP_CAPTURE, capTypes[i], capData[i], 0)
 	end
 	ctx.regTop = oldTop
 end
-
-@native
 function compileLValueIndexUnboxed(
-	ctx: CompilerCtx,
+	ctx: Ctx,
 	reg: number,
 	indexId: number
-): (number, number, number, string?, number, number, number)
-	local ct, cv = getConstant(ctx, indexId)
-	local indexNode = ctx.nodes[indexId]
-	if ct == ConstantType.Number then
-		local numVal = cv :: number
-		if numVal >= 1 and numVal <= 256 and math.floor(numVal) == numVal then
-			return LValueKind.IndexNumber, reg, math.floor(numVal) - 1, nil, 0, indexNode.start, indexNode.finish
-		end
-	elseif ct == ConstantType.String then
-		return LValueKind.IndexName, reg, 0, cv :: string, 0, indexNode.start, indexNode.finish
+): (number, number, number, any, number, number)
+	local ct, cv, n = cCT[indexId] or CT_Unk, cCV[indexId], cNodes[indexId]
+	if ct == CT.Number and (cv :: number) >= 1 and (cv :: number) <= 256 and math.floor(cv :: number) == cv then
+		return LV_IDXNUM, reg, math.floor(cv :: number) - 1, nil, n.start, n.finish
+	elseif ct == CT.String then
+		return LV_IDXN, reg, 0, cv :: string, n.start, n.finish
 	end
-	return LValueKind.IndexExpr, reg, compileExprAuto(ctx, indexId), nil, 0, indexNode.start, indexNode.finish
+	return LV_IDXE, reg, compileExprAuto(ctx, indexId), nil, n.start, n.finish
 end
-
-@native
-function compileLValueUnboxed(
-	ctx: CompilerCtx,
-	nodeId: number
-): (number, number, number, string?, number, number, number)
-	fastDebugLine(ctx, nodeId)
-	local n = ctx.nodes[nodeId]
+function compileLValueUnboxed(ctx: Ctx, id: number): (number, number, number, any, number, number)
+	fastDbgAt(ctx, cStarts, id)
+	local n = cNodes[id]
 	local k = n.kind
-	if k == K.AstExprLocal then
-		local localId = n["local"]
-		local b = ctx.bindings[localId]
+	if k == K_Loc then
+		local lid = n["local"]
+		local b = cBind[lid]
 		if
-			ctx.flags.LuauExportValueSyntax
+			ctx.flagExportValue
 			and b.isExported
-			and (not ctx.flags.LuauOptimizeExportTable or not ctx.exports.exportedFunctions[localId])
+			and (not ctx.flags.LuauOptimizeExportTable or not ctx.exports.exportedFunctions[lid])
 		then
-			local tableReg = getExportTableReg(ctx, nodeId)
-			return LValueKind.IndexName, tableReg, 0, ctx.symbols[b.name], b.name, n.start, n.finish
+			return LV_IDXN, D.getExportTableReg(ctx, id), 0, b.name, n.start, n.finish
+		elseif cLA[lid] then
+			return LV_LOC, cLR[lid], 0, nil, n.start, n.finish
 		end
-		local reg = fastExprLocalReg(ctx, nodeId)
-		if reg >= 0 then
-			return LValueKind.Local, reg, 0, nil, 0, n.start, n.finish
-		else
-			assert(n.upvalue, "expected upvalue")
-			return LValueKind.Upvalue, 0, getUpval(ctx, localId), nil, 0, n.start, n.finish
-		end
-	elseif k == K.AstExprGlobal then
-		return LValueKind.Global, 0, 0, ctx.symbols[n.name], n.name, n.start, n.finish
-	elseif k == K.AstExprIndexName then
+		return LV_UPV, 0, D.getUpval(ctx, lid), nil, n.start, n.finish
+	elseif k == K_Glb then
+		return LV_GLB, 0, 0, n.name, n.start, n.finish
+	elseif k == K_IdxN then
 		if ctx.flagDebugClasses and n.privateAccess then
-			return LValueKind.PrivateField, compileExprAuto(ctx, n.expr), n.index, nil, 0, n.start, n.finish
+			return LV_PRIV, compileExprAuto(ctx, n.expr), n.index, nil, n.start, n.finish
 		end
-		return LValueKind.IndexName, compileExprAuto(ctx, n.expr), 0, ctx.symbols[n.index], n.index, n.start, n.finish
-	elseif k == K.AstExprIndexExpr then
-		local reg = compileExprAuto(ctx, n.expr)
-		return compileLValueIndexUnboxed(ctx, reg, n.index)
-	else
-		error("Unknown assignment expression")
+		return LV_IDXN, compileExprAuto(ctx, n.expr), 0, n.index, n.start, n.finish
+	elseif k == K_IdxE then
+		return compileLValueIndexUnboxed(ctx, compileExprAuto(ctx, n.expr), n.index)
 	end
+	error("Unknown assignment expression")
 end
-
-@native
 function compileLValueUseUnboxed(
-	ctx: CompilerCtx,
+	ctx: Ctx,
 	k: number,
-	lvReg: number,
-	lvAux: number,
-	lvName: string?,
-	lvSymId: number,
-	lvStart: number,
-	lvFinish: number,
+	lr: number,
+	la: number,
+	lkey: any,
+	s: number,
+	f: number,
 	reg: number,
 	set: boolean,
-	targetExprId: number
+	tid: number
 )
-	fastDebugLineOffset(ctx, lvStart)
-	if k == LValueKind.Local then
-		if set then
-			ctx.bytecode:emitABC(Opcodes.LOP_MOVE, lvReg, reg, 0)
+	fastDbgOff(ctx, s)
+	if k == LV_LOC then
+		bcbEmitABC(cBc, OP.LOP_MOVE, if set then lr else reg, if set then reg else lr, 0)
+	elseif k == LV_UPV then
+		bcbEmitABC(cBc, if set then OP.LOP_SETUPVAL else OP.LOP_GETUPVAL, reg, la, 0)
+	elseif k == LV_GLB or k == LV_IDXN then
+		local cid: number, h: number
+		if type(lkey) == "number" then
+			cid, h = addConstSym(ctx, lkey)
 		else
-			ctx.bytecode:emitABC(Opcodes.LOP_MOVE, reg, lvReg, 0)
-		end
-	elseif k == LValueKind.Upvalue then
-		ctx.bytecode:emitABC(if set then Opcodes.LOP_SETUPVAL else Opcodes.LOP_GETUPVAL, reg, lvAux, 0)
-	elseif k == LValueKind.Global then
-		local cid: number
-		local h: number
-		if lvSymId ~= 0 then
-			cid, h = addConstantSym(ctx, lvSymId)
-		else
-			local name = lvName :: string
-			cid = ctx.bytecode:addConstantString(name)
-			h = BytecodeBuilder.getStringHash(name)
+			local str = (lkey :: string?) or ""
+			cid, h = bcbAddConstStr(cBc, str), BytecodeBuilder.getStringHash(str)
 		end
 		if cid < 0 then
-			raiseCompileError(ctx, lvStart, lvFinish, "Exceeded constant limit; simplify the code to compile")
+			D.raiseCompileError(ctx, s, f, "Exceeded constant limit; simplify the code to compile")
 		end
-		ctx.bytecode:emitABC(if set then Opcodes.LOP_SETGLOBAL else Opcodes.LOP_GETGLOBAL, reg, 0, h)
-		ctx.bytecode:emitAux(cid)
-	elseif k == LValueKind.IndexName then
-		local cid: number
-		local h: number
-		if lvSymId ~= 0 then
-			cid, h = addConstantSym(ctx, lvSymId)
+		if k == LV_GLB then
+			emitABCAux(if set then OP.LOP_SETGLOBAL else OP.LOP_GETGLOBAL, reg, 0, h, cid)
 		else
-			local name = lvName :: string
-			cid = ctx.bytecode:addConstantString(name)
-			h = BytecodeBuilder.getStringHash(name)
+			emitABCAux(if set then OP.LOP_SETTABLEKS else OP.LOP_GETTABLEKS, reg, lr, h, cid)
+			if tid ~= 0 then
+				hintTempType(ctx, cNodes[tid].expr, lr, TY_TBL, 2)
+			end
 		end
-		if cid < 0 then
-			raiseCompileError(ctx, lvStart, lvFinish, "Exceeded constant limit; simplify the code to compile")
+	elseif k == LV_IDXNUM then
+		bcbEmitABC(cBc, if set then OP.LOP_SETTABLEN else OP.LOP_GETTABLEN, reg, lr, la)
+		if tid ~= 0 then
+			hintTempType(ctx, cNodes[tid].expr, lr, TY_TBL, 1)
 		end
-		ctx.bytecode:emitABC(if set then Opcodes.LOP_SETTABLEKS else Opcodes.LOP_GETTABLEKS, reg, lvReg, h)
-		ctx.bytecode:emitAux(cid)
-		if targetExprId ~= 0 and ctx.kinds[targetExprId] == K.AstExprIndexName then
-			hintTemporaryExprRegType(ctx, ctx.nodes[targetExprId].expr, lvReg, Types.LBC_TYPE_TABLE, 2)
+	elseif k == LV_IDXE then
+		bcbEmitABC(cBc, if set then OP.LOP_SETTABLE else OP.LOP_GETTABLE, reg, lr, la)
+		if tid ~= 0 then
+			local te = cNodes[tid]
+			hintTempType(ctx, te.expr, lr, TY_TBL, 1)
+			hintTempType(ctx, te.index, la, TY_NUM, 1)
 		end
-	elseif k == LValueKind.IndexNumber then
-		ctx.bytecode:emitABC(if set then Opcodes.LOP_SETTABLEN else Opcodes.LOP_GETTABLEN, reg, lvReg, lvAux)
-		if targetExprId ~= 0 and ctx.kinds[targetExprId] == K.AstExprIndexExpr then
-			hintTemporaryExprRegType(ctx, ctx.nodes[targetExprId].expr, lvReg, Types.LBC_TYPE_TABLE, 1)
-		end
-	elseif k == LValueKind.IndexExpr then
-		ctx.bytecode:emitABC(if set then Opcodes.LOP_SETTABLE else Opcodes.LOP_GETTABLE, reg, lvReg, lvAux)
-		if targetExprId ~= 0 and ctx.kinds[targetExprId] == K.AstExprIndexExpr then
-			local te = ctx.nodes[targetExprId]
-			hintTemporaryExprRegType(ctx, te.expr, lvReg, Types.LBC_TYPE_TABLE, 1)
-			hintTemporaryExprRegType(ctx, te.index, lvAux, Types.LBC_TYPE_NUMBER, 1)
-		end
-	elseif k == LValueKind.PrivateField then
-		assert(ctx.flagDebugClasses, "classes flag must be enabled")
-		local offset, classNest, isStatic = computePrivateFieldInfo(ctx, lvAux, lvStart, lvFinish)
-		if isStatic and set then
-			raiseCompileError(ctx, lvStart, lvFinish, "Attempt to assign static field of a class")
-		end
-		ctx.bytecode:emitABC(
-			if set then Opcodes.LOP_SETPRIVATEFIELD else Opcodes.LOP_GETPRIVATEFIELD,
-			reg,
-			lvReg,
-			classNest
-		)
-		ctx.bytecode:emitAux(offset)
+	elseif k == LV_PRIV and ctx.flagDebugClasses then
+		local off, nest, isStat = D.computePrivateFieldInfo(ctx, la, s, f)
+		local pop = if set then OP.LOP_SETPRIVATEFIELD else OP.LOP_GETPRIVATEFIELD
+		emitABCAux(pop, reg, lr, nest, bit32.bor(if isStat then 256 else 0, off))
+	else
+		error("Unexpected lvalue kind")
 	end
 end
 
 return table.freeze({
 	bind = bind,
-	unrollConcats = unrollConcats,
-	tryIndexConstantTable = tryIndexConstantTable,
+	setActiveCtx = setActiveCtx,
+	BIN_ARITH = BIN_ARITH,
+	BIN_ARITHK = BIN_ARITHK,
+	tryEmitImport = tryEmitImport,
 	getFunctionExpr = getFunctionExpr,
 	isExprMultRet = isExprMultRet,
+	unrollConcats = unrollConcats,
 	compileConditionValue = compileConditionValue,
 	compileExpr = compileExpr,
-	compileExprTemp = compileExprTemp,
 	compileExprAutoTemp = compileExprAutoTemp,
 	compileExprAuto = compileExprAuto,
 	compileExprSide = compileExprSide,
@@ -2703,7 +1373,6 @@ return table.freeze({
 	compileExprVarargs = compileExprVarargs,
 	compileExprCall = compileExprCall,
 	compileExprFunction = compileExprFunction,
-	compileLValueIndexUnboxed = compileLValueIndexUnboxed,
 	compileLValueUnboxed = compileLValueUnboxed,
 	compileLValueUseUnboxed = compileLValueUseUnboxed,
 })
