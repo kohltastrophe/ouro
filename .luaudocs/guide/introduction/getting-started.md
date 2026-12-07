@@ -17,7 +17,7 @@ Add `Ouro` to `[dependencies]` in `wally.toml` and run `wally install`:
 
 ```toml
 [dependencies]
-Ouro = "kohltastrophe/ouro@0.1.1"
+Ouro = "kohltastrophe/ouro@0.1.2"
 ```
 
 Ouro installs as a `shared` dependency in `Packages`, available on both the Roblox server and client.
