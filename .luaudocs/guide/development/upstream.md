@@ -39,9 +39,9 @@ tools pinned in `rokit.toml`. CI and scheduled checks install the pinned `luau@0
 CLI and toolchain via `kohltastrophe/sert/actions/setup` instead of downloading an
 unpinned binary.
 
-## Daily Workflow
+## Weekly Workflow
 
-`.github/workflows/upstream.yml` runs daily at 13:17 UTC and can be started manually.
+`.github/workflows/upstream.yml` runs weekly on Thursdays at 13:17 UTC and can be started manually.
 It reads GitHub's latest stable official release, resolves its tag to an immutable
 commit, and downloads that source using the pinned `luau@0.749` runtime.
 
@@ -56,11 +56,10 @@ Statuses:
 | :--- | :--- |
 | `up-to-date` | Official release already matches the pin, and source checksums are verified. |
 | `candidate-passed` | Generated data and the existing implementation passed the corpus, and upstream changes were limited to data, tests, or licenses. Review before adoption. |
-| `needs-port` | `Ast`, `Common`, `Bytecode`, `Compiler`, or `VM` implementation/header/build/encoder changes, an unsupported generator format, a native build failure, or any lexer/parser/compiler/VM conformance mismatch requires port work. Job fails visibly. |
+| `needs-port` | `Ast`, `Common`, `Bytecode`, `Compiler`, or `VM` implementation/header/build/encoder changes, an unsupported generator format, a native build failure, or any lexer/parser/compiler/VM conformance mismatch requires port work. Opens or updates a tracking issue without failing the scheduled run (`--report-only`); local `tools/daily.py` runs still exit non-zero. |
 | `failed` | Release discovery/download or baseline validation failed. Job fails visibly. |
 
-The workflow has read-only repository permissions and never pushes, merges, or
-publishes. It becomes scheduled only after you publish it on a GitHub repository's
+The workflow never pushes, merges, or publishes repository changes (it only opens, updates, or closes its upstream tracking issue). It becomes scheduled only after you publish it on a GitHub repository's
 default branch with Actions enabled. GitHub schedules can be delayed and inactive
 public repositories may have schedules disabled.
 

@@ -1,13 +1,18 @@
 name: Official Luau release check
+
 on:
   schedule:
-    - cron: '17 13 * * *'
+    - cron: '17 13 * * 4'
   workflow_dispatch:
+
 permissions:
   contents: read
+  issues: write
+
 concurrency:
   group: official-luau-release
   cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -16,21 +21,87 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: kohltastrophe/sert/actions/setup@v0.3.0
+
+      - uses: kohltastrophe/sert/actions/setup@v0.4.0
+
       - name: Verify pinned upstream sources
         run: |
           python3 tools/fetch_upstream.py --output "$RUNNER_TEMP/luau-source"
           python3 tools/generate.py --source "$RUNNER_TEMP/luau-source" --verify-only
+
       - name: Generate and test the latest official release candidate
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 tools/daily.py --output "$RUNNER_TEMP/release-check"
+        run: python3 tools/daily.py --report-only --output "$RUNNER_TEMP/release-check"
+
       - name: Show release summary
         if: always()
         run: |
           if test -f "$RUNNER_TEMP/release-check/SUMMARY.md"; then
             cat "$RUNNER_TEMP/release-check/SUMMARY.md" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Sync upstream tracking issue
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          report = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "release-check/release-report.json").read_text())
+          status = report.get("status")
+          run_url = os.environ["RUN_URL"]
+          prefix = "chore(upstream): Luau "
+
+          raw = subprocess.run(
+              ["gh", "issue", "list", "--state", "open", "--search", f'"{prefix}" in:title', "--json", "number,title,body"],
+              check=True, capture_output=True, text=True,
+          ).stdout
+          existing = [i for i in json.loads(raw) if i["title"].startswith(prefix)]
+
+          if status == "up-to-date":
+              for issue in existing:
+                  subprocess.run(
+                      ["gh", "issue", "close", str(issue["number"]), "--comment", f"Upstream pin is now up to date ([run]({run_url}))."],
+                      check=True,
+                  )
+              raise SystemExit(0)
+
+          if status not in ("needs-port", "candidate-passed"):
+              raise SystemExit(0)
+
+          rel = report.get("release", {})
+          version = rel.get("version", "unknown")
+          commit = rel.get("commit", "")[:12]
+          changed = report.get("changedFiles", [])
+          title = f"{prefix}{version} ({status})"
+          lines = [
+              f"Official Luau release **{version}** (`{commit}`) detected with status **`{status}`**.",
+              "",
+              f"- Conformance passed: `{report.get('conformancePassed')}`",
+              f"- Workflow run & candidate artifact: {run_url}",
+          ]
+          if changed:
+              lines.append("")
+              lines.append("Changed upstream files:")
+              lines.extend(f"- `{p}`" for p in changed[:40])
+              if len(changed) > 40:
+                  lines.append(f"- ... (+{len(changed) - 40} more)")
+          body = "\n".join(lines) + "\n"
+
+          if existing:
+              issue = existing[0]
+              if issue["title"] != title or (issue.get("body") or "").strip() != body.strip():
+                  subprocess.run(
+                      ["gh", "issue", "edit", str(issue["number"]), "--title", title, "--body", body],
+                      check=True,
+                  )
+          else:
+              subprocess.run(["gh", "issue", "create", "--title", title, "--body", body], check=True)
+          PY
+
       - name: Upload candidate and evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

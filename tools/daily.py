@@ -59,6 +59,8 @@ def main():
     ap.add_argument('--luau', default='luau')
     ap.add_argument('--source', type=pathlib.Path)
     ap.add_argument('--release', type=pathlib.Path)
+    ap.add_argument('--report-only', action='store_true',
+                    help='exit 0 when status is needs-port instead of failing')
     args = ap.parse_args()
     if bool(args.source) != bool(args.release):
         ap.error('--source and --release must be supplied together')
@@ -83,7 +85,7 @@ def main():
     summary += 'Candidate artifacts require review before adoption. No repository changes are published.\n'
     (output / 'SUMMARY.md').write_text(summary)
     print(summary)
-    if report['status'] in ('needs-port', 'failed'):
+    if report['status'] == 'failed' or (report['status'] == 'needs-port' and not args.report_only):
         raise SystemExit(1)
 
 
