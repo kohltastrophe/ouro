@@ -207,7 +207,10 @@ class BenchmarkChartTests(unittest.TestCase):
         self.assertNotIn("Finu runs v9", full_svg)
 
     def test_dynamic_ouro_version_and_compare_formatter(self) -> None:
-        self.assertEqual(bench._ouro_version(), "0.1.1")
+        import tomllib
+
+        expected = tomllib.loads((bench.ROOT / "wally.toml").read_text(encoding="utf-8"))["package"]["version"]
+        self.assertEqual(bench._ouro_version(), expected)
         base = _sample_results()
         curr = _sample_results()
         curr["modes"]["codegen"]["vm"][0]["ouro"]["p50Ms"] = 0.8
