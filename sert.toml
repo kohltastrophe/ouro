@@ -7,7 +7,7 @@
 # Work against a sert checkout: put `[override] sert = "../sert"` in sert.local.toml (gitignored).
 
 [sert]
-version = "0.3.0"
+version = "0.4.0"
 
 [test]
 entries = ["tests/run.luau"]
