@@ -40,7 +40,7 @@ local function runAtAllOptLevels(source: string, env: { [any]: any }?, ...: any)
 	for _, opt in { 0, 1, 2 } do
 		local res = Parser.compileResult(source, { optimizationLevel = opt })
 		assert(res.status == "ok", res.error or "compile failed")
-		local fnFromBc, errBc = VM.loadBytecode(res.bytecode, { name = "=vmtest", env = env })
+		local fnFromBc, errBc = VM.loadBytecode(assert(res.bytecode), { name = "=vmtest", env = env })
 		assert(fnFromBc, errBc)
 		local protoMod = assert(res.builder, "missing builder"):toProtoModule()
 		local fnFromProto, errProto = VM.loadProto(protoMod, { name = "=vmtest", env = env })
@@ -784,7 +784,7 @@ describe("VM", function()
 			{ optimizationLevel = 2, coverageLevel = 2 }
 		)
 		assert(covRes.status == "ok", covRes.error)
-		local covFn = assert(VM.loadBytecode(covRes.bytecode, { name = "=cov" }))
+		local covFn = assert(VM.loadBytecode(assert(covRes.bytecode), { name = "=cov" }))
 		local covSum, fcErrMsgs = covFn(1, 5, 3)
 		sert.eq(covSum, 224)
 		sert.eq(#fcErrMsgs, 22)
@@ -1000,7 +1000,7 @@ describe("VM", function()
 		-- 1. instructionLimit stops infinite loops and cannot be bypassed via guest pcall
 		local infLoop = assert(VM.load(
 			[[
-			pcall(function()
+			local _okInf = pcall(function()
 				while true do
 				end
 			end)
@@ -2640,7 +2640,7 @@ return calls[1](f1) + calls[1](f2)
 
 	test("supports VM.getUpvalues and VM.setUpvalue on open and closed upvalues", function()
 		sert.eq(VM.getUpvalues(print), nil)
-		sert.eq(VM.getUpvalues("not_fn"), nil)
+		sert.eq(VM.getUpvalues("not_fn" :: any), nil)
 		sert.eq(VM.setUpvalue(print, 1, 10), false)
 
 		local hostBridge = {
@@ -3240,7 +3240,7 @@ return r]],
 				local loops = 0
 				while true do
 					loops += 1
-					pcall(function()
+					local _okLoop = pcall(function()
 						while true do
 						end
 					end)
@@ -4157,7 +4157,7 @@ return r]],
 				end,
 			}))
 			local okP2, errP2 = pcall(p2Fn, function(inner)
-				pcall(inner) -- sets ctx.interrupted = true inside same ctx without unwinding p2Fn
+				local _okIn = pcall(inner) -- sets ctx.interrupted = true inside same ctx without unwinding p2Fn
 			end)
 			sert.eq(okP2, false)
 			expect(string.find(tostring(errP2), "execution interrupted", 1, true) ~= nil, tostring(errP2))
@@ -7992,67 +7992,125 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 		expect(string.find(tostring(tb), "__tostring", 1, true) ~= nil, tostring(tb))
 	end)
 
-	test("supports Sandbox:runWith, Sandbox:eval, and did-you-mean option typo suggestions", function()
-		local Ouro = require("../")
-		local box = Ouro.sandbox({ preset = "strict", globals = { scale = 3 } })
+	test(
+		"supports Sandbox:run options, Sandbox:eval, Ouro.eval, ParseResult loading, classifyError, and option typo suggestions",
+		function()
+			local Ouro = require("../")
+			local box = Ouro.sandbox({ preset = "strict", globals = { scale = 3 } })
 
-		local okRunWith, valRunWith = box:runWith("local n = ...; return n * scale", { name = "=custom_run" }, 14)
-		sert.eq(okRunWith, true)
-		sert.eq(valRunWith, 42)
+			local okRunOpt, valRunOpt = box:run("local n = ...; return n * scale", { name = "=custom_run" }, 14)
+			sert.eq(okRunOpt, true)
+			sert.eq(valRunOpt, 42)
 
-		local okNameErr, nameErr = box:runWith('error("boom")', { name = "=my_named_chunk" })
-		sert.eq(okNameErr, false)
-		expect(string.find(tostring(nameErr), "my_named_chunk:1: boom", 1, true) ~= nil, tostring(nameErr))
+			local okNameErr, nameErr = box:run('error("boom")', { name = "=my_named_chunk" })
+			sert.eq(okNameErr, false)
+			expect(string.find(tostring(nameErr), "my_named_chunk:1: boom", 1, true) ~= nil, tostring(nameErr))
+			sert.eq(Ouro.VM.classifyError(nameErr), "runtime")
 
-		local okEval, evalVal = box:eval("scale * 10 + 2 -- trailing comment")
-		sert.eq(okEval, true)
-		sert.eq(evalVal, 32)
+			local okTopEval, topEvalVal = Ouro.eval("a * b + ...", { preset = "strict", globals = { a = 6, b = 6 } }, 6)
+			sert.eq(okTopEval, true)
+			sert.eq(topEvalVal, 42)
 
-		local okMulti, a, b = box:eval("..., scale", { name = "=eval_vararg" }, 9)
-		sert.eq(okMulti, true)
-		sert.eq(a, 9)
-		sert.eq(b, 3)
+			-- ParseResult directly accepted by Ouro.load, Ouro.run, Sandbox:load, Sandbox:run
+			local parsedChunk = Ouro.parse("local n = ...; return n * scale")
+			local okPrRun, prVal = box:run(parsedChunk, { name = "=from_pr" }, 14)
+			sert.eq(okPrRun, true)
+			sert.eq(prVal, 42)
+			local parsedTop = Ouro.parse("return 20 + 22")
+			local okTopPr, topPrVal = Ouro.run(parsedTop, { preset = "strict" })
+			sert.eq(okTopPr, true)
+			sert.eq(topPrVal, 42)
+			local loadedPr = assert(Ouro.load(parsedTop))
+			sert.eq(loadedPr(), 42)
 
-		local okEvalStmt = box:eval("local x = 1")
-		sert.eq(okEvalStmt, false)
+			-- Ouro.VM.classifyError covers all error kinds
+			local _, budgetErr = Ouro.run("while true do end", { instructionLimit = 50 })
+			sert.eq(Ouro.VM.classifyError(budgetErr), "budget")
+			local _, memErr = Ouro.run("return string.rep('a', 1000)", { resourceLimits = { maxStringLength = 10 } })
+			sert.eq(Ouro.VM.classifyError(memErr), "memory")
+			local _, patErr = Ouro.run("return string.find(string.rep('a', 500), '.-b')", {
+				resourceLimits = { maxPatternSteps = 20 },
+			})
+			sert.eq(Ouro.VM.classifyError(patErr), "pattern")
+			local _, synErr = Ouro.run("local = 1")
+			sert.eq(Ouro.VM.classifyError(synErr), "syntax")
+			local _, cmpErr = Ouro.run("break")
+			sert.eq(Ouro.VM.classifyError(cmpErr), "compile")
+			local _, intErr = Ouro.run("while true do end", {
+				instructionLimit = false,
+				interruptInterval = 5,
+				interrupt = function()
+					return false
+				end,
+			})
+			sert.eq(Ouro.VM.classifyError(intErr), "interrupt")
+			sert.eq(Ouro.VM.classifyError("execution timeout exceeded"), "timeout")
+			sert.eq(Ouro.VM.classifyError("parse cancelled"), "cancelled")
+			sert.eq(Ouro.VM.classifyError({ custom = true }), "runtime")
 
-		local okBinMode, errBinMode = pcall(function()
-			return box:eval("1 + 1", { mode = "binary" })
-		end)
-		sert.eq(okBinMode, false)
-		expect(string.find(tostring(errBinMode), "binary", 1, true) ~= nil, tostring(errBinMode))
+			-- Bytecode.disassemble options table
+			local bcForDis = assert(Ouro.compile("local x = 1\nreturn x"))
+			local disOpt = assert(Ouro.Bytecode.disassemble(bcForDis, {
+				flags = Ouro.Bytecode.DumpFlags.Code + Ouro.Bytecode.DumpFlags.Source,
+				source = "local x = 1\nreturn x",
+			}))
+			expect(string.find(disOpt, "local x = 1", 1, true) ~= nil, "disassemble options source missing")
 
-		-- Actionable "did you mean ...?" hints on option, preset, library, mode, and profile typos
-		local okOpt, errOpt = pcall(function()
-			return Ouro.sandbox({ instrucionLimit = 100 } :: any)
-		end)
-		sert.eq(okOpt, false)
-		expect(string.find(tostring(errOpt), "did you mean 'instructionLimit'?", 1, true) ~= nil, tostring(errOpt))
+			-- Ouro.parseType coverage
+			local parsedTy = Ouro.parseType("{ [string]: number? }")
+			sert.eq(parsedTy.status, "ok")
+			expect(parsedTy.root > 0, "expected valid root for parseType")
 
-		local okPreset, errPreset = pcall(function()
-			return Ouro.sandbox({ preset = "strct" :: any })
-		end)
-		sert.eq(okPreset, false)
-		expect(string.find(tostring(errPreset), "did you mean 'strict'?", 1, true) ~= nil, tostring(errPreset))
+			local okEval, evalVal = box:eval("scale * 10 + 2 -- trailing comment")
+			sert.eq(okEval, true)
+			sert.eq(evalVal, 32)
 
-		local okLib, errLib = pcall(function()
-			return VM.createEnvironment(nil, { libraries = { "strng" } })
-		end)
-		sert.eq(okLib, false)
-		expect(string.find(tostring(errLib), "did you mean 'string'?", 1, true) ~= nil, tostring(errLib))
+			local okMulti, a, b = box:eval("..., scale", { name = "=eval_vararg" }, 9)
+			sert.eq(okMulti, true)
+			sert.eq(a, 9)
+			sert.eq(b, 3)
 
-		local okMode, errMode = pcall(function()
-			return Ouro.load("return 1", { mode = "binry" :: any })
-		end)
-		sert.eq(okMode, false)
-		expect(string.find(tostring(errMode), "did you mean 'binary'?", 1, true) ~= nil, tostring(errMode))
+			local okEvalStmt = box:eval("local x = 1")
+			sert.eq(okEvalStmt, false)
 
-		local okProf, errProf = pcall(function()
-			return Ouro.Profiles.resolve("studo")
-		end)
-		sert.eq(okProf, false)
-		expect(string.find(tostring(errProf), "did you mean 'studio'?", 1, true) ~= nil, tostring(errProf))
-	end)
+			local okBinMode, errBinMode = pcall(function()
+				return box:eval("1 + 1", { mode = "binary" })
+			end)
+			sert.eq(okBinMode, false)
+			expect(string.find(tostring(errBinMode), "binary", 1, true) ~= nil, tostring(errBinMode))
+
+			-- Actionable "did you mean ...?" hints on option, preset, library, mode, and profile typos
+			local okOpt, errOpt = pcall(function()
+				return Ouro.sandbox({ instrucionLimit = 100 } :: any)
+			end)
+			sert.eq(okOpt, false)
+			expect(string.find(tostring(errOpt), "did you mean 'instructionLimit'?", 1, true) ~= nil, tostring(errOpt))
+
+			local okPreset, errPreset = pcall(function()
+				return Ouro.sandbox({ preset = "strct" :: any })
+			end)
+			sert.eq(okPreset, false)
+			expect(string.find(tostring(errPreset), "did you mean 'strict'?", 1, true) ~= nil, tostring(errPreset))
+
+			local okLib, errLib = pcall(function()
+				return VM.createEnvironment(nil, { libraries = { "strng" } })
+			end)
+			sert.eq(okLib, false)
+			expect(string.find(tostring(errLib), "did you mean 'string'?", 1, true) ~= nil, tostring(errLib))
+
+			local okMode, errMode = pcall(function()
+				return Ouro.load("return 1", { mode = "binry" :: any })
+			end)
+			sert.eq(okMode, false)
+			expect(string.find(tostring(errMode), "did you mean 'binary'?", 1, true) ~= nil, tostring(errMode))
+
+			local okProf, errProf = pcall(function()
+				return Ouro.Profiles.resolve("studo" :: any)
+			end)
+			sert.eq(okProf, false)
+			expect(string.find(tostring(errProf), "did you mean 'studio'?", 1, true) ~= nil, tostring(errProf))
+		end
+	)
 
 	test("ignores post-setmetatable __metatable spoofing and preserves LBF_SETMETATABLE error line", function()
 		local Ouro = require("../")
@@ -8201,6 +8259,83 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 		sert.eq(patFirst, "a1")
 		sert.eq(patCount, 0)
 		sert.eq(emptyCount, 0)
+	end)
+
+	test("downgrades FORNLOOP on non-inline FASTCALL jump into loop and pre-loop CAPTURE LCT_REF", function()
+		local RuntimeEnv = require("../src/VM/RuntimeEnv")
+		local Verifier = require("../src/VM/Verifier")
+
+		-- Case 1: non-inline FASTCALL1 before FORNPREP whose afterCallPc lands inside [target, pc]
+		do
+			local bcb = BytecodeBuilder.new()
+			local fid = bcb:beginFunction(0, false)
+			local kBad = bcb:addConstantString("bad")
+			local kMath = bcb:addConstantString("math")
+			local kAbs = bcb:addConstantString("abs")
+			local kImp = bcb:addImport(BytecodeBuilder.getImportId(kMath, kAbs))
+
+			bcb:emitAD(Opcodes.LOP_LOADK, 0, kBad) -- pc 1: R0 = "bad"
+			bcb:emitAD(Opcodes.LOP_LOADN, 1, 1) -- pc 2: R1 = 1
+			bcb:emitAD(Opcodes.LOP_LOADN, 2, 1) -- pc 3: R2 = 1
+			bcb:emitAD(Opcodes.LOP_GETIMPORT, 3, kImp) -- pc 4..5: R3 = math.abs
+			bcb:emitAux(BytecodeBuilder.getImportId(kMath, kAbs))
+			bcb:emitAD(Opcodes.LOP_LOADN, 4, -5) -- pc 6: R4 = -5
+			-- pc 7: FASTCALL1 math.abs, arg=R4, skip=2 -> callPc = 7 + 1 + 2 = 10, afterCallPc = 11
+			bcb:emitABC(Opcodes.LOP_FASTCALL1, BytecodeDefs.Builtins.LBF_MATH_ABS, 4, 2)
+			bcb:emitABC(Opcodes.LOP_NOP, 0, 0, 0) -- pc 8
+			bcb:emitAD(Opcodes.LOP_FORNPREP, 0, 3) -- pc 9: target = 10, exit = 13 (pc 12 + 1)
+			bcb:emitABC(Opcodes.LOP_CALL, 3, 2, 3) -- pc 10: non-inline (nresults = 2 -> fcRa[7] == nil)
+			bcb:emitABC(Opcodes.LOP_NOP, 0, 0, 0) -- pc 11: afterCallPc lands inside [10, 12]
+			bcb:emitAD(Opcodes.LOP_FORNLOOP, 0, -3) -- pc 12: backjump to pc 10
+			bcb:emitABC(Opcodes.LOP_RETURN, 2, 2, 0) -- pc 13
+			bcb:endFunction(6, 0, 0)
+			bcb:setMainFunction(fid)
+			bcb:finalize()
+
+			local pm = assert(BytecodeCodec.deserialize(bcb:getBytecode()))
+			local pdata, err = Verifier.verifyAndPredecodeProto(pm.protos[1], pm.protos, true)
+			sert.eq(err, nil)
+			assert(pdata ~= nil)
+			sert.eq(pdata.ops[12], RuntimeEnv.VOP.FORNLOOP_SLOW)
+		end
+
+		-- Case 2: pre-loop CAPTURE LCT_REF on loop control register R0 mutated during loop
+		do
+			local bcb = BytecodeBuilder.new()
+			local childId = bcb:beginFunction(0, false)
+			bcb:emitAD(Opcodes.LOP_LOADN, 0, 2)
+			bcb:emitABC(Opcodes.LOP_SETUPVAL, 0, 0, 0)
+			bcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+			bcb:endFunction(1, 1, 0)
+
+			local mainId = bcb:beginFunction(0, false)
+			local childPid = bcb:addChildFunction(childId)
+			bcb:emitAD(Opcodes.LOP_LOADN, 0, 10) -- pc 1: R0 = 10 (limit)
+			bcb:emitAD(Opcodes.LOP_LOADN, 1, 1) -- pc 2: R1 = 1 (step)
+			bcb:emitAD(Opcodes.LOP_LOADN, 2, 1) -- pc 3: R2 = 1 (idx)
+			bcb:emitAD(Opcodes.LOP_NEWCLOSURE, 3, childPid) -- pc 4
+			bcb:emitABC(Opcodes.LOP_CAPTURE, BytecodeDefs.Captures.LCT_REF, 0, 0) -- pc 5: captures R0 by ref BEFORE loop
+			bcb:emitAD(Opcodes.LOP_LOADN, 5, 0) -- pc 6: R5 = iteration count
+			bcb:emitAD(Opcodes.LOP_FORNPREP, 0, 4) -- pc 7: target = 8, exit = 12 (pc 11 + 1)
+			bcb:emitABC(Opcodes.LOP_MOVE, 4, 3, 0) -- pc 8
+			bcb:emitABC(Opcodes.LOP_CALL, 4, 1, 1) -- pc 9: mutates R0 to 2 via upvalue
+			bcb:emitABC(Opcodes.LOP_ADD, 5, 5, 1) -- pc 10: R5 += 1
+			bcb:emitAD(Opcodes.LOP_FORNLOOP, 0, -4) -- pc 11: backjump to pc 8
+			bcb:emitABC(Opcodes.LOP_RETURN, 5, 2, 0) -- pc 12
+			bcb:endFunction(6, 0, 0)
+			bcb:setMainFunction(mainId)
+			bcb:finalize()
+
+			local bc = bcb:getBytecode()
+			local pm = assert(BytecodeCodec.deserialize(bc))
+			local pdata, err = Verifier.verifyAndPredecodeProto(pm.protos[2], pm.protos, true)
+			sert.eq(err, nil)
+			assert(pdata ~= nil)
+			sert.eq(pdata.ops[11], RuntimeEnv.VOP.FORNLOOP_SLOW)
+
+			local fn = assert(VM.loadBytecode(bc))
+			sert.eq(fn(), 2)
+		end
 	end)
 end)
 

@@ -4,9 +4,11 @@
 Optional lossless AST table materialization (`Ouro.Ast`).
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 ]]
-local Schema = require("./Schema")
 local Arena = require("./Arena")
+local CallerError = require("./CallerError")
+local Schema = require("./Schema")
 local Types = require("./Types")
+CallerError.registerSource()
 local K, kindNames = Arena.Kinds, Arena.kindNames
 --- @ignore
 type AstTable = Types.AstTable
@@ -160,7 +162,7 @@ local Ast = {}
 function Ast.toTables(result: Types.ParseResult): AstTable?
 	local raw: any = result
 	if type(raw) ~= "table" or type(raw.arena) ~= "table" or type(raw.root) ~= "number" then
-		error("Ast.toTables expected a ParseResult", 2)
+		CallerError.throw("Ast.toTables expected a ParseResult", 2)
 	elseif result.root == 0 then
 		return nil
 	end

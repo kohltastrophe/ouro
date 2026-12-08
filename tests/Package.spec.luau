@@ -521,7 +521,7 @@ return nil
 		sb:set("offset", 6)
 		sert.eq(sb:get("offset"), 6)
 
-		local okSbRun, sbVal = sb:run("local x = ...; lastVal = x * multiplier + offset; return lastVal", 12)
+		local okSbRun, sbVal = sb:run("local x = ...; lastVal = x * multiplier + offset; return lastVal", nil, 12)
 		sert.eq(okSbRun, true)
 		sert.eq(sbVal, 42)
 		sert.eq(sb:get("lastVal"), 42)
@@ -562,11 +562,18 @@ return nil
 			instructionLimit = 2_000,
 		}))
 		sert.eq(burnFn(), 20100)
+		sb:resetBudgets()
+		sert.eq(burnFn(), 20100)
+		sert.eq(sb:get("lastVal"), 42)
+		sb:resetEnv()
+		sert.eq(sb:get("lastVal"), nil)
+		sert.eq(sb:get("multiplier"), 3)
+		sert.eq(sb:get("offset"), 6)
 		sb:reset()
 		sert.eq(burnFn(), 20100)
 
 		local sbBc = assert(sb:compile("local n = ...; return n * multiplier"))
-		local okBin, binVal = sb:run(buffer.fromstring(sbBc), 14)
+		local okBin, binVal = sb:run(buffer.fromstring(sbBc), nil, 14)
 		sert.eq(okBin, true)
 		sert.eq(binVal, 42)
 		local binLoaded = assert(sb:load(sbBc, { mode = "binary" }))
@@ -744,14 +751,14 @@ return nil
 			Ouro.run(binBc, { mode = "binary", libraries = { "nonexistent_lib" } })
 		end, "unknown standard library")
 
-		-- Sandbox:reset() resets closures defined via Sandbox:run() and inner closures after outer chunk GC without retaining dead contexts
+		-- Sandbox:resetBudgets() resets budgets on closures defined via Sandbox:run() while keeping globals, and Sandbox:reset() resets both
 		local sbRunReset = Ouro.sandbox({ instructionLimit = 500 })
 		local okDef, errDef = sbRunReset:run("function step() local s = 0 for i = 1, 60 do s += i end return s end")
 		expect(okDef, tostring(errDef))
 		for iter = 1, 8 do
-			sbRunReset:reset()
+			sbRunReset:resetBudgets()
 			local okStep, valStep = sbRunReset:run("return step()")
-			expect(okStep and valStep == 1830, `Sandbox:run reset failed at iter {iter}: {tostring(valStep)}`)
+			expect(okStep and valStep == 1830, `Sandbox:run resetBudgets failed at iter {iter}: {tostring(valStep)}`)
 		end
 
 		local sbInnerReset = Ouro.sandbox({ instructionLimit = 500 })
@@ -762,7 +769,7 @@ return nil
 		local gcFn: any = (getfenv() :: any).collectgarbage
 		local canCollect = type(gcFn) == "function" and pcall(gcFn, "collect")
 		if canCollect then
-			pcall(gcFn, "collect")
+			local _okGc = pcall(gcFn, "collect")
 		end
 		for iter = 1, 8 do
 			sbInnerReset:reset()
@@ -777,7 +784,7 @@ return nil
 		innerStep = nil
 		if canCollect then
 			for _ = 1, 4 do
-				pcall(gcFn, "collect")
+				local _okGc = pcall(gcFn, "collect")
 			end
 			local retainedCount = 0
 			local innerCtxs = (sbInnerReset :: any)._contexts
@@ -796,7 +803,7 @@ return nil
 		end
 		if canCollect then
 			for _ = 1, 4 do
-				pcall(gcFn, "collect")
+				local _okGc = pcall(gcFn, "collect")
 			end
 			local ephCount = 0
 			local ephCtxs = (sbEph :: any)._contexts
@@ -823,7 +830,7 @@ return nil
 		local allocFn: any = makeAlloc()
 		makeAlloc = nil
 		if canCollect then
-			pcall(gcFn, "collect")
+			local _okGc = pcall(gcFn, "collect")
 		end
 		for iter = 1, 6 do
 			sbMemReset:reset()

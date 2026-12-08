@@ -127,7 +127,7 @@ describe("Types", function()
 		expect(#result.diagnostics > 0, "reports syntax diagnostic")
 	end)
 
-	test("aligns 0.748 type diagnostics, recovery stops, and AstTypeReference flags", function()
+	test("aligns 0.749 type diagnostics, recovery stops, and AstTypeReference flags", function()
 		local nonDeclAttr = Parser.parse("local x: @invalid () -> ()")
 		expect(#nonDeclAttr.diagnostics >= 1)
 		sert.eq(nonDeclAttr.diagnostics[1].message, "attributes are not allowed in declaration context")
@@ -176,7 +176,12 @@ describe("Types", function()
 		local whileLocal = valid("while local x = f() do end", nil, { profile = "experimental" })
 		local statId = whileLocal.arena:listAt(whileLocal.arena.nodes[whileLocal.root].body, 1)
 		sert.eq(whileLocal:kindName(statId), "AstStatWhile")
-		expect(whileLocal.arena.nodes[statId].conditionLocal ~= 0, "expected conditionLocal binding")
+		local condLocal = whileLocal.arena.nodes[statId].conditionLocal
+		expect(type(condLocal) == "number" and condLocal > 0, "expected conditionLocal binding")
+		local plainWhile = valid("while true do end")
+		local plainId = plainWhile.arena:listAt(plainWhile.arena.nodes[plainWhile.root].body, 1)
+		sert.eq(plainWhile:kindName(plainId), "AstStatWhile")
+		sert.eq(plainWhile.arena.nodes[plainId].conditionLocal, 0)
 		sert.eq(Parser.parse("while local x = f() do end").status, "syntaxError")
 
 		for _, source in
@@ -338,6 +343,34 @@ describe("Types", function()
 		local res = parseEntry("declare extern type Foo with\n\tx: number", nil, { allowDeclarationSyntax = true })
 		sert.eq(res.status, "syntaxError")
 		expect(#res.diagnostics >= 1, "expected diagnostic on unterminated declare extern type")
+	end)
+
+	test("rejects double-variadic '...: ...T' in functions, declare function, and declare extern type", function()
+		local runtimeDoubleVar = Parser.parse("local function f(...: ...number) end")
+		sert.eq(runtimeDoubleVar.status, "syntaxError")
+		expect(#runtimeDoubleVar.diagnostics > 0, "local function rejects ...: ...number")
+
+		local declFnDoubleVar =
+			Parser.parse("declare function f(...: ...number): ()", { allowDeclarationSyntax = true })
+		sert.eq(declFnDoubleVar.status, "syntaxError")
+		expect(#declFnDoubleVar.diagnostics > 0, "declare function rejects ...: ...number")
+
+		local externMethodDoubleVar = Parser.parse(
+			"declare extern type Foo with function bar(self, ...: ...number): () end",
+			{ allowDeclarationSyntax = true }
+		)
+		sert.eq(externMethodDoubleVar.status, "syntaxError")
+		expect(#externMethodDoubleVar.diagnostics > 0, "declare extern type method rejects ...: ...number")
+
+		-- Valid variadic element type and generic type pack remain accepted
+		valid("local function f(...: number) end")
+		valid("local function g<T...>(...: T...) end")
+		valid("declare function f<T...>(...: T...): ()", nil, { allowDeclarationSyntax = true })
+		valid(
+			"declare extern type Foo with function bar(self, ...: number): () end",
+			nil,
+			{ allowDeclarationSyntax = true }
+		)
 	end)
 end)
 

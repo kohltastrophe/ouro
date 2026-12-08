@@ -118,28 +118,34 @@ function Result.range(self: any, id: number): (number, number)
 	local s = if id == 0 then nil else self.arena.starts[id]
 	return if s == nil then 0 else s, if s == nil then 0 else self.arena.finishes[id]
 end
+local VISITOR_KEYS: { [string]: boolean } = table.freeze({ enter = true, leave = true }) :: any
+local function checkArg(cond: any, msg: string)
+	if not cond then
+		CallerError.throw(msg, 3)
+	end
+end
 function Result.text(self: any, id: number): string
-	assert(isInt(id) and id >= 0, "text nodeId must be a non-negative integer")
+	checkArg(isInt(id) and id >= 0, "text nodeId must be a non-negative integer")
 	local s: number? = if id == 0 then nil else self.arena.starts[id]
 	return if s == nil then "" else string.sub(self.source, s + 1, self.arena.finishes[id])
 end
 function Result.position(self: any, offset: number): (number, number)
-	assert(isInt(offset) and offset >= 0 and offset <= #self.source, "offset outside source")
+	checkArg(isInt(offset) and offset >= 0 and offset <= #self.source, "offset outside source")
 	return Diagnostics.position(completeLines(self), offset)
 end
 function Result.offset(self: any, line: number, col: number): number
-	assert(isInt(line), "line must be an integer")
-	assert(isInt(col), "column must be an integer")
+	checkArg(isInt(line), "line must be an integer")
+	checkArg(isInt(col), "column must be an integer")
 	local ls = completeLines(self)
 	local s = ls[line + 1]
-	assert(s and col >= 0, "invalid source position")
-	assert(s + col <= (if ls[line + 2] then ls[line + 2] - 1 else #self.source), "column outside line")
+	checkArg(s and col >= 0, "invalid source position")
+	checkArg(s + col <= (if ls[line + 2] then ls[line + 2] - 1 else #self.source), "column outside line")
 	return s + col
 end
 function Result.formatDiagnostic(self: any, d: Types.Diagnostic): string
-	assert(type(d) == "table", "formatDiagnostic expects a Diagnostic table")
+	checkArg(type(d) == "table", "formatDiagnostic expects a Diagnostic table")
 	local okD = isInt(d.start) and isInt(d.finish) and type(d.message) == "string"
-	assert(okD, "formatDiagnostic received malformed Diagnostic")
+	checkArg(okD, "formatDiagnostic received malformed Diagnostic")
 	local ls, src: string = completeLines(self), self.source
 	local cs = math.clamp(d.start, 0, #src)
 	local l0, c0 = Diagnostics.position(ls, cs)
@@ -168,7 +174,7 @@ function Result.childCount(self: any, id: number): number
 	return n
 end
 function Result.childAt(self: any, id: number, index: number): number
-	assert(isInt(index) and index >= 1, "child index must be positive")
+	checkArg(isInt(index) and index >= 1, "child index must be positive")
 	local n, found = 0, 0
 	eachChild(self.arena, id, function(cid): boolean?
 		n += 1
@@ -178,8 +184,8 @@ function Result.childAt(self: any, id: number, index: number): number
 	return found
 end
 function Result.forEachChild(self: any, id: number, fn: (number) -> boolean?)
-	assert(isInt(id) and id >= 0, "forEachChild nodeId must be a non-negative integer")
-	assert(type(fn) == "function", "forEachChild callback must be a function")
+	checkArg(isInt(id) and id >= 0, "forEachChild nodeId must be a non-negative integer")
+	checkArg(type(fn) == "function", "forEachChild callback must be a function")
 	eachChild(self.arena, id, fn)
 end
 function Result.visit(self: any, visitor: any)
@@ -187,10 +193,12 @@ function Result.visit(self: any, visitor: any)
 	if type(visitor) == "function" then
 		onEnter = visitor :: (number, number, number) -> boolean?
 	else
-		assert(type(visitor) == "table", "visit expects a function or AstVisitor table")
+		checkArg(type(visitor) == "table", "visit expects a function or AstVisitor table")
 		for k, v in visitor do
-			assert(k == "enter" or k == "leave", "Unknown AstVisitor key: " .. tostring(k))
-			assert(type(v) == "function", `AstVisitor.{k} must be a function`)
+			if not VISITOR_KEYS[k] then
+				CallerError.throw("Unknown AstVisitor key: " .. tostring(k) .. Suggest.hint(k, VISITOR_KEYS), 2)
+			end
+			checkArg(type(v) == "function", `AstVisitor.{k} must be a function`)
 		end
 		onEnter, onLeave = (visitor :: Types.AstVisitor).enter, (visitor :: Types.AstVisitor).leave
 	end
@@ -348,10 +356,10 @@ function Parser.newContext(opts: ParseOptions?): ParserContext
 		end
 		gen += 1
 		local myGen, rs = gen, scratch
-		active, self.busy = coroutine.running(), true
+		active = coroutine.running()
 		local ok, res = pcall(run, src, settings, entry, rs)
 		if gen == myGen then
-			scratch, active, self.busy = if #src > 262144 then newScratch() else releaseScratch(rs), nil, false
+			scratch, active = if #src > 262144 then newScratch() else releaseScratch(rs), nil
 		end
 		return if ok then res else error(res, 0)
 	end
@@ -360,16 +368,30 @@ function Parser.newContext(opts: ParseOptions?): ParserContext
 			return exec(self, src, e)
 		end
 	end
-	local r: any = { busy = false, options = publicOpts, parse = bind("chunk") }
-	r.parseExpression, r.parseType = bind("expression"), bind("type")
-	r.reset = function(self: any)
-		if self ~= ctx then
-			CallerError.throw("invalid parser context receiver", 2)
-		end
-		gen, scratch, active, self.busy = gen + 1, newScratch(), nil, false
-	end
+	local r: any = table.freeze(setmetatable(
+		{
+			options = publicOpts,
+			parse = bind("chunk"),
+			parseExpression = bind("expression"),
+			parseType = bind("type"),
+			reset = function(self: any)
+				if self ~= ctx then
+					CallerError.throw("invalid parser context receiver", 2)
+				end
+				gen, scratch, active = gen + 1, newScratch(), nil
+			end,
+		},
+		table.freeze({
+			__index = function(_self: any, key: any): any
+				if key == "busy" then
+					return active ~= nil and coroutine.status(active) ~= "dead"
+				end
+				return nil
+			end,
+		})
+	))
 	ctx = r
-	return r
+	return r :: ParserContext
 end
 type E = (string, ParseOptions?) -> ParseResult
 return table.freeze(

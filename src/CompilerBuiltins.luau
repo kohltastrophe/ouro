@@ -213,7 +213,8 @@ for entry in string.gmatch(WALK_SPEC, "[^;]+") do
 		local il = string.byte(tok, 1) == 33
 		names[#names + 1], isList[#isList + 1] = if il then string.sub(tok, 2) else tok, il
 	end
-	WALK_NAMES[K[kName :: string]], WALK_ISLIST[K[kName :: string]] = names, isList
+	local kid = Arena.kindIds[kName :: string]
+	WALK_NAMES[kid], WALK_ISLIST[kid] = names, isList
 end
 table.freeze(WALK_NAMES)
 table.freeze(WALK_ISLIST)

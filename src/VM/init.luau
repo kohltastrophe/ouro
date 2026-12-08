@@ -7,7 +7,8 @@ Pairs dual `@native` unguarded and guarded dispatch loops with static bytecode v
 local Ouro = require("./ouro")
 
 local bytecode = assert(Ouro.compile("return math.abs(-42)"))
-local env = Ouro.VM.createEnvironment({ libraries = { "base", "math" }, readOnly = true })
+local env = Ouro.VM.createEnvironment(nil, { libraries = { "base", "math" }, readOnly = true })
+assert(env.os == nil and table.isfrozen(env))
 local fn = assert(Ouro.VM.loadBytecode(bytecode, { env = env, instructionLimit = 10_000 }))
 assert(fn() == 42)
 ```
@@ -65,9 +66,17 @@ local function isDeepFrozenModule(mod: ProtoModule, protos: { Proto }): boolean
 				and isPlainFrozen(p.kValues)
 				and isPlainFrozen(p.p)
 				and (p.upvalues == nil or isPlainFrozen(p.upvalues))
+				and (p.locvars == nil or isPlainFrozen(p.locvars))
 			)
 		then
 			return false
+		end
+		if p.locvars ~= nil then
+			for _, lv in p.locvars do
+				if not isPlainFrozen(lv) then
+					return false
+				end
+			end
 		end
 		for ki, kt in p.kTypes do
 			local kv = p.kValues[ki]
@@ -238,8 +247,8 @@ local function pcallLoadProto(
 	ephemeral: boolean,
 	fromBinary: boolean?
 ): (((...any) -> ...any)?, string?)
-	local ok, res, err =
-		pcall(loadProtoInternal, pm, name, if opts then opts.env else nil, opts, trusted, ephemeral, fromBinary)
+	local env = if opts then opts.env else nil
+	local ok, res, err = pcall(loadProtoInternal, pm, name, env, opts, trusted, ephemeral, fromBinary)
 	return if ok then res else nil, if ok then err else tostring(res)
 end
 local function loadProto(protoModule: ProtoModule, options: LoadOptions?): (((...any) -> ...any)?, string?)
@@ -299,26 +308,49 @@ local function formatCompileError(chunkname: string?, source: string, err: strin
 	local msg, src = err or "compile error", formatChunkSrc(chunkname or source)
 	return if string.sub(msg, 1, 1) == ":" then src .. msg else src .. ": " .. msg
 end
-local function loadValidated(
-	chunk: string | buffer | ProtoModule,
-	options: LoadOptions?
-): (((...any) -> ...any)?, string?)
+local function isParseResult(v: any): boolean
+	return type(v) == "table" and type(v.arena) == "table" and type(v.root) == "number" and type(v.source) == "string"
+end
+local function loadValidated(chunk: Types.ChunkInput, options: LoadOptions?): (((...any) -> ...any)?, string?)
 	local chunkname, mode, chunkType =
 		if options then options.name else nil, if options then options.mode else nil, type(chunk)
-	if chunkType == "table" or chunkType == "buffer" then
+	local isPr = chunkType == "table" and isParseResult(chunk)
+	if chunkType == "table" and not isPr then
 		if mode == "text" then
-			argError((if chunkType == "table" then "ProtoModule" else "buffer") .. " cannot be loaded in text mode", 3)
-		elseif chunkType == "buffer" then
-			return loadBytecodeInternal(chunk :: buffer, options, nil)
+			argError("ProtoModule cannot be loaded in text mode", 3)
 		end
 		return pcallLoadProto(chunk :: ProtoModule, chunkname, options, false, false, false)
-	elseif chunkType ~= "string" then
+	elseif chunkType == "buffer" then
+		if mode == "text" then
+			argError("buffer cannot be loaded in text mode", 3)
+		end
+		return loadBytecodeInternal(chunk :: buffer, options, nil)
+	elseif not isPr and chunkType ~= "string" then
 		argError(
-			"bad argument #1 to 'load' (expected source string, bytecode buffer, or ProtoModule, got "
+			"bad argument #1 to 'load' (expected source string, bytecode buffer, ProtoModule, or ParseResult, got "
 				.. chunkType
 				.. ")",
 			3
 		)
+	end
+	if isPr then
+		if mode == "binary" then
+			argError("ParseResult cannot be loaded in binary mode", 3)
+		end
+		local pr = chunk :: Types.ParseResult
+		local compiler = getCompiler()
+		if not compiler then
+			return nil, "Compiler module is not available in standalone VM mode; pass precompiled bytecode"
+		end
+		local compileOpts: Types.CompileOptions? = if options then options.compile else nil
+		local useEnc = compileOpts ~= nil and compileOpts.encoder ~= nil
+		local compiled, err = (if useEnc then compiler.compile else compiler.compileProto)(pr, compileOpts)
+		if not compiled then
+			return nil, formatCompileError(chunkname, pr.source, err)
+		elseif useEnc then
+			return loadBytecodeInternal(compiled, options, chunkname or pr.source)
+		end
+		return pcallLoadProto(compiled, chunkname or pr.source, options, true, true, false)
 	end
 	local str = chunk :: string
 	if mode == "binary" then
@@ -353,9 +385,15 @@ local function loadValidated(
 	return pcallLoadProto(compiled, chunkname or str, options, true, true, false)
 end
 
+local STRICT_LIBS: { string } = (
+	table.freeze({ "base", "bit32", "math", "string", "table", "utf8", "vector" }) :: any
+) :: { string }
+local BALANCED_LIBS: { string } = (
+	table.freeze({ "base", "bit32", "buffer", "coroutine", "math", "os", "string", "table", "utf8", "vector" }) :: any
+) :: { string }
 local PRESETS: { [Types.SandboxPreset]: Types.SandboxPresetConfig } = table.freeze({
 	strict = table.freeze({
-		libraries = table.freeze(string.split("base bit32 math string table utf8 vector", " ")),
+		libraries = STRICT_LIBS,
 		inheritHost = false,
 		allowDirectives = false,
 		instructionLimit = 250_000,
@@ -372,7 +410,7 @@ local PRESETS: { [Types.SandboxPreset]: Types.SandboxPresetConfig } = table.free
 		}) :: Types.ResourceLimits,
 	}) :: Types.SandboxPresetConfig,
 	balanced = table.freeze({
-		libraries = table.freeze(string.split("base bit32 buffer coroutine math os string table utf8 vector", " ")),
+		libraries = BALANCED_LIBS,
 		inheritHost = false,
 		allowDirectives = false,
 		instructionLimit = 1_000_000,
@@ -394,13 +432,131 @@ local function getSandboxMod(): any
 	return cachedSandboxMod
 end
 
+local EXACT_ERROR_KINDS: { [string]: Types.ErrorKind } = table.freeze({
+	["instruction limit exceeded"] = "budget",
+	["call stack overflow"] = "budget",
+	["execution timeout exceeded"] = "timeout",
+	["memory limit exceeded"] = "memory",
+	["string length limit exceeded"] = "memory",
+	["table size limit exceeded"] = "memory",
+	["buffer size limit exceeded"] = "memory",
+	["execution interrupted"] = "interrupt",
+	["pattern complexity limit exceeded"] = "pattern",
+	["pattern length limit exceeded"] = "pattern",
+	["pattern too complex"] = "pattern",
+	["parse cancelled"] = "cancelled",
+}) :: any
+local SYNTAX_PREFIXES: { string } = table.freeze({
+	"Expected ",
+	"Unexpected ",
+	"Malformed ",
+	"Unterminated ",
+	"Incomplete ",
+})
+local SYNTAX_MARKERS: { string } = table.freeze({
+	"SyntaxError",
+	"Exceeded maximum recursion",
+	"Exceeded allowed type length",
+	"Exceeded maximum error",
+})
+local COMPILE_MARKERS: { string } = table.freeze({
+	"Exceeded function instruction limit",
+	"Exceeded module instruction limit",
+	"Exceeded jump distance limit",
+	"Exceeded local register limit",
+	"Exceeded upvalue limit",
+	"Exceeded constant limit",
+	"Exceeded function count",
+	"empty bytecode",
+	"trailing data in bytecode",
+	"invalid bytecode",
+	"invalid proto module",
+	"unsupported bytecode version",
+	"bytecode version mismatch",
+	"bytecode type version mismatch",
+	"unexpected EOF in bytecode",
+	"unexpected EOF in string table",
+	"malformed proto",
+	"invalid opcode",
+	"unsupported opcode",
+	"invalid varint",
+	"invalid instruction",
+	"empty proto code",
+	"register out of bounds",
+	"constant out of bounds",
+	"index out of bounds",
+	"jump target out of bounds",
+	"target out of bounds",
+	"target is not",
+	"misaligned jump target",
+	"does not terminate cleanly",
+	"main proto cannot have upvalues",
+	"invalid table constant",
+	"invalid closure constant",
+	"unexpected standalone LOP_CAPTURE",
+	"invalid string index",
+	"upvalue out of bounds",
+	"truncated two-word instruction",
+	"truncated multi-word instruction",
+	"unsupported experimental class bytecode",
+	"break statement must be inside a loop",
+	"continue statement must be inside a loop",
+	"Break statement must be inside a loop",
+	"Continue statement must be inside a loop",
+	"Cannot use '...' outside a vararg function",
+})
+
+local function hasAnySubstring(s: string, list: { string }): boolean
+	for _, needle in list do
+		if string.find(s, needle, 1, true) ~= nil then
+			return true
+		end
+	end
+	return false
+end
+
+local function classifyError(err: unknown): Types.ErrorKind
+	if type(err) ~= "string" then
+		return "runtime"
+	end
+	local s = err :: string
+	local ps, pe = string.find(s, "^.-:%d+: ")
+	if ps ~= nil then
+		local prefix = string.sub(s, ps, pe :: number)
+		local _, schemeEnd = string.find(prefix, "://", 1, true)
+		if schemeEnd == nil or string.find(prefix, "[/%]]", schemeEnd + 1) ~= nil then
+			s = string.sub(s, (pe :: number) + 1)
+		end
+	end
+	local exact = EXACT_ERROR_KINDS[s]
+	if exact ~= nil then
+		return exact :: Types.ErrorKind
+	end
+	for _, prefix in SYNTAX_PREFIXES do
+		if string.sub(s, 1, #prefix) == prefix then
+			return "syntax"
+		end
+	end
+	if hasAnySubstring(s, SYNTAX_MARKERS) then
+		return "syntax"
+	elseif hasAnySubstring(s, COMPILE_MARKERS) then
+		return "compile"
+	end
+	return "runtime"
+end
+
 return table.freeze({
 	--[[
 	Frozen definitions of the built-in sandbox safety presets (`strict`, `balanced`, `trusted`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 	]]
-	PRESETS = PRESETS :: { [Types.SandboxPreset]: Types.SandboxPresetConfig },
+	PRESETS = PRESETS :: {
+		[Types.SandboxPreset]: Types.SandboxPresetConfig,
+		strict: Types.SandboxPresetConfig,
+		balanced: Types.SandboxPresetConfig,
+		trusted: Types.SandboxPresetConfig,
+	},
 	--[[
 	Baseline resource limits used by the `"balanced"` sandbox preset and available for opt-in `LoadOptions.resourceLimits`.
 
@@ -408,15 +564,23 @@ return table.freeze({
 	]]
 	DEFAULT_RESOURCE_LIMITS = RuntimeEnv.DEFAULT_RESOURCE_LIMITS,
 	--[[
-	Executes source, binary bytecode, or a `ProtoModule` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+	Executes source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
-	run = function(chunk: string | buffer | ProtoModule, options: Types.RunOptions?, ...: any): (boolean, ...any)
+	run = function(chunk: Types.ChunkInput, options: Types.RunOptions?, ...: any): (boolean, ...any)
 		return getSandboxMod().run(chunk, options, ...)
 	end,
 	--[[
-	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
+	Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
+	]]
+	eval = function(expression: string, options: Types.RunOptions?, ...: any): (boolean, ...any)
+		return getSandboxMod().eval(expression, options, ...)
+	end,
+	--[[
+	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:resetBudgets`, `:resetEnv`, `:get`, `:set`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
@@ -424,11 +588,11 @@ return table.freeze({
 		return getSandboxMod().new(options)
 	end,
 	--[[
-	Compiles or deserializes a Luau chunk (source, binary bytecode, or `ProtoModule`) into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
+	Compiles or deserializes a Luau chunk (source, binary bytecode, `ProtoModule`, or `ParseResult`) into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 	]]
-	load = function(chunk: string | buffer | ProtoModule, options: LoadOptions?): (((...any) -> ...any)?, string?)
+	load = function(chunk: Types.ChunkInput, options: LoadOptions?): (((...any) -> ...any)?, string?)
 		validateLoadOptions(options, 3)
 		return loadValidated(chunk, options)
 	end,
@@ -526,4 +690,10 @@ return table.freeze({
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
 	]]
 	resetBudget = RuntimeEnv.vmResetBudget,
+	--[[
+	Classifies an error value returned by `Ouro.run`, `Ouro.eval`, `Sandbox:run`, or `Ouro.load` into a structured `ErrorKind`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+	]]
+	classifyError = classifyError,
 })

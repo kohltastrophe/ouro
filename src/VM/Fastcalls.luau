@@ -6,7 +6,11 @@ local RuntimeEnv = require("./RuntimeEnv")
 
 local wrapExtractedValue, getActiveRlWrappers = RuntimeEnv.wrapExtractedValue, RuntimeEnv.getActiveRlWrappers
 local invalidateEnvRoot, invalidateEnvAll = RuntimeEnv.invalidateEnvRoot, RuntimeEnv.invalidateEnvAll
-local envContexts, recordLockedMetatable = RuntimeEnv.envContexts, RuntimeEnv.recordLockedMetatable
+local envContexts, cleanVmEnvs, markEnvNeedsHostWrappers, recordLockedMetatable =
+	RuntimeEnv.envContexts,
+	RuntimeEnv.cleanVmEnvs,
+	RuntimeEnv.markEnvNeedsHostWrappers,
+	RuntimeEnv.recordLockedMetatable
 local Builtins: { [string]: number } = BytecodeDefs.Builtins :: any
 local VOP = RuntimeEnv.VOP
 local VOP_FASTCALL1, VOP_FASTCALL2, VOP_FASTCALL2K, VOP_FASTCALL3, VOP_FASTCALL =
@@ -29,6 +33,7 @@ export type FastcallDesc = {
 	ra: number,
 	callB: number,
 	callNresults: number,
+	callPc: number,
 	afterCallPc: number,
 	handler: FastcallHandler?,
 	rootBit: number,
@@ -63,20 +68,25 @@ if vecCreate then
 end
 
 local function makeUnary(kind: string, fn: (any) -> any): FastcallHandler
-	return @native function(_f, a1, _a2, _a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, _a2: any, _a3: any, n: number): (number, any, any)
 		return if n >= 1 and type(a1) == kind then 1 else -1, if n >= 1 and type(a1) == kind then fn(a1) else nil, nil
 	end
+	return handler
 end
 local function makeBinary(kind: string, fn: (any, any) -> any, exact2: boolean?): FastcallHandler
-	return @native function(_f, a1, a2, _a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 		if (if exact2 then n == 2 else n >= 2) and type(a1) == kind and type(a2) == kind then
 			return 1, fn(a1, a2), nil
 		end
 		return -1, nil, nil
 	end
+	return handler
 end
 local function makeTriNum(fn: (...number) -> any): FastcallHandler
-	return @native function(_f, a1, a2, a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 		if n == 2 and type(a1) == "number" and type(a2) == "number" then
 			return 1, fn(a1, a2), nil
 		elseif n == 3 and type(a1) == "number" and type(a2) == "number" and type(a3) == "number" then
@@ -84,15 +94,19 @@ local function makeTriNum(fn: (...number) -> any): FastcallHandler
 		end
 		return -1, nil, nil
 	end
+	return handler
 end
 local function makeAny1(fn: (any) -> any, exact1: boolean?): FastcallHandler
-	return @native function(_f, a1, _a2, _a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, _a2: any, _a3: any, n: number): (number, any, any)
 		local ok = if exact1 then n == 1 else n >= 1
 		return if ok then 1 else -1, if ok then fn(a1) else nil, nil
 	end
+	return handler
 end
 local function makeBufRW(isWrite: boolean, fn: any, width: number): FastcallHandler
-	return @native function(_f, a1, a2, a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 		if
 			n >= (if isWrite then 3 else 2)
 			and type(a1) == "buffer"
@@ -109,9 +123,11 @@ local function makeBufRW(isWrite: boolean, fn: any, width: number): FastcallHand
 		end
 		return -1, nil, nil
 	end
+	return handler
 end
 local function makeBufVec(isWrite: boolean, lanes: number): FastcallHandler
-	return @native function(_f, a1, a2, a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 		if
 			hasBufferLib
 			and vecCreate
@@ -147,6 +163,7 @@ local function makeBufVec(isWrite: boolean, lanes: number): FastcallHandler
 		end
 		return -1, nil, nil
 	end
+	return handler
 end
 
 local FASTCALL_HANDLERS: { [number]: FastcallHandler } = table.create(140) :: { [number]: FastcallHandler }
@@ -200,7 +217,8 @@ for lanes = 2, 4 do
 end
 
 local function makeNum3(fn: any, chkBounds: boolean?): FastcallHandler
-	return @native function(_f, a1, a2, a3, n): (number, any, any)
+	@native
+	local function handler(_f: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 		if
 			n >= 3
 			and type(a1) == "number"
@@ -212,6 +230,7 @@ local function makeNum3(fn: any, chkBounds: boolean?): FastcallHandler
 		end
 		return -1, nil, nil
 	end
+	return handler
 end
 
 @native
@@ -224,6 +243,18 @@ local function invalidateIfEnv(tstate: any, tbl: any, key: any?)
 			invalidateEnvRoot(c, tbl, key)
 		else
 			invalidateEnvAll(c, tbl)
+		end
+	end
+end
+@native
+local function markEnvWriteIfTracked(tstate: any, tbl: any, val: any)
+	local vt = type(val)
+	if vt == "table" or vt == "function" or vt == "userdata" then
+		local meta = tstate.fMeta[tstate.depth]
+		local ctx = meta.ctx
+		if tbl == meta.env or tbl == ctx.env or envContexts[tbl] ~= nil or cleanVmEnvs[tbl] then
+			cleanVmEnvs[tbl] = nil
+			markEnvNeedsHostWrappers(tbl)
 		end
 	end
 end
@@ -287,7 +318,8 @@ FASTCALL_HANDLERS[Builtins.LBF_TOSTRING] = makeAny1(tostring)
 FASTCALL_HANDLERS[Builtins.LBF_STRING_LEN] = makeUnary("string", function(s)
 	return #(s :: string)
 end)
-FASTCALL_HANDLERS[Builtins.LBF_STRING_BYTE] = @native function(_f, a1, a2, _a3, n): (number, any, any)
+@native
+local function fcStringByte(_f: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 	local res = if type(a1) ~= "string"
 		then nil
 		elseif n == 1 then string.byte(a1)
@@ -295,7 +327,8 @@ FASTCALL_HANDLERS[Builtins.LBF_STRING_BYTE] = @native function(_f, a1, a2, _a3, 
 		else nil
 	return if res ~= nil then 1 else -1, res, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_STRING_CHAR] = @native function(_f, a1, a2, a3, n): (number, any, any)
+@native
+local function fcStringChar(_f: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 	if n == 1 and isByte(a1) then
 		return 1, string.char(a1), nil
 	elseif n == 2 and isByte(a1) and isByte(a2) then
@@ -305,13 +338,15 @@ FASTCALL_HANDLERS[Builtins.LBF_STRING_CHAR] = @native function(_f, a1, a2, a3, n
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_STRING_SUB] = @native function(_f, a1, a2, a3, n): (number, any, any)
+@native
+local function fcStringSub(_f: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 	if type(a1) == "string" and type(a2) == "number" and (n == 2 or (n >= 3 and type(a3) == "number")) then
 		return 1, (if n == 2 then string.sub(a1, a2) else string.sub(a1, a2, a3)), nil
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_TABLE_INSERT] = @native function(tstate, a1, a2, _a3, n): (number, any, any)
+@native
+local function fcTableInsert(tstate: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 	local ctx = tstate.fMeta[tstate.depth].ctx
 	if
 		ctx.maxTableSize == nil
@@ -321,19 +356,21 @@ FASTCALL_HANDLERS[Builtins.LBF_TABLE_INSERT] = @native function(tstate, a1, a2, 
 		and not table.isfrozen(a1)
 		and getmetatable(a1 :: any) == nil
 	then
+		markEnvWriteIfTracked(tstate, a1, a2)
 		table.insert(a1, a2)
 		return 0, nil, nil
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_TABLE_UNPACK] = @native function(
-	tstate,
+@native
+local function fcTableUnpack(
+	tstate: any,
 	a1: any,
 	a2: any,
 	a3: any,
-	n,
-	callNresults,
-	ra
+	n: number,
+	callNresults: number,
+	ra: number
 ): (number, any, any)
 	if callNresults < 0 and n >= 1 and type(a1) == "table" and getmetatable(a1 :: any) == nil then
 		local tbl: { any } = a1 :: any
@@ -361,7 +398,8 @@ FASTCALL_HANDLERS[Builtins.LBF_TABLE_UNPACK] = @native function(
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_TABLE_CREATE] = @native function(tstate, a1, a2, _a3, n): (number, any, any)
+@native
+local function fcTableCreate(tstate: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 	local ctx = tstate.fMeta[tstate.depth].ctx
 	if ctx.maxMemoryBytes == nil and n >= 1 and type(a1) == "number" and a1 == a1 and a1 > -1 and a1 <= 65536 then
 		local size = if a1 >= 0 then math.floor(a1) else 0
@@ -371,7 +409,8 @@ FASTCALL_HANDLERS[Builtins.LBF_TABLE_CREATE] = @native function(tstate, a1, a2, 
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_TABLE_CLEAR] = @native function(tstate, a1, _a2, _a3, n): (number, any, any)
+@native
+local function fcTableClear(tstate: any, a1: any, _a2: any, _a3: any, n: number): (number, any, any)
 	if n >= 1 and type(a1) == "table" and not table.isfrozen(a1 :: any) then
 		invalidateIfEnv(tstate, a1, nil)
 		table.clear(a1 :: any)
@@ -379,7 +418,8 @@ FASTCALL_HANDLERS[Builtins.LBF_TABLE_CLEAR] = @native function(tstate, a1, _a2, 
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_RAWGET] = @native function(tstate, a1: any, a2: any, _a3, n): (number, any, any)
+@native
+local function fcRawget(tstate: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 	if n >= 2 and type(a1) == "table" then
 		local res = rawget(a1 :: any, a2)
 		if res ~= nil and (type(res) == "function" or type(res) == "table") then
@@ -389,7 +429,8 @@ FASTCALL_HANDLERS[Builtins.LBF_RAWGET] = @native function(tstate, a1: any, a2: a
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_RAWSET] = @native function(tstate, a1: any, a2: any, a3: any, n): (number, any, any)
+@native
+local function fcRawset(tstate: any, a1: any, a2: any, a3: any, n: number): (number, any, any)
 	local ctx = tstate.fMeta[tstate.depth].ctx
 	if
 		ctx.maxMemoryBytes == nil
@@ -401,20 +442,31 @@ FASTCALL_HANDLERS[Builtins.LBF_RAWSET] = @native function(tstate, a1: any, a2: a
 		and not (type(a2) == "number" and a2 ~= a2)
 	then
 		invalidateIfEnv(tstate, a1, a2)
+		markEnvWriteIfTracked(tstate, a1, a3)
 		return 1, rawset(a1 :: any, a2, a3), nil
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_RAWEQUAL] = @native function(_f, a1, a2, _a3, n): (number, any, any)
+@native
+local function fcRawequal(_f: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 	return if n >= 2 then 1 else -1, if n >= 2 then rawequal(a1, a2) else nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_RAWLEN] = @native function(_f, a1: any, _a2, _a3, n): (number, any, any)
+@native
+local function fcRawlen(_f: any, a1: any, _a2: any, _a3: any, n: number): (number, any, any)
 	if n >= 1 and (type(a1) == "table" or type(a1) == "string") then
 		return 1, rawlen(a1 :: any), nil
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_SELECT_VARARG] = @native function(tstate, a1: any, _a2, _a3, n, callNresults): (number, any, any)
+@native
+local function fcSelectVararg(
+	tstate: any,
+	a1: any,
+	_a2: any,
+	_a3: any,
+	n: number,
+	callNresults: number
+): (number, any, any)
 	if n ~= -1 or callNresults ~= 1 then
 		return -1, nil, nil
 	end
@@ -430,7 +482,8 @@ FASTCALL_HANDLERS[Builtins.LBF_SELECT_VARARG] = @native function(tstate, a1: any
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_GETMETATABLE] = @native function(tstate, a1: any, _a2, _a3, n): (number, any, any)
+@native
+local function fcGetmetatable(tstate: any, a1: any, _a2: any, _a3: any, n: number): (number, any, any)
 	if n >= 1 then
 		local res = if type(a1) == "string" then "The metatable is locked" else getmetatable(a1 :: any)
 		if res ~= nil and (type(res) == "function" or type(res) == "table") then
@@ -440,7 +493,8 @@ FASTCALL_HANDLERS[Builtins.LBF_GETMETATABLE] = @native function(tstate, a1: any,
 	end
 	return -1, nil, nil
 end
-FASTCALL_HANDLERS[Builtins.LBF_SETMETATABLE] = @native function(tstate, a1, a2, _a3, n): (number, any, any)
+@native
+local function fcSetmetatable(tstate: any, a1: any, a2: any, _a3: any, n: number): (number, any, any)
 	if
 		n >= 2
 		and type(a1) == "table"
@@ -457,6 +511,20 @@ FASTCALL_HANDLERS[Builtins.LBF_SETMETATABLE] = @native function(tstate, a1, a2, 
 	end
 	return -1, nil, nil
 end
+FASTCALL_HANDLERS[Builtins.LBF_STRING_BYTE] = fcStringByte
+FASTCALL_HANDLERS[Builtins.LBF_STRING_CHAR] = fcStringChar
+FASTCALL_HANDLERS[Builtins.LBF_STRING_SUB] = fcStringSub
+FASTCALL_HANDLERS[Builtins.LBF_TABLE_INSERT] = fcTableInsert
+FASTCALL_HANDLERS[Builtins.LBF_TABLE_UNPACK] = fcTableUnpack
+FASTCALL_HANDLERS[Builtins.LBF_TABLE_CREATE] = fcTableCreate
+FASTCALL_HANDLERS[Builtins.LBF_TABLE_CLEAR] = fcTableClear
+FASTCALL_HANDLERS[Builtins.LBF_RAWGET] = fcRawget
+FASTCALL_HANDLERS[Builtins.LBF_RAWSET] = fcRawset
+FASTCALL_HANDLERS[Builtins.LBF_RAWEQUAL] = fcRawequal
+FASTCALL_HANDLERS[Builtins.LBF_RAWLEN] = fcRawlen
+FASTCALL_HANDLERS[Builtins.LBF_SELECT_VARARG] = fcSelectVararg
+FASTCALL_HANDLERS[Builtins.LBF_GETMETATABLE] = fcGetmetatable
+FASTCALL_HANDLERS[Builtins.LBF_SETMETATABLE] = fcSetmetatable
 if vecCreate then
 	FASTCALL_HANDLERS[Builtins.LBF_VECTOR] = function(_f, a1, a2, a3, n): (number, any, any)
 		return if n == 3 and type(a1) == "number" and type(a2) == "number" and type(a3) == "number" then 1 else -1,

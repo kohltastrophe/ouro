@@ -30,6 +30,44 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = number
 --[[
+Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
+]]
+export type ProfileName = "upstream" | "studio" | "experimental"
+--[[
+Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, and `RunOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
+]]
+export type StandardLibrary =
+	"base"
+	| "bit32"
+	| "buffer"
+	| "coroutine"
+	| "debug"
+	| "math"
+	| "os"
+	| "string"
+	| "table"
+	| "utf8"
+	| "vector"
+--[[
+Structured error category returned by `Ouro.VM.classifyError`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+]]
+export type ErrorKind =
+	"budget"
+	| "timeout"
+	| "memory"
+	| "interrupt"
+	| "pattern"
+	| "syntax"
+	| "compile"
+	| "cancelled"
+	| "runtime"
+--[[
 Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
@@ -49,7 +87,7 @@ Configuration options for `Ouro.parse`, `Ouro.parseExpression`, `Ouro.parseType`
 ]]
 export type ParseOptions = {
 	--[[ Built-in grammar profile name or explicit `GrammarFlags` override map (defaults to `"upstream"`). ]]
-	profile: ("upstream" | "studio" | "experimental" | GrammarFlags)?,
+	profile: (ProfileName | GrammarFlags)?,
 	--[[ Retains the compact token and trivia tape required by `ParseResult:reconstruct()`. ]]
 	lossless: boolean?,
 	--[[ Collects comments into `ParseResult.comments` (auto-enabled when `lossless` is `true`). ]]
@@ -212,7 +250,7 @@ Opt-in allocation and regex-step caps enforced by sandboxed VM standard librarie
 export type ResourceLimits = {
 	--[[ Maximum string byte length produced by stdlib calls or string concatenation (`CONCAT`). ]]
 	maxStringLength: number?,
-	--[[ Maximum element count in table constructors and table helpers (`NEWTABLE`, `SETLIST`, `table.*`). ]]
+	--[[ Maximum element count enforced across table constructors, writes, and table helpers (`NEWTABLE`, `SETLIST`, `SETTABLE`, `SETTABLEKS`, `SETTABLEN`, `rawset`, `table.create`, `table.insert`, `table.move`). ]]
 	maxTableSize: number?,
 	--[[ Maximum byte length allocated through `buffer` constructors. ]]
 	maxBufferSize: number?,
@@ -257,31 +295,31 @@ export type Arena = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	kind: (Arena, NodeId) -> number,
+	kind: (self: Arena, nodeId: NodeId) -> number,
 	--[[
 	Returns the upstream AST node name (such as `"AstStatBlock"`) for `nodeId`, or `""` if invalid.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	kindName: (Arena, NodeId) -> string,
+	kindName: (self: Arena, nodeId: NodeId) -> string,
 	--[[
 	Returns the number of items stored in `listId` (`0` if `listId` is `0` or out of bounds).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	listCount: (Arena, ListId) -> number,
+	listCount: (self: Arena, listId: ListId) -> number,
 	--[[
 	Returns the 1-based item at `index` inside `listId`, or `nil` when out of bounds.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	listAt: (Arena, ListId, number) -> any,
+	listAt: (self: Arena, listId: ListId, index: number) -> any,
 	--[[
 	Allocates and returns a fresh array copy of all elements in `listId`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	listItems: (Arena, ListId) -> { any },
+	listItems: (self: Arena, listId: ListId) -> { any },
 }
 
 --[[
@@ -317,79 +355,79 @@ export type ParseResult = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	kind: (ParseResult, NodeId) -> number,
+	kind: (self: ParseResult, nodeId: NodeId) -> number,
 	--[[
 	Returns the upstream AST node name (such as `"AstStatBlock"`) for `nodeId`, or `""` if invalid.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	kindName: (ParseResult, NodeId) -> string,
+	kindName: (self: ParseResult, nodeId: NodeId) -> string,
 	--[[
 	Returns the zero-based half-open byte span `(start, finish)` for `nodeId`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
-	range: (ParseResult, NodeId) -> (number, number),
+	range: (self: ParseResult, nodeId: NodeId) -> (number, number),
 	--[[
 	Slices the source substring covered by `nodeId`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
-	text: (ParseResult, NodeId) -> string,
+	text: (self: ParseResult, nodeId: NodeId) -> string,
 	--[[
 	Converts a zero-based byte `offset` in `source` to `(line, column)` (`0`-based).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
-	position: (ParseResult, number) -> (number, number),
+	position: (self: ParseResult, offset: number) -> (number, number),
 	--[[
 	Converts a `0`-based `(line, column)` pair to a zero-based byte offset in `source`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
-	offset: (ParseResult, number, number) -> number,
+	offset: (self: ParseResult, line: number, column: number) -> number,
 	--[[
 	Formats a single `Diagnostic` with source line, column, and caret underline context.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
-	formatDiagnostic: (ParseResult, Diagnostic) -> string,
+	formatDiagnostic: (self: ParseResult, diagnostic: Diagnostic) -> string,
 	--[[
 	Formats all entries in `diagnostics` joined by newlines, or `""` when empty.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#slicing-node-text-formatting-diagnostics)
 	]]
-	formatDiagnostics: (ParseResult) -> string,
+	formatDiagnostics: (self: ParseResult) -> string,
 	--[[
 	Returns the number of direct child AST nodes under `nodeId`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	childCount: (ParseResult, NodeId) -> number,
+	childCount: (self: ParseResult, nodeId: NodeId) -> number,
 	--[[
 	Returns the `1`-based child `NodeId` at `index` under `nodeId`, or `0` if out of bounds.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	childAt: (ParseResult, NodeId, number) -> NodeId,
+	childAt: (self: ParseResult, nodeId: NodeId, index: number) -> NodeId,
 	--[[
 	Iterates direct child `NodeId` values under `nodeId`; return `false` from the callback to stop early.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	forEachChild: (ParseResult, NodeId, (NodeId) -> boolean?) -> (),
+	forEachChild: (self: ParseResult, nodeId: NodeId, fn: (childId: NodeId) -> boolean?) -> (),
 	--[[
 	Traverses the AST depth-first from `root` using an `AstVisitor` table or `enter` callback.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/parsing-and-rewriting)
 	]]
-	visit: (ParseResult, AstVisitor | ((NodeId, number, number) -> boolean?)) -> (),
+	visit: (self: ParseResult, visitor: AstVisitor | ((nodeId: NodeId, kind: number, depth: number) -> boolean?)) -> (),
 	--[[
 	Rebuilds the exact source string from `tape` (requires `lossless = true` in `ParseOptions`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 	]]
-	reconstruct: (ParseResult) -> string,
+	reconstruct: (self: ParseResult) -> string,
 }
 
 --[[
@@ -514,6 +552,12 @@ export type Proto = {
 	upvalues: { string? }?,
 	--[[ Encoded Luau bytecode type-info payload when `typeInfoLevel` is enabled. ]]
 	typeinfo: string?,
+	--[[ Optional v11–v14 inline feedback slot descriptors (`LFT_CALLTARGET`/`LFT_CONSTRUCT`) preserved across `Bytecode.deserialize`/`Bytecode.serialize` and `compileProto`. ]]
+	feedback: { { kind: number, data: number } }?,
+	--[[ Optional low 32 bits of the v12+ `LPF_INLINABLE` 64-bit cost model varint. ]]
+	costModelLo: number?,
+	--[[ Optional high 32 bits of the v12+ `LPF_INLINABLE` 64-bit cost model varint. ]]
+	costModelHi: number?,
 }
 
 --[[
@@ -536,6 +580,25 @@ export type ProtoModule = {
 	userdataTypes: { string }?,
 }
 
+--[[
+Chunk input accepted by `Ouro.load`, `Ouro.run`, `Sandbox:load`, and `Sandbox:run` (source text, binary bytecode string or `buffer`, `ProtoModule`, or `ParseResult`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm)
+]]
+export type ChunkInput = string | buffer | ProtoModule | ParseResult
+--[[
+Optional table configuration accepted as the second argument to `Ouro.Bytecode.disassemble`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly)
+]]
+export type DisassembleOptions = {
+	--[[ Bitmask of `Ouro.Bytecode.DumpFlags` controlling disassembly sections (defaults to `DumpFlags.Code`). ]]
+	flags: number?,
+	--[[ Original source text used when `DumpFlags.Source` is set. ]]
+	source: string?,
+	--[[ Custom bytecode decoder reversing `CompileOptions.encoder` (binary inputs only). ]]
+	decoder: BytecodeDecoder?,
+}
 --[[
 Custom instruction encoder function or `{ encode = fn }` table accepted by `CompileOptions.encoder` and `Ouro.Bytecode.serialize`.
 
@@ -844,7 +907,7 @@ export type SandboxOptions = {
 }
 
 --[[
-Per-chunk override options for `Sandbox:load`.
+Per-chunk override options for `Sandbox:load`, `Sandbox:run`, and `Sandbox:eval`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 ]]
@@ -888,7 +951,7 @@ export type SandboxLoadOptions = {
 }
 
 --[[
-Configuration options for one-shot safe execution via `Ouro.run`.
+Configuration options for one-shot safe execution via `Ouro.run` and `Ouro.eval`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]
@@ -956,22 +1019,11 @@ export type Sandbox = {
 	--[[ `true` when `--!optimize`, `--!native`, and `@native` escalation is permitted. ]]
 	allowDirectives: boolean,
 	--[[
-	Compiles or loads `chunk` and executes it in `self.env`, returning `(ok, ...resultsOrErr)` without throwing on guest errors.
+	Compiles or loads `chunk` (with optional per-call `SandboxLoadOptions` overrides such as `name`, `timeout`, or debug hooks) and executes it in `self.env`, returning `(ok, ...resultsOrErr)` without throwing on guest errors.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 	]]
-	run: (self: Sandbox, chunk: string | buffer | ProtoModule, ...any) -> (boolean, ...any),
-	--[[
-	Compiles or loads `chunk` with per-call `SandboxLoadOptions` overrides (such as chunk `name`, `timeout`, or debug hooks) and executes it in `self.env`, returning `(ok, ...resultsOrErr)`.
-
-	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
-	]]
-	runWith: (
-		self: Sandbox,
-		chunk: string | buffer | ProtoModule,
-		options: SandboxLoadOptions?,
-		...any
-	) -> (boolean, ...any),
+	run: (self: Sandbox, chunk: ChunkInput, options: SandboxLoadOptions?, ...any) -> (boolean, ...any),
 	--[[
 	Evaluates a Luau expression string in `self.env` (wrapped as `return <expression>`) with optional per-call `SandboxLoadOptions`, returning `(ok, ...resultsOrErr)`.
 
@@ -983,11 +1035,7 @@ export type Sandbox = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 	]]
-	load: (
-		self: Sandbox,
-		chunk: string | buffer | ProtoModule,
-		options: SandboxLoadOptions?
-	) -> (((...any) -> ...any)?, string?),
+	load: (self: Sandbox, chunk: ChunkInput, options: SandboxLoadOptions?) -> (((...any) -> ...any)?, string?),
 	--[[
 	Compiles Luau source or a `ParseResult` using this sandbox's compiler policy, returning `(bytecode, nil)` or `(nil, err)`.
 
@@ -1001,7 +1049,19 @@ export type Sandbox = {
 	]]
 	fork: (self: Sandbox, overrides: SandboxOptions?) -> Sandbox,
 	--[[
-	Clears mutable guest globals written to this sandbox overlay and resets its RNG state while preserving base policy globals.
+	Resets instruction, memory, and timeout budgets on closures loaded through this sandbox without modifying `self.env`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
+	]]
+	resetBudgets: (self: Sandbox) -> (),
+	--[[
+	Clears mutable guest globals written to `self.env` and reseeds its isolated `PCG32` RNG state while preserving policy and `:set` globals. On `readOnly = true` sandboxes, replaces `self.env` with a fresh frozen table for future loads and runs without mutating previously loaded closures.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
+	]]
+	resetEnv: (self: Sandbox) -> (),
+	--[[
+	Resets both execution budgets (`:resetBudgets()`) and mutable guest environment/RNG state (`:resetEnv()`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 	]]
@@ -1026,10 +1086,10 @@ Structured compilation outcome returned by `Ouro.compileResult` and `Ouro.Compil
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 ]]
 export type CompileResult = {
-	--[[ Outcome status (`"ok"`, `"parseError"`, or `"compileError"`). ]]
+	--[[ `"ok"` on success, `"parseError"` when lexing/parsing failed, or `"compileError"` on lowering failure. ]]
 	status: "ok" | "parseError" | "compileError",
-	--[[ Compiled binary bytecode, or a status-zero encoded error readable via `Ouro.Bytecode.decodeError`. ]]
-	bytecode: string,
+	--[[ Compiled binary bytecode when `status == "ok"`, or `nil` on failure. ]]
+	bytecode: string?,
 	--[[ Mutable `BytecodeBuilder` handle present when `status == "ok"`. ]]
 	builder: BytecodeBuilder?,
 	--[[ Formatted error string when `status ~= "ok"`. ]]
@@ -1038,6 +1098,18 @@ export type CompileResult = {
 	diagnostics: { Diagnostic },
 	--[[ Underlying `ParseResult` produced or consumed during compilation. ]]
 	parseResult: ParseResult,
+	--[[
+	Formats a single `Diagnostic` against `self.parseResult` with source line, column, and caret underline context.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+	]]
+	formatDiagnostic: (self: CompileResult, diagnostic: Diagnostic) -> string,
+	--[[
+	Formats all entries in `self.diagnostics` joined by blank lines, or `""` when empty.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+	]]
+	formatDiagnostics: (self: CompileResult) -> string,
 }
 
 return {}

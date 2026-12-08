@@ -113,7 +113,7 @@ end
 local function checkInsnBudget(self: Self, need: number, rem: number)
 	if need > rem then
 		local msg = "Exceeded module instruction limit; simplify the code to compile"
-		error({ compileError = true, line = self.debugLine, message = msg }, 0)
+		error({ compileError = true, limit = true, line = math.max(1, self.debugLine), message = msg }, 0)
 	end
 end
 local function clearFuncState(self: Self)
@@ -466,10 +466,6 @@ function M.undoEmit(self: Self, opc: number)
 	compactLocals(self.dl, oldSize)
 	compactLocals(self.tl, oldSize)
 	self.insnCount, self.hadUndoEmit = oldSize - 1, true
-end
-function M.lastInstruction(self: Self): number
-	assert(self.insnCount > 0, "no instructions emitted")
-	return buffer.readu32(self.insnBuf, (self.insnCount - 1) * 4)
 end
 function M.emitLabel(self: Self): number
 	return self.insnCount
@@ -942,15 +938,19 @@ local function captureProto(self: Self, fid: number, f: any, hasL: boolean, cGap
 	local strList, dl, du = self.stringList, self.dl, self.du
 	local locvars: any, upvalues: { string? }? = nil, nil
 	if dl.count > 0 or #du > 0 then
-		local lvars: { any }, uvals = table.create(dl.count), table.create(#du) :: { string? }
+		local lvars: { any } = table.create(dl.count)
 		for j = 1, dl.count do
 			local vn, r = if dl.a[j] == 0 then nil else strList[dl.a[j]], bit32.band(dl.regs[j], 0xff)
 			lvars[j] = table.freeze({ varname = vn, startpc = dl.starts[j], endpc = dl.ends[j], reg = r })
 		end
-		for j = 1, #du do
-			uvals[j] = if du[j] == 0 then nil else strList[du[j]]
+		locvars = table.freeze(lvars)
+		if #du > 0 or bit32.band(f.nups, 0xff) == 0 then
+			local uvals = table.create(#du) :: { string? }
+			for j = 1, #du do
+				uvals[j] = if du[j] == 0 then nil else strList[du[j]]
+			end
+			upvalues = table.freeze(uvals)
 		end
-		locvars, upvalues = table.freeze(lvars), table.freeze(uvals)
 	end
 	local cTypes, cVals = self.constTypes, self.constVals
 	local kTypes, kValues = table.clone(cTypes), table.create(#cTypes) :: { any }
@@ -975,6 +975,19 @@ local function captureProto(self: Self, fid: number, f: any, hasL: boolean, cGap
 			kValues[j] = table.freeze(sh)
 		end
 	end
+	local fbN, fbKinds, fbData = #self.fbKinds, self.fbKinds, self.fbData
+	local feedback: any = nil
+	if fbN > 0 then
+		local fb: { any } = table.create(fbN)
+		for j = 1, fbN do
+			fb[j] = table.freeze({ kind = fbKinds[j], data = fbData[j] % 0x100000000 })
+		end
+		feedback = table.freeze(fb)
+	end
+	local flags = bit32.band(f.flags, 0xff)
+	local inlinable = bit32.btest(flags, ProtoFlags.LPF_INLINABLE)
+	local costModelLo = if inlinable then f.costModelLo % 0x100000000 else nil
+	local costModelHi = if inlinable then f.costModelHi % 0x100000000 else nil
 	local captured = assert(self.capturedProtos, "capturedProtos not initialized")
 	captured[fid + 1] = table.freeze({
 		id = fid,
@@ -982,7 +995,7 @@ local function captureProto(self: Self, fid: number, f: any, hasL: boolean, cGap
 		numparams = bit32.band(f.numparams, 0xff),
 		nups = bit32.band(f.nups, 0xff),
 		isvararg = f.isvararg == true,
-		flags = bit32.band(f.flags, 0xff),
+		flags = flags,
 		code = table.freeze(insns),
 		kTypes = table.freeze(kTypes),
 		kValues = table.freeze(kValues),
@@ -994,6 +1007,9 @@ local function captureProto(self: Self, fid: number, f: any, hasL: boolean, cGap
 		locvars = locvars,
 		upvalues = upvalues,
 		typeinfo = if #(f.typeinfo :: string) > 0 then f.typeinfo else nil,
+		feedback = feedback,
+		costModelLo = costModelLo,
+		costModelHi = costModelHi,
 	}) :: any
 end
 local function checkHasLines(self: Self): boolean

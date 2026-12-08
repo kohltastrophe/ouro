@@ -63,6 +63,36 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = Types.BindingId
 --[[
+Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
+]]
+export type ProfileName = Types.ProfileName
+--[[
+Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, and `RunOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
+]]
+export type StandardLibrary = Types.StandardLibrary
+--[[
+Structured error category returned by `Ouro.VM.classifyError`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+]]
+export type ErrorKind = Types.ErrorKind
+--[[
+Chunk input accepted by `Ouro.load`, `Ouro.run`, `Sandbox:load`, and `Sandbox:run` (source text, binary bytecode string or `buffer`, `ProtoModule`, or `ParseResult`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm)
+]]
+export type ChunkInput = Types.ChunkInput
+--[[
+Optional table configuration accepted as the second argument to `Ouro.Bytecode.disassemble`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly)
+]]
+export type DisassembleOptions = Types.DisassembleOptions
+--[[
 Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
@@ -267,13 +297,13 @@ Configuration options for `Ouro.sandbox` and `Sandbox:fork`.
 ]]
 export type SandboxOptions = Types.SandboxOptions
 --[[
-Per-chunk override options for `Sandbox:load`.
+Per-chunk override options for `Sandbox:load`, `Sandbox:run`, and `Sandbox:eval`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 ]]
 export type SandboxLoadOptions = Types.SandboxLoadOptions
 --[[
-Configuration options for one-shot safe execution via `Ouro.run`.
+Configuration options for one-shot safe execution via `Ouro.run` and `Ouro.eval`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]
@@ -399,9 +429,14 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 	]]
-	PRESETS: { [SandboxPreset]: SandboxPresetConfig },
+	PRESETS: {
+		[SandboxPreset]: SandboxPresetConfig,
+		strict: SandboxPresetConfig,
+		balanced: SandboxPresetConfig,
+		trusted: SandboxPresetConfig,
+	},
 	--[[
-	Executes Luau source, binary bytecode, or a `ProtoModule` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+	Executes Luau source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
 
 	```luau
 	local Ouro = require("./ouro")
@@ -411,9 +446,21 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
-	run: (string | buffer | ProtoModule, RunOptions?, ...any) -> (boolean, ...any),
+	run: (chunk: ChunkInput, options: RunOptions?, ...any) -> (boolean, ...any),
 	--[[
-	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:runWith`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
+	Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+
+	```luau
+	local Ouro = require("./ouro")
+	local ok, sum = Ouro.eval("a + b", { preset = "strict", globals = { a = 19, b = 23 } })
+	assert(ok and sum == 42)
+	```
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
+	]]
+	eval: (expression: string, options: RunOptions?, ...any) -> (boolean, ...any),
+	--[[
+	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:resetBudgets`, `:resetEnv`, `:get`, `:set`).
 
 	```luau
 	local Ouro = require("./ouro")
@@ -424,7 +471,7 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
-	sandbox: (SandboxOptions?) -> Sandbox,
+	sandbox: (options: SandboxOptions?) -> Sandbox,
 	--[[
 	Parses a Luau source chunk into an arena-backed `ParseResult`.
 
@@ -436,25 +483,25 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 	]]
-	parse: (string, ParseOptions?) -> ParseResult,
+	parse: (source: string, options: ParseOptions?) -> ParseResult,
 	--[[
 	Parses a standalone Luau expression into an arena-backed `ParseResult`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#expressions-types-declarations)
 	]]
-	parseExpression: (string, ParseOptions?) -> ParseResult,
+	parseExpression: (source: string, options: ParseOptions?) -> ParseResult,
 	--[[
 	Parses a standalone Luau type annotation into an arena-backed `ParseResult`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#expressions-types-declarations)
 	]]
-	parseType: (string, ParseOptions?) -> ParseResult,
+	parseType: (source: string, options: ParseOptions?) -> ParseResult,
 	--[[
 	Creates a reusable `ParserContext` with pre-validated options, yielding checkpoint lifecycle (`busy`, `reset`), and recycled scratch tables.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#yielding-checkpoints-parsercontext)
 	]]
-	newContext: (ParseOptions?) -> ParserContext,
+	newContext: (options: ParseOptions?) -> ParserContext,
 	--[[
 	Compiles Luau source or a `ParseResult` into binary bytecode, returning `(bytecode, nil)` or `(nil, err)`.
 
@@ -466,13 +513,13 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling)
 	]]
-	compile: (string | ParseResult, CompileOptions?) -> (string?, string?),
+	compile: (source: string | ParseResult, options: CompileOptions?) -> (string?, string?),
 	--[[
 	Compiles Luau source or a `ParseResult` and returns a structured `CompileResult` with diagnostics and optional `BytecodeBuilder`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 	]]
-	compileResult: (string | ParseResult, CompileOptions?) -> CompileResult,
+	compileResult: (source: string | ParseResult, options: CompileOptions?) -> CompileResult,
 	--[[
 	Compiles or deserializes a Luau chunk and loads it into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
 
@@ -484,7 +531,7 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 	]]
-	load: (string | buffer | ProtoModule, LoadOptions?) -> (((...any) -> ...any)?, string?),
+	load: (chunk: ChunkInput, options: LoadOptions?) -> (((...any) -> ...any)?, string?),
 }
 
 local package = {} :: any
@@ -558,12 +605,16 @@ local function compileResultFn(source: string | ParseResult, options: CompileOpt
 	return (loadPublicModule("Compiler") :: CompilerModule).compileResult(source, options)
 end
 
-local function loadFn(chunk: string | buffer | ProtoModule, options: LoadOptions?): (((...any) -> ...any)?, string?)
+local function loadFn(chunk: ChunkInput, options: LoadOptions?): (((...any) -> ...any)?, string?)
 	return (loadPublicModule("VM") :: VMModule).load(chunk, options)
 end
 
-local function runFn(chunk: string | buffer | ProtoModule, options: RunOptions?, ...: any): (boolean, ...any)
+local function runFn(chunk: ChunkInput, options: RunOptions?, ...: any): (boolean, ...any)
 	return (loadPublicModule("VM") :: VMModule).run(chunk, options, ...)
+end
+
+local function evalFn(expression: string, options: RunOptions?, ...: any): (boolean, ...any)
+	return (loadPublicModule("VM") :: VMModule).eval(expression, options, ...)
 end
 
 local function sandboxFn(options: SandboxOptions?): Sandbox
@@ -601,7 +652,7 @@ assert(fn(21) == 42)
 ]]
 package.load = loadFn
 --[[
-Executes Luau source, binary bytecode, or a `ProtoModule` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+Executes Luau source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
 
 ```luau
 local Ouro = require("./ouro")
@@ -613,7 +664,19 @@ assert(ok and sum == 42)
 ]]
 package.run = runFn
 --[[
-Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:load`, `:compile`, `:fork`, `:reset`, `:get`, `:set`).
+Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+
+```luau
+local Ouro = require("./ouro")
+local ok, sum = Ouro.eval("a + b", { preset = "strict", globals = { a = 19, b = 23 } })
+assert(ok and sum == 42)
+```
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
+]]
+package.eval = evalFn
+--[[
+Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:resetBudgets`, `:resetEnv`, `:get`, `:set`).
 
 ```luau
 local Ouro = require("./ouro")

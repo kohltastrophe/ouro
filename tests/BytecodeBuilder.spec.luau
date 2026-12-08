@@ -2832,6 +2832,321 @@ return Point
 		end)
 		sert.eq(okD, false)
 		expect(string.find(tostring(errD), "decoder", 1, true) ~= nil, tostring(errD))
+
+		-- Disassemble options table validation + nups edge bounds (kills boundary mutants)
+		local bc = bcb:getBytecode()
+		sert.throws(function()
+			Bytecode.disassemble(bc, { flags = Bytecode.DumpFlags.Code }, "extraSource")
+		end, "cannot be combined with positional")
+		sert.throws(function()
+			Bytecode.disassemble(bc, { flagz = 1 } :: any)
+		end, "Unknown disassemble option")
+		sert.throws(function()
+			BytecodeCodec.decodeError(123 :: any)
+		end, "expected bytecode string or buffer")
+		local Ast = require("../src/Ast")
+		sert.throws(function()
+			Ast.toTables(123 :: any)
+		end, "Ast.toTables expected a ParseResult")
+
+		for _, badNups in { -1, 1.5, 256, 0 / 0, "3" } :: { any } do
+			local mod = {
+				version = BytecodeDefs.Tags.LBC_VERSION_TARGET,
+				typesversion = BytecodeDefs.Tags.LBC_TYPE_VERSION_TARGET,
+				strings = {},
+				mainid = 0,
+				protos = {
+					{
+						id = 0,
+						maxstacksize = 2,
+						numparams = 0,
+						nups = badNups,
+						isvararg = false,
+						flags = 0,
+						code = { bit32.bor(Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+						kTypes = {},
+						kValues = {},
+						p = {},
+						linedefined = 1,
+					},
+				},
+			}
+			local outBad, errBad = Bytecode.disassemble(mod :: any, { flags = Bytecode.DumpFlags.Locals })
+			sert.eq(outBad, nil)
+			expect(string.find(tostring(errBad), "nups out of range", 1, true) ~= nil, tostring(errBad))
+		end
+		-- nil nups defaults cleanly to 0, while valid nups = 2 prints U0 & U1
+		local modNilNups = {
+			version = BytecodeDefs.Tags.LBC_VERSION_TARGET,
+			typesversion = BytecodeDefs.Tags.LBC_TYPE_VERSION_TARGET,
+			strings = {},
+			mainid = 0,
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 2,
+					numparams = 0,
+					nups = nil,
+					isvararg = false,
+					flags = 0,
+					code = { bit32.bor(Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+				},
+			},
+		}
+		local outNil = assert(Bytecode.disassemble(modNilNups :: any, { flags = Bytecode.DumpFlags.Locals }))
+		expect(string.find(outNil, "upval", 1, true) == nil, "nil nups should emit 0 upvals")
+		local p0: any = modNilNups.protos[1]
+		p0.nups = 2
+		p0.upvalues = { "u0", "u1" }
+		local outTwo = assert(Bytecode.disassemble(modNilNups :: any, { flags = Bytecode.DumpFlags.Locals }))
+		expect(string.find(outTwo, "upval u1: U1", 1, true) ~= nil, "nups=2 should emit U1")
+	end)
+
+	test("preserves v11-v14 feedback slots and v12+ 64-bit costModel through codec and captureProto", function()
+		local bcb = BytecodeBuilder.new(nil, nil, { retainProto = true, serializeBytes = true })
+		local fid = bcb:beginFunction(1, false)
+		local kKey = bcb:addConstantString("x")
+		local sh = BytecodeBuilder.newTableShape()
+		sh.keys[1], sh.length = kKey, 1
+		local kTbl = bcb:addConstantTable(sh)
+		local callSlot = bcb:addCallTargetSlot(0)
+		local ctorSlot = bcb:addConstructSlot(kTbl)
+		sert.eq(callSlot, 0)
+		sert.eq(ctorSlot, 1)
+		bcb:emitABC(Opcodes.LOP_CALLFB, 0, 1, 1)
+		bcb:emitAux(callSlot)
+		bcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+		local lo, hi = 0xdeadbeef, 0x81234567
+		bcb:endFunction(2, 0, ProtoFlags.LPF_INLINABLE, lo, hi)
+		bcb:setMainFunction(fid)
+		bcb:finalize()
+
+		local bc = bcb:getBytecode()
+		local capturedMod: any = bcb:toProtoModule()
+		local capturedP = capturedMod.protos[1]
+		sert.eq(#capturedP.feedback, 2)
+		sert.eq(capturedP.feedback[1].kind, BytecodeDefs.FeedbackTypes.LFT_CALLTARGET)
+		sert.eq(capturedP.feedback[1].data, 0)
+		sert.eq(capturedP.feedback[2].kind, BytecodeDefs.FeedbackTypes.LFT_CONSTRUCT)
+		sert.eq(capturedP.feedback[2].data, kTbl)
+		sert.eq(capturedP.costModelLo, lo)
+		sert.eq(capturedP.costModelHi, hi)
+
+		local decodedMod: any = assert(BytecodeCodec.deserialize(bc))
+		local decodedP = decodedMod.protos[1]
+		sert.eq(#decodedP.feedback, 2)
+		sert.eq(decodedP.feedback[1].kind, BytecodeDefs.FeedbackTypes.LFT_CALLTARGET)
+		sert.eq(decodedP.feedback[1].data, 0)
+		sert.eq(decodedP.feedback[2].kind, BytecodeDefs.FeedbackTypes.LFT_CONSTRUCT)
+		sert.eq(decodedP.feedback[2].data, kTbl)
+		sert.eq(decodedP.costModelLo, lo)
+		sert.eq(decodedP.costModelHi, hi)
+
+		-- Byte-exact round-trip from both deserialize and captureProto
+		local rtDecoded = assert(BytecodeCodec.serialize(decodedMod))
+		local rtCaptured = assert(BytecodeCodec.serialize(capturedMod))
+		sert.eq(rtDecoded, bc)
+		sert.eq(rtCaptured, bc)
+
+		-- Hand-built ProtoModule omitting feedback/costModel still serializes cleanly
+		local handMod: any = {
+			version = BytecodeDefs.Tags.LBC_VERSION_TARGET,
+			typesversion = BytecodeDefs.Tags.LBC_TYPE_VERSION_TARGET,
+			strings = {},
+			mainid = 0,
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 1,
+					numparams = 0,
+					nups = 0,
+					isvararg = false,
+					flags = ProtoFlags.LPF_INLINABLE,
+					code = { bit32.bor(Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+				},
+			},
+		}
+		local handBc = assert(BytecodeCodec.serialize(handMod))
+		local handDec: any = assert(BytecodeCodec.deserialize(handBc))
+		sert.eq(handDec.protos[1].feedback, nil)
+		sert.eq(handDec.protos[1].costModelLo, 0)
+		sert.eq(handDec.protos[1].costModelHi, 0)
+
+		-- Validation rejects malformed feedback and costModel fields
+		local badCases: { { field: string, val: any, pat: string } } = {
+			{ field = "feedback", val = setmetatable({}, {}), pat = "invalid feedback table" },
+			{ field = "feedback", val = { [2] = { kind = 0, data = 0 } }, pat = "invalid feedback table" },
+			{ field = "feedback", val = { { kind = 99, data = 0 } }, pat = "invalid feedback slot type" },
+			{ field = "feedback", val = { { kind = 0, data = -1 } }, pat = "invalid feedback slot data" },
+			{ field = "costModelLo", val = -1, pat = "invalid costModelLo" },
+			{ field = "costModelHi", val = math.huge, pat = "invalid costModelHi" },
+		}
+		for _, tc in badCases do
+			local m: any = table.clone(handMod)
+			local p0: any = table.clone(handMod.protos[1])
+			p0[tc.field] = tc.val
+			m.protos = { p0 }
+			local out, err = BytecodeCodec.serialize(m)
+			sert.eq(out, nil)
+			expect(string.find(tostring(err), tc.pat, 1, true) ~= nil, tostring(err))
+		end
+	end)
+
+	test("captureProto matches BytecodeCodec.deserialize upvalues when dl.count > 0, #du == 0, nups > 0", function()
+		local bcb = BytecodeBuilder.new(nil, nil, { retainProto = true, serializeBytes = true })
+		local fid = bcb:beginFunction(0, false)
+		bcb:emitABC(Opcodes.LOP_RETURN, 0, 1, 0)
+		bcb:pushDebugLocal("x", 0, 0, 1)
+		bcb:endFunction(2, 1)
+		bcb:setMainFunction(fid)
+		bcb:finalize()
+
+		local bc = bcb:getBytecode()
+		local capMod = bcb:toProtoModule()
+		local decMod = assert(BytecodeCodec.deserialize(bc))
+		sert.eq(capMod.protos[1].upvalues, nil)
+		sert.eq(decMod.protos[1].upvalues, nil)
+		sert.eq(assert(BytecodeCodec.serialize(capMod)), bc)
+	end)
+
+	test("disassembles BASE_T LBC_TYPE_CLASS (11), LBC_TYPE_OBJECT (12), deprecated (10), and any (15)", function()
+		local BT = BytecodeDefs.Types
+		local opt = BT.LBC_TYPE_OPTIONAL_BIT
+		-- typeinfo payload: rawLen=8 (header 6, 6 args), upvalCount=0, localCount=0
+		local raw = string.char(
+			6,
+			6,
+			BT.LBC_TYPE_CLASS,
+			BT.LBC_TYPE_OBJECT,
+			BT.LBC_TYPE_INTEGER_DEPRECATED,
+			BT.LBC_TYPE_ANY,
+			bit32.bor(BT.LBC_TYPE_CLASS, opt),
+			bit32.bor(BT.LBC_TYPE_OBJECT, opt)
+		)
+		local ti = string.char(#raw, 0, 0) .. raw
+		local mod: any = {
+			version = BytecodeDefs.Tags.LBC_VERSION_TARGET,
+			typesversion = BytecodeDefs.Tags.LBC_TYPE_VERSION_TARGET,
+			strings = {},
+			mainid = 0,
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 6,
+					numparams = 6,
+					nups = 0,
+					isvararg = false,
+					flags = 0,
+					code = { bit32.bor(Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+					typeinfo = ti,
+				},
+			},
+		}
+		local dis = assert(BytecodeDisassembler.disassemble(mod, { flags = BytecodeBuilder.DumpFlags.Types }))
+		expect(
+			string.find(dis, "class, object, unknown(10), any, class?, object?", 1, true) ~= nil,
+			"expected exact BASE_T mapping in disassembly: " .. dis
+		)
+	end)
+
+	test("rejects sparse C_TBLC holes and non-finite numbers in hooks and disassemble flags", function()
+		local T = BytecodeDefs.Tags
+		-- Sparse C_TBLC constants array must return a clean validation error, not crash buffer.writei32
+		local sparseMod: any = {
+			version = T.LBC_VERSION_TARGET,
+			typesversion = T.LBC_TYPE_VERSION_TARGET,
+			strings = { "a", "b" },
+			mainid = 0,
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 0,
+					isvararg = false,
+					flags = 0,
+					code = { bit32.bor(Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+					kTypes = { T.LBC_CONSTANT_STRING, T.LBC_CONSTANT_STRING, T.LBC_CONSTANT_TABLE_WITH_CONSTANTS },
+					kValues = {
+						"a",
+						"b",
+						{ keys = { 0, 1 }, constants = { [1] = nil, [2] = 0 }, length = 2 },
+					},
+					p = {},
+					linedefined = 1,
+				},
+			},
+		}
+		local outSparse, errSparse = BytecodeCodec.serialize(sparseMod)
+		sert.eq(outSparse, nil)
+		expect(
+			string.find(tostring(errSparse), "invalid table constant value index", 1, true) ~= nil,
+			tostring(errSparse)
+		)
+
+		-- Non-finite opcode returned by function encoder hook
+		local simpleMod: any = {
+			version = T.LBC_VERSION_TARGET,
+			typesversion = T.LBC_TYPE_VERSION_TARGET,
+			strings = {},
+			mainid = 0,
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 1,
+					numparams = 0,
+					nups = 0,
+					isvararg = false,
+					flags = 0,
+					code = { bit32.bor(Opcodes.LOP_RETURN, bit32.lshift(1, 16)) },
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+				},
+			},
+		}
+		for _, badOp in { math.huge, -math.huge } do
+			local encOut, encErr = BytecodeCodec.serialize(simpleMod, function(_op: number)
+				return badOp
+			end)
+			sert.eq(encOut, nil)
+			expect(string.find(tostring(encErr), "invalid encoded opcode", 1, true) ~= nil, tostring(encErr))
+		end
+
+		-- Non-finite / out-of-range instruction written by table decoder hook
+		local validBc = assert(BytecodeCodec.serialize(simpleMod))
+		for _, badInsn in { math.huge, -math.huge, -1, 1.5, nil } :: { any } do
+			local decOut, decErr = BytecodeCodec.deserialize(validBc, {
+				decode = function(_self: any, code: { number })
+					code[1] = badInsn
+				end,
+			})
+			sert.eq(decOut, nil)
+			expect(string.find(tostring(decErr), "invalid decoded instruction", 1, true) ~= nil, tostring(decErr))
+		end
+
+		-- Non-finite dumpFlags in disassemble
+		for _, badFlag in { math.huge, -math.huge } do
+			sert.throws(function()
+				BytecodeDisassembler.disassemble(validBc, badFlag)
+			end, "disassemble dumpFlags must be an integer")
+			sert.throws(function()
+				BytecodeDisassembler.disassemble(validBc, { flags = badFlag })
+			end, "disassemble dumpFlags must be an integer")
+		end
 	end)
 end)
 

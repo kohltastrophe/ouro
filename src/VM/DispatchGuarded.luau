@@ -21,9 +21,13 @@ end
 
 local HOST_WRAPPERS = RuntimeEnv.HOST_WRAPPERS
 local wrapExtractedValue, chargeMemory = RuntimeEnv.wrapExtractedValue, RuntimeEnv.chargeMemory
+local checkTableSizeForInsert, markEnvNeedsHostWrappers =
+	RuntimeEnv.checkTableSizeForInsert, RuntimeEnv.markEnvNeedsHostWrappers
+local getInternalMetatable = RuntimeEnv.getInternalMetatable
 local SAFE_INVALIDATION_KEYS, hostPcall = RuntimeEnv.SAFE_INVALIDATION_KEYS, RuntimeEnv.hostPcall
 local getLineForPc, buildDebugFrameInfo = RuntimeEnv.getLineForPc, RuntimeEnv.buildDebugFrameInfo
-local invalidateEnvRoot, envContexts = RuntimeEnv.invalidateEnvRoot, RuntimeEnv.envContexts
+local invalidateEnvRoot, envContexts, cleanVmEnvs =
+	RuntimeEnv.invalidateEnvRoot, RuntimeEnv.envContexts, RuntimeEnv.cleanVmEnvs
 local resolveGetImportSlow = RuntimeEnv.resolveGetImportSlow
 
 local resolveNamecall: (meta: ClosureMeta, obj: any, methodName: any) -> any = nil :: any
@@ -230,17 +234,22 @@ local function execCompareSlow(
 end
 
 @native
-local function execGetImportSlow(
+local function execGuardedLookup(
 	ts: ThreadState,
 	d: number,
 	pc: number,
+	isNamecall: boolean,
+	obj: any,
+	methodName: any,
 	ic: number,
 	bsp: number,
 	thr: number
 ): (any, number, number)
 	ic, thr = flushBeforeSlow(ts, d, pc, ic, bsp, thr)
 	local meta = ts.fMeta[d]
-	local val = resolveGetImportSlow(meta, meta.ctx, meta.pdata :: RuntimeEnv.PredecodedProto, pc)
+	local val = if isNamecall
+		then resolveNamecall(meta, obj, methodName)
+		else resolveGetImportSlow(meta, meta.ctx, meta.pdata :: RuntimeEnv.PredecodedProto, pc)
 	ic, thr = finishSlow(meta.ctx, ts, d, pc, ic, thr)
 	return val, ic, thr
 end
@@ -262,18 +271,27 @@ local function execGetTableSlow(
 	if ctx.blockStringMethods and type(tbl) == "string" then
 		error("attempt to index string with '" .. tostring(k) .. "'", 0)
 	end
+	local tblType = type(tbl)
+	local isHostOrMmLookup = tblType ~= "table"
+		or (tbl == curEnv and ctx.getGlobal ~= nil and type(k) == "string")
+		or (tblType == "table" and rawget(tbl, k) == nil and getmetatable(tbl :: any) ~= nil)
 	local val: unknown = if tbl == curEnv
 			and ctx.getGlobal ~= nil
 			and type(k) == "string"
 		then ctx.getGlobal(k, curEnv)
 		else tbl[k]
 	ic, thr = finishSlow(ctx, ts, d, pc, ic, thr)
-	if
-		val ~= nil
-		and (ctx.needsHostWrappers or tbl == curEnv)
-		and (type(val) == "function" or type(val) == "table")
-	then
-		val = wrapExtractedValue(val, ctx.resourceLimitWrappers)
+	if val ~= nil then
+		local vt = type(val)
+		if isHostOrMmLookup and (vt == "table" or vt == "userdata") then
+			if not ctx.needsHostWrappers then
+				ctx.needsHostWrappers = true
+				markEnvNeedsHostWrappers(ctx.env)
+			end
+		end
+		if (ctx.needsHostWrappers or tbl == curEnv or isHostOrMmLookup) and (vt == "function" or vt == "table") then
+			val = wrapExtractedValue(val, ctx.resourceLimitWrappers)
+		end
 	end
 	return val, ic, thr
 end
@@ -294,23 +312,34 @@ local function execSetTableSlow(
 	ic, thr = flushBeforeSlow(ts, d, pc, ic, bsp, thr)
 	local meta = ts.fMeta[d]
 	local ctx, curEnv = meta.ctx, meta.env
-	local chargeNewKey = ctx.maxMemoryBytes ~= nil
-		and type(tbl) == "table"
-		and val ~= nil
-		and k ~= nil
-		and k == k
-		and rawget(tbl, k) == nil
+	local isNewKey = type(tbl) == "table" and val ~= nil and k ~= nil and k == k and rawget(tbl, k) == nil
+	local chargeNewKey = ctx.maxMemoryBytes ~= nil and isNewKey
 	local isEnv = tbl == curEnv
+	if isNewKey and ctx.maxTableSize ~= nil and (not isEnv or ctx.setGlobal == nil) and not table.isfrozen(tbl) then
+		local mt = getInternalMetatable(tbl)
+		if type(mt) ~= "table" or rawget(mt, "__newindex") == nil then
+			local maxTbl = ctx.maxTableSize
+			if type(k) == "number" and k > maxTbl and math.floor(k) == k then
+				error("table size limit exceeded", 0)
+			end
+			checkTableSizeForInsert(tbl, if isEnv then maxTbl + ctx.envInitialKeys else maxTbl, nil, 0)
+		end
+	end
 	if (invFlag > 0 or (invFlag < 0 and SAFE_INVALIDATION_KEYS[k] ~= nil)) and (isEnv or envContexts[tbl] ~= nil) then
 		invalidateEnvRoot(if isEnv then ctx else nil, tbl, k)
 	end
+	local valType = type(val)
 	if
-		isEnv
-		and not ctx.needsHostWrappers
-		and (type(val) == "function" or type(val) == "table")
-		and HOST_WRAPPERS[val] ~= nil
+		(isEnv or envContexts[tbl] ~= nil or cleanVmEnvs[tbl])
+		and (valType == "function" or valType == "table" or valType == "userdata")
 	then
-		ctx.needsHostWrappers = true
+		cleanVmEnvs[tbl] = nil
+		if valType == "userdata" or HOST_WRAPPERS[val] ~= nil or ctx.needsHostWrappers then
+			ctx.needsHostWrappers = true
+			markEnvNeedsHostWrappers(tbl)
+		elseif not isEnv then
+			markEnvNeedsHostWrappers(tbl)
+		end
 	end
 	if isEnv and ctx.setGlobal ~= nil and type(k) == "string" then
 		ctx.setGlobal(k, val, curEnv)
@@ -322,24 +351,6 @@ local function execSetTableSlow(
 		chargeMemory(ctx, 32)
 	end
 	return ic, thr
-end
-
-@native
-local function execNamecallSlow(
-	ts: ThreadState,
-	d: number,
-	pc: number,
-	obj: any,
-	methodName: any,
-	ic: number,
-	bsp: number,
-	thr: number
-): (any, number, number)
-	ic, thr = flushBeforeSlow(ts, d, pc, ic, bsp, thr)
-	local meta = ts.fMeta[d]
-	local resolved = resolveNamecall(meta, obj, methodName)
-	ic, thr = finishSlow(meta.ctx, ts, d, pc, ic, thr)
-	return resolved, ic, thr
 end
 
 @native
@@ -408,9 +419,8 @@ return table.freeze({
 	flushBeforeSlow = flushBeforeSlow,
 	execArithSlow = execArithSlow,
 	execCompareSlow = execCompareSlow,
-	execGetImportSlow = execGetImportSlow,
+	execGuardedLookup = execGuardedLookup,
 	execGetTableSlow = execGetTableSlow,
 	execSetTableSlow = execSetTableSlow,
-	execNamecallSlow = execNamecallSlow,
 	tryInVmPcallError = tryInVmPcallError,
 })

@@ -1,5 +1,5 @@
 --!strict
--- Runtime grammar regression and property tests derived from Luau 0.748 MIT-licensed parser behavior.
+-- Runtime grammar regression and property tests derived from Luau 0.749 MIT-licensed parser behavior.
 local Ast = require("../src/Ast")
 local Parser = require("../src/Parser")
 local sert = require("@sert") :: any
@@ -224,9 +224,16 @@ describe("Runtime", function()
 		})
 		local stats = body(s)
 		sert.eq(k(s, stats[1]), "AstStatWhile")
-		expect(n(s, stats[1]).conditionLocal ~= 0, "while local binds conditionLocal")
-		expect(not s.arena.bindings[n(s, stats[1]).conditionLocal].isConst, "while local is mutable")
-		expect(s.arena.bindings[n(s, stats[2]).conditionLocal].isConst, "while const is const")
+		local whileCondLocal = n(s, stats[1]).conditionLocal
+		expect(type(whileCondLocal) == "number" and whileCondLocal > 0, "while local binds conditionLocal")
+		expect(not s.arena.bindings[whileCondLocal].isConst, "while local is mutable")
+		local whileConstLocal = n(s, stats[2]).conditionLocal
+		expect(type(whileConstLocal) == "number" and whileConstLocal > 0, "while const binds conditionLocal")
+		expect(s.arena.bindings[whileConstLocal].isConst, "while const is const")
+		local plainWhile = valid("while true do end")
+		local plainWhileNode = n(plainWhile, body(plainWhile)[1])
+		sert.eq(plainWhileNode.conditionLocal, 0)
+		sert.eq(plainWhileNode.conditionIsConst, false)
 
 		valid("return f<<number,T...>>()")
 		valid("return o:m<<number,(string,number)>>()")
@@ -295,7 +302,7 @@ describe("Runtime", function()
 		expect(#invalid.diagnostics > 0 and #invalid.diagnostics[1].message > 0, source)
 	end)
 
-	test("enforces 0.748 diagnostics, confusables, recovery stops, and limits", function()
+	test("enforces 0.749 diagnostics, confusables, recovery stops, and limits", function()
 		local attrGen = parse("@[native({ [1] = 2 })] function f() end")
 		expect(
 			#attrGen.diagnostics > 0 and string.find(attrGen.diagnostics[1].message, "Only literals", 1, true) ~= nil,
@@ -767,6 +774,58 @@ describe("Runtime", function()
 		local res = valid("export local open = 1", { profile = "experimental" })
 		sert.eq(res.status, "ok")
 		sert.eq(#res.diagnostics, 0)
+	end)
+
+	test("tracks end-indent mismatch accurately across newlines in State.expectClose", function()
+		-- Matching inner indent followed by another line (self.start < lastLs): must NOT report false mismatch
+		local matchedBeforeEof = parse(table.concat({
+			"function outer()",
+			"\tdo",
+			"\t\tx()",
+			"\tend",
+			"local y = 1",
+		}, "\n"))
+		sert.eq(matchedBeforeEof.status, "syntaxError")
+		sert.eq(matchedBeforeEof.diagnostics[1].message, "Expected 'end' (to close 'function' at line 1), got <eof>")
+
+		-- Mismatched inner indent followed by another line (self.start < lastLs): MUST report mismatch hint
+		local mismatchedBeforeEof = parse(table.concat({
+			"function outer()",
+			"\tdo",
+			"\t\tx()",
+			"end",
+			"local y = 1",
+		}, "\n"))
+		sert.eq(mismatchedBeforeEof.status, "syntaxError")
+		expect(
+			string.find(mismatchedBeforeEof.diagnostics[1].message, "did you forget to close 'do' at line 2?", 1, true)
+				~= nil,
+			mismatchedBeforeEof.diagnostics[1].message
+		)
+
+		-- Matching inner indent on the final line (self.start >= lastLs): must NOT report false mismatch
+		local matchedAtEof = parse(table.concat({
+			"function outer()",
+			"\tdo",
+			"\t\tx()",
+			"\tend",
+		}, "\n"))
+		sert.eq(matchedAtEof.status, "syntaxError")
+		sert.eq(matchedAtEof.diagnostics[1].message, "Expected 'end' (to close 'function' at line 1), got <eof>")
+
+		-- Mismatched inner indent on the final line (self.start >= lastLs): MUST report mismatch hint
+		local mismatchedAtEof = parse(table.concat({
+			"function outer()",
+			"\tdo",
+			"\t\tx()",
+			"end",
+		}, "\n"))
+		sert.eq(mismatchedAtEof.status, "syntaxError")
+		expect(
+			string.find(mismatchedAtEof.diagnostics[1].message, "did you forget to close 'do' at line 2?", 1, true)
+				~= nil,
+			mismatchedAtEof.diagnostics[1].message
+		)
 	end)
 end)
 

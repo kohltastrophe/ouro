@@ -666,7 +666,13 @@ describe("Lifecycle", function()
 		sert.eq(whileLocal.status, "ok")
 		local statId = whileLocal.arena:listAt(whileLocal.arena.nodes[whileLocal.root].body, 1)
 		sert.eq(whileLocal:kindName(statId), "AstStatWhile")
-		assert(whileLocal.arena.nodes[statId].conditionLocal ~= 0, "expected conditionLocal binding")
+		local condLocal = whileLocal.arena.nodes[statId].conditionLocal
+		assert(type(condLocal) == "number" and condLocal > 0, "expected conditionLocal binding")
+		local plainWhile = stable:parse("while true do end")
+		sert.eq(plainWhile.status, "ok")
+		local plainId = plainWhile.arena:listAt(plainWhile.arena.nodes[plainWhile.root].body, 1)
+		sert.eq(plainWhile:kindName(plainId), "AstStatWhile")
+		sert.eq(plainWhile.arena.nodes[plainId].conditionLocal, 0)
 	end)
 
 	test.each({
@@ -988,6 +994,38 @@ describe("Lifecycle", function()
 			string.find(reusedRes.diagnostics[1].message, "did you forget to close", 1, true) == nil,
 			reusedRes.diagnostics[1].message
 		)
+	end)
+
+	test("reports ParserContext.busy == false immediately after coroutine.close on a yielded parse", function()
+		local shouldYield = true
+		local ctx = Parser.newContext({
+			lossless = true,
+			checkpointInterval = 16,
+			checkpoint = function()
+				if shouldYield then
+					coroutine.yield("paused")
+				end
+				return true
+			end,
+		})
+		sert.eq(ctx.busy, false)
+
+		local worker = coroutine.create(function()
+			return ctx:parse(string.rep("local x = 1; ", 32))
+		end)
+		local ok, yielded = coroutine.resume(worker)
+		expect(ok, tostring(yielded))
+		sert.eq(yielded, "paused")
+		sert.eq(ctx.busy, true)
+
+		local closedOk, closeErr = coroutine.close(worker)
+		expect(closedOk, tostring(closeErr))
+		sert.eq(ctx.busy, false)
+
+		shouldYield = false
+		local recovered = ctx:parse("return 42")
+		sert.eq(recovered.status, "ok")
+		sert.eq(ctx.busy, false)
 	end)
 end)
 

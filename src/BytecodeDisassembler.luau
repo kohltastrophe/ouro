@@ -4,6 +4,7 @@
 local BC = require("./BytecodeCodec")
 local D = require("./BytecodeDefs")
 local CallerError = require("./CallerError")
+local Suggest = require("./Suggest")
 local Types = require("./Types")
 CallerError.registerSource()
 
@@ -11,7 +12,7 @@ local Opcodes, BT = D.Opcodes, D.Types
 local band, bnot, btest, lshift, rshift = bit32.band, bit32.bnot, bit32.btest, bit32.lshift, bit32.rshift
 local fmt, split = string.format, string.split
 local DF = table.freeze({ Code = 1, Lines = 2, Source = 4, Locals = 8, Remarks = 16, Types = 32, Constants = 64 })
-local BASE_T = split("nil,boolean,number,string,table,function,thread,userdata,vector,buffer,class,object,,,,any", ",")
+local BASE_T = split("nil,boolean,number,string,table,function,thread,userdata,vector,buffer,,class,object,,,any", ",")
 local CONST_N = split("nil,boolean,number,string,import,table,closure,vectorf,table_with_constants,,class,vectord", ",")
 local CAP_N: { [number]: string } = { [0] = "VAL", [1] = "REF", [2] = "UPVAL" }
 local OP_TMPL: { [number]: string } = {}
@@ -24,7 +25,6 @@ for entry in string.gmatch(SPEC, "[^;\n]+") do
 		OP_TMPL[(Opcodes :: any)["LOP_" .. nm]] = tmpl :: string
 	end
 end
-type In = string | buffer | Types.ProtoModule
 type Rem = { line: number, text: string }
 local M = {}
 
@@ -375,8 +375,20 @@ local function disassembleProtoModule(modAny: any, dumpFlags: number?, source: s
 	for i = 1, pCount do
 		local p, fv = (if type(protos[i]) == "table" then protos[i] else {}), fvs[i]
 		local code = plainTbl(p.code, "code") or {}
+		local rawNups = p.nups
+		if rawNups ~= nil then
+			if
+				type(rawNups) ~= "number"
+				or rawNups ~= rawNups
+				or rawNups < 0
+				or rawNups > 255
+				or math.floor(rawNups) ~= rawNups
+			then
+				error("invalid proto module: nups out of range (0..255)", 0)
+			end
+		end
 		view.currentFunction, view.code, view.insnCount, view.nups =
-			i - 1, code, #code, math.floor(math.max(0, numOr0(p.nups)))
+			i - 1, code, #code, if rawNups ~= nil then rawNups else 0
 		view.constTypes, view.constVals = plainTbl(p.kTypes, "kTypes") or {}, plainTbl(p.kValues, "kValues") or {}
 		view.tu, view.linfo, view.absinfo, view.linegap, tl.count, fv.typeinfo = {}, nil, nil, 0, 0, ""
 		view.locvars = if wantL then plainTbl(p.locvars, "locvars") else nil
@@ -399,8 +411,33 @@ local function badArg(cond: boolean, msg: string)
 		CallerError.throw(msg, 3)
 	end
 end
-function M.disassemble(input: In, df: number?, src: string?, dec: Types.BytecodeDecoder?): (string?, string?)
-	badArg(df ~= nil and (type(df) ~= "number" or df ~= math.floor(df)), "disassemble dumpFlags must be an integer")
+local VALID_DIS_OPTS: { [string]: boolean } = table.freeze({ flags = true, source = true, decoder = true }) :: any
+function M.disassemble(
+	input: string | buffer | Types.ProtoModule,
+	flagsOrOpts: (number | Types.DisassembleOptions)?,
+	src: string?,
+	dec: Types.BytecodeDecoder?
+): (string?, string?)
+	local df: number? = nil
+	if type(flagsOrOpts) == "table" then
+		badArg(
+			src ~= nil or dec ~= nil,
+			"disassemble options table cannot be combined with positional source or decoder arguments"
+		)
+		for k in flagsOrOpts :: { [any]: any } do
+			if not VALID_DIS_OPTS[k] then
+				CallerError.throw("Unknown disassemble option: " .. tostring(k) .. Suggest.hint(k, VALID_DIS_OPTS), 2)
+			end
+		end
+		local opt = flagsOrOpts :: Types.DisassembleOptions
+		df, src, dec = opt.flags, opt.source, opt.decoder
+	else
+		df = flagsOrOpts :: number?
+	end
+	badArg(
+		df ~= nil and (type(df) ~= "number" or df == math.huge or df == -math.huge or df ~= math.floor(df)),
+		"disassemble dumpFlags must be an integer"
+	)
 	badArg(src ~= nil and type(src) ~= "string", "disassemble source must be a string")
 	local isFn = type(dec) == "function" or (type(dec) == "table" and type((dec :: any).decode) == "function")
 	badArg(dec ~= nil and not isFn, "disassemble decoder must be a function or { decode = function }")

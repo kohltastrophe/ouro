@@ -27,6 +27,7 @@ export type ResourceLimitsDeps = {
 	vmTableMove: (...any) -> { unknown },
 	vmStringGsub: (...any) -> (string, number),
 	getPatternMatch: () -> any,
+	markEnvWriteIfTracked: (tbl: { [any]: any }, val: unknown, force: boolean?) -> (),
 }
 
 local hostError: (any, number?) -> never, hostNext: ({ [any]: any }, any?) -> (any, any), hostPcall: (any, ...any) -> (boolean, ...any) =
@@ -269,103 +270,111 @@ local function build(
 				return enforceStrAndMem(if sep ~= nil then hRep(s, n, sep) else hRep(s, n))
 			end, "rep")
 
-			bindLib(sLib, hFormat, function(fmt: unknown, ...: unknown): string
-				local args = hTPack(...)
-				if preStrCap ~= nil and scalarStrLen(fmt) ~= nil then
-					local fmtStr = if type(fmt) == "string" then fmt :: string else tostring(fmt)
-					local fmtLen, totalBound, argIdx, i = #fmtStr, 0, 0, 1
-					local function stringifyArg(): string
+			local function estimateFormatQuotedLen(val: unknown): number
+				if type(val) == "string" then
+					local s = val :: string
+					local qLen = 2 + #s
+					for qi = 1, #s do
+						local b = string.byte(s, qi) :: number
+						if b == 34 or b == 92 or b == 10 or b == 13 or b == 0 then
+							qLen += if b == 0 then 3 else 1
+						end
+					end
+					return qLen
+				elseif type(val) == "number" or type(val) == "boolean" or val == nil then
+					return #tostring(val)
+				end
+				return 1
+			end
+			local function estimateFormatFloatLen(val: unknown, wn: number, pn: number, hasPrec: boolean): number
+				local minOut = if wn > pn then wn else pn
+				local numVal = tonumber(val)
+				if numVal == nil or numVal ~= numVal or math.abs(numVal) >= math.huge then
+					return minOut
+				end
+				local absV = math.abs(numVal)
+				local intDigits = if absV >= 1 then math.floor(math.log10(absV)) + 1 else 1
+				local fracDigits = if hasPrec then (if pn > 0 then 1 + pn else 0) else 7
+				return math.max(minOut, intDigits + fracDigits)
+			end
+			local function precheckFormat(fmt: unknown, args: { [number]: unknown, n: number })
+				local fmtStr = if type(fmt) == "string" then fmt :: string else tostring(fmt)
+				local fmtLen, totalBound, argIdx, i = #fmtStr, 0, 0, 1
+				local cap = preStrCap :: number
+				local function stringifyArg(): string
+					argIdx += 1
+					local val = args[argIdx]
+					local tv = type(val)
+					local valStr = if tv == "string" then val :: string else tostring(val)
+					if tv ~= "string" and tv ~= "number" and tv ~= "boolean" and val ~= nil then
+						args[argIdx] = valStr
+					end
+					return valStr
+				end
+				while i <= fmtLen do
+					local pct = hFind(fmtStr, "%", i, true) :: number?
+					if pct == nil then
+						checkPreAllocStr(totalBound + fmtLen - i + 1)
+						break
+					end
+					totalBound += pct - i
+					checkPreAllocStr(totalBound)
+					local pos = pct + 1
+					if pos > fmtLen then
+						break
+					end
+					local nxt = string.sub(fmtStr, pos, pos)
+					if nxt == "%" or nxt == "*" then
+						totalBound += if nxt == "%" then 1 else #stringifyArg()
+						checkPreAllocStr(totalBound)
+						i = pos + 1
+						continue
+					end
+					while pos <= fmtLen and string.find("-+ #0", string.sub(fmtStr, pos, pos), 1, true) ~= nil do
+						pos += 1
+					end
+					local wVal, wEnd = readDigits(fmtStr, pos, fmtLen)
+					pos = wEnd
+					local wn, hasPrec, pn = wVal or 0, false, 0
+					if wn > cap then
+						checkPreAllocStr(wn)
+					end
+					if pos <= fmtLen and string.sub(fmtStr, pos, pos) == "." then
+						hasPrec = true
+						local pVal, pEnd = readDigits(fmtStr, pos + 1, fmtLen)
+						pos, pn = pEnd, pVal or 0
+					end
+					local conv = if pos <= fmtLen then string.sub(fmtStr, pos, pos) else ""
+					if #conv == 1 and hFind("fFeEgGaAdiuoxX", conv, 1, true) ~= nil then
+						if pn > cap then
+							checkPreAllocStr(pn)
+						end
 						argIdx += 1
-						local val = args[argIdx]
-						local tv = type(val)
-						local valStr = if tv == "string" then val :: string else tostring(val)
-						if tv ~= "string" and tv ~= "number" and tv ~= "boolean" and val ~= nil then
-							args[argIdx] = valStr
-						end
-						return valStr
-					end
-					while i <= fmtLen do
-						local pct = hFind(fmtStr, "%", i, true) :: number?
-						if pct == nil then
-							checkPreAllocStr(totalBound + fmtLen - i + 1)
-							break
-						end
-						totalBound += pct - i
-						checkPreAllocStr(totalBound)
-						local pos = pct + 1
-						if pos > fmtLen then
-							break
-						end
-						local nxt = string.sub(fmtStr, pos, pos)
-						if nxt == "%" or nxt == "*" then
-							totalBound += if nxt == "%" then 1 else #stringifyArg()
-							checkPreAllocStr(totalBound)
-							i = pos + 1
-							continue
-						end
-						while pos <= fmtLen and string.find("-+ #0", string.sub(fmtStr, pos, pos), 1, true) ~= nil do
-							pos += 1
-						end
-						local wVal, wEnd = readDigits(fmtStr, pos, fmtLen)
-						pos = wEnd
-						local wn, hasPrec, pn = wVal or 0, false, 0
-						if wn > preStrCap then
-							checkPreAllocStr(wn)
-						end
-						if pos <= fmtLen and string.sub(fmtStr, pos, pos) == "." then
-							hasPrec = true
-							local pVal, pEnd = readDigits(fmtStr, pos + 1, fmtLen)
-							pos, pn = pEnd, pVal or 0
-						end
-						local conv = if pos <= fmtLen then string.sub(fmtStr, pos, pos) else ""
-						if #conv == 1 and hFind("fFeEgGaAdiuoxX", conv, 1, true) ~= nil then
-							if pn > preStrCap then
-								checkPreAllocStr(pn)
-							end
+						local minOut = if conv == "f" or conv == "F"
+							then estimateFormatFloatLen(args[argIdx], wn, pn, hasPrec)
+							elseif wn > pn then wn
+							else pn
+						totalBound += math.max(minOut, 1)
+					elseif conv == "s" then
+						local valStr = stringifyArg()
+						totalBound += math.max(wn, if hasPrec and pn < #valStr then pn else #valStr)
+					elseif conv == "q" then
+						argIdx += 1
+						totalBound += math.max(wn, estimateFormatQuotedLen(args[argIdx]))
+					else
+						if conv == "c" then
 							argIdx += 1
-							local minOut = if wn > pn and conv ~= "g" and conv ~= "G" then wn else pn
-							if conv == "f" or conv == "F" then
-								local numVal = tonumber(args[argIdx])
-								if numVal ~= nil and numVal == numVal and math.abs(numVal) < math.huge then
-									local absV = math.abs(numVal)
-									minOut = math.max(
-										minOut,
-										(if absV >= 1 then math.floor(math.log10(absV)) + 1 else 1)
-											+ (if hasPrec then (if pn > 0 then 1 + pn else 0) else 7)
-									)
-								end
-							end
-							totalBound += math.max(minOut, 1)
-						elseif conv == "s" then
-							local valStr = stringifyArg()
-							totalBound += math.max(wn, if hasPrec and pn < #valStr then pn else #valStr)
-						elseif conv == "q" then
-							argIdx += 1
-							local val = args[argIdx]
-							local qLen = if type(val) == "string"
-								then 2 + #(val :: string)
-								elseif type(val) == "number" or type(val) == "boolean" or val == nil then #tostring(
-									val
-								)
-								else 1
-							if type(val) == "string" then
-								for qi = 1, #(val :: string) do
-									local b = string.byte(val :: string, qi) :: number
-									if b == 34 or b == 92 or b == 10 or b == 13 or b == 0 then
-										qLen += if b == 0 then 3 else 1
-									end
-								end
-							end
-							totalBound += math.max(wn, qLen)
-						else
-							if conv == "c" then
-								argIdx += 1
-							end
-							totalBound += if conv == "c" then math.max(wn, 1) else wn
 						end
-						checkPreAllocStr(totalBound)
-						i = if pos <= fmtLen then pos + 1 else fmtLen + 1
+						totalBound += if conv == "c" then math.max(wn, 1) else wn
 					end
+					checkPreAllocStr(totalBound)
+					i = if pos <= fmtLen then pos + 1 else fmtLen + 1
+				end
+			end
+			bindLib(sLib, hFormat, function(fmt: unknown, ...: unknown): string
+				if preStrCap ~= nil and scalarStrLen(fmt) ~= nil then
+					local args = hTPack(...)
+					precheckFormat(fmt, args)
 					return enforceStrAndMem(hFormat(fmt, table.unpack(args, 1, args.n)))
 				end
 				return enforceStrAndMem(hFormat(fmt, ...))
@@ -475,7 +484,7 @@ local function build(
 					hostError("table size limit exceeded", 2)
 				end
 				local capInt = if cntNum ~= nil and cntNum > 0 then math.floor(cntNum) else 0
-				if capInt > 0 then
+				if cntNum ~= nil and cntNum >= 0 and cntNum < math.huge then
 					chargeActiveMem(capInt * 16 + 64)
 				end
 				local tbl = if select("#", ...) >= 1
@@ -492,16 +501,45 @@ local function build(
 						hostError("attempt to modify a readonly table", 2)
 					elseif maxTbl ~= nil then
 						local posN = if select("#", ...) >= 2 then tonumber((...)) else nil
-						deps.checkTableSizeForInsert(
-							list :: { [any]: any },
-							maxTbl,
-							if posN ~= nil then math.floor(posN) else nil,
-							2
-						)
+						local posInt = if posN ~= nil then math.floor(posN) else nil
+						if posInt ~= nil and posInt > maxTbl then
+							hostError("table size limit exceeded", 2)
+						end
+						deps.checkTableSizeForInsert(list :: { [any]: any }, maxTbl, posInt, 2)
 					end
+					local argc = select("#", ...)
+					local val: unknown = if argc >= 2 then select(2, ...) else (...)
+					deps.markEnvWriteIfTracked(list :: { [any]: any }, val, false)
 				end
 				hostTableInsert(list, ...)
 				chargeActiveMem(32)
+			end
+			local function checkMoveLimit(src: unknown, dst: unknown, aInt: number, tInt: number, cnt: number)
+				if maxTbl == nil then
+					return
+				elseif cnt > maxTbl or (tInt >= 1 and tInt + cnt - 1 > maxTbl) then
+					hostError("table size limit exceeded", 3)
+				elseif type(dst) ~= "table" then
+					return
+				end
+				local dstTbl: { [any]: any } = dst :: any
+				local dstArr = rawlen(dstTbl)
+				local tailKey: any = if dstArr > 0 and rawget(dstTbl, dstArr) ~= nil then dstArr else nil
+				local extra = countKeys(dstTbl, tailKey, maxTbl)
+				local projected = extra + (if tInt >= 1 then math.max(dstArr, tInt + cnt - 1) else dstArr + cnt)
+				if projected <= maxTbl then
+					return
+				end
+				local existing, srcIsTbl, srcTbl: { [any]: any }, added =
+					countKeys(dstTbl, nil, maxTbl), type(src) == "table", src :: any, 0
+				for off = 0, cnt - 1 do
+					if (not srcIsTbl or rawget(srcTbl, aInt + off) ~= nil) and rawget(dstTbl, tInt + off) == nil then
+						added += 1
+						if existing + added > maxTbl then
+							hostError("table size limit exceeded", 3)
+						end
+					end
+				end
 			end
 			local function guardedMove(src: unknown, a: unknown, b: unknown, t: unknown, ...: unknown): { unknown }
 				local argcExtra = select("#", ...)
@@ -513,41 +551,15 @@ local function build(
 				if aN ~= nil and bN ~= nil and tN ~= nil then
 					local aInt, tInt, cnt = math.floor(aN), math.floor(tN), math.floor(bN) - math.floor(aN) + 1
 					if cnt > 0 then
-						if maxTbl ~= nil then
-							if cnt > maxTbl or (tInt >= 1 and tInt + cnt - 1 > maxTbl) then
-								hostError("table size limit exceeded", 2)
-							elseif type(dst) == "table" then
-								local dstTbl: { [any]: any } = dst :: any
-								local dstArr = rawlen(dstTbl)
-								local extra = countKeys(
-									dstTbl,
-									if dstArr > 0 and rawget(dstTbl, dstArr) ~= nil then dstArr else nil,
-									maxTbl
-								)
-								if
-									extra + (if tInt >= 1 then math.max(dstArr, tInt + cnt - 1) else dstArr + cnt)
-									> maxTbl
-								then
-									local existing, srcIsTbl, srcTbl: { [any]: any }, added =
-										countKeys(dstTbl, nil, maxTbl), type(src) == "table", src :: any, 0
-									for off = 0, cnt - 1 do
-										if
-											(not srcIsTbl or rawget(srcTbl, aInt + off) ~= nil)
-											and rawget(dstTbl, tInt + off) == nil
-										then
-											added += 1
-											if existing + added > maxTbl then
-												hostError("table size limit exceeded", 2)
-											end
-										end
-									end
-								end
-							end
-						end
+						checkMoveLimit(src, dst, aInt, tInt, cnt)
 						chargeActiveMem(cnt * 16)
 					end
 				end
-				return if argcExtra >= 1 then hostTableMove(src, a, b, t, (...)) else hostTableMove(src, a, b, t)
+				local res = if argcExtra >= 1 then hostTableMove(src, a, b, t, (...)) else hostTableMove(src, a, b, t)
+				if type(dst) == "table" then
+					deps.markEnvWriteIfTracked(dst :: { [any]: any }, nil, true)
+				end
+				return res
 			end
 			bindLib(tLib, hostTableInsert, guardedInsert, "insert")
 			wrappers[deps.vmTableInsert] = guardedInsert
@@ -578,45 +590,49 @@ local function build(
 				return hTClone(t)
 			end, "clone")
 		end
-		bindLib(tLib, hTConcat, function(list: unknown, sep: unknown?, i: unknown?, j: unknown?): string
-			if type(list) == "table" then
-				local listTbl: { [any]: any } = list :: any
-				local listLen = rawlen(listTbl)
-				if maxTbl ~= nil and listLen > maxTbl then
-					hostError("table size limit exceeded", 2)
-				end
-				local iN, jN = if i ~= nil then tonumber(i) else 1, if j ~= nil then tonumber(j) else listLen
-				if iN ~= nil and jN ~= nil then
-					local startIdx, endIdx = math.floor(iN), math.floor(jN)
-					local cnt = endIdx - startIdx + 1
-					if maxTbl ~= nil and cnt > maxTbl then
-						hostError("table size limit exceeded", 2)
-					elseif cnt >= 1 and (preStrCap ~= nil or maxTbl == nil) then
-						local sepLen = scalarStrLen(sep) or 0
-						if cnt > 1 then
-							checkMulOverflow(cnt - 1, sepLen)
-						end
-						local totalLen = if cnt > 1 then (cnt - 1) * sepLen else 0
-						for idx = startIdx, endIdx do
-							if ((idx - startIdx + 1) % 4096) == 0 then
-								local cur = getActiveModuleContext()
-								if cur ~= nil then
-									cur.insnCount += 4096
-									checkActiveTimeout(cur)
-								end
-							end
-							local vlen = scalarStrLen(rawget(listTbl, idx))
-							if vlen == nil then
-								break
-							end
-							totalLen += vlen
-							if preStrCap ~= nil and totalLen > preStrCap then
-								checkPreAllocStr(totalLen)
-							end
-						end
-						checkPreAllocMem(totalLen)
+		local function checkConcatPreAlloc(listTbl: { [any]: any }, sep: unknown?, i: unknown?, j: unknown?)
+			local listLen = rawlen(listTbl)
+			if maxTbl ~= nil and listLen > maxTbl then
+				hostError("table size limit exceeded", 3)
+			end
+			local iN, jN = if i ~= nil then tonumber(i) else 1, if j ~= nil then tonumber(j) else listLen
+			if iN == nil or jN == nil then
+				return
+			end
+			local startIdx, endIdx = math.floor(iN), math.floor(jN)
+			local cnt = endIdx - startIdx + 1
+			if maxTbl ~= nil and cnt > maxTbl then
+				hostError("table size limit exceeded", 3)
+			elseif cnt < 1 or (preStrCap == nil and maxTbl ~= nil) then
+				return
+			end
+			local sepLen = scalarStrLen(sep) or 0
+			if cnt > 1 then
+				checkMulOverflow(cnt - 1, sepLen)
+			end
+			local totalLen = if cnt > 1 then (cnt - 1) * sepLen else 0
+			for idx = startIdx, endIdx do
+				if ((idx - startIdx + 1) % 4096) == 0 then
+					local cur = getActiveModuleContext()
+					if cur ~= nil then
+						cur.insnCount += 4096
+						checkActiveTimeout(cur)
 					end
 				end
+				local vlen = scalarStrLen(rawget(listTbl, idx))
+				if vlen == nil then
+					break
+				end
+				totalLen += vlen
+				if preStrCap ~= nil and totalLen > preStrCap then
+					checkPreAllocStr(totalLen)
+				end
+			end
+			checkPreAllocMem(totalLen)
+		end
+		bindLib(tLib, hTConcat, function(list: unknown, sep: unknown?, i: unknown?, j: unknown?): string
+			if type(list) == "table" then
+				checkConcatPreAlloc(list :: any, sep, i, j)
 			end
 			return enforceStrAndMem(hTConcat(list, sep, i, j), 2)
 		end, "concat")
@@ -637,7 +653,7 @@ local function build(
 					end
 				end
 				local res = hBufCreate(size :: number)
-				if szNum ~= nil and szNum > 0 then
+				if szNum ~= nil and szNum >= 0 and szNum < math.huge then
 					chargeActiveMem(math.floor(szNum) + 32)
 				end
 				return res

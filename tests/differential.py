@@ -137,6 +137,7 @@ end
     elif args.compile:
         compare_dumps = not args.fixtures and not args.upstream_fixtures
         script+='''local Compiler=require("../../src/Compiler")
+local BytecodeCodec=require("../../src/BytecodeCodec")
 local BytecodeBuilder=require("../../src/BytecodeBuilder")
 local Profiles=require("../../src/Profiles")
 local COMPARE_DUMPS=''' + ('true' if compare_dumps else 'false') + '''
@@ -163,6 +164,7 @@ for _,case in cases do
   local row={name=case.name}
   for _,opt in {0,1,2} do
    local res=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,dumpFlags=if COMPARE_DUMPS then DUMP_FLAGS else nil,flags=cflags,parseOptions=parseOpts})
+   local wireBc=res.bytecode or BytecodeCodec.encodeError(res.error or "compile error")
    local k="O"..tostring(opt)
    if COMPARE_DUMPS then
     local remarks,typeInfo="",""
@@ -170,9 +172,9 @@ for _,case in cases do
      remarks=res.builder:dumpSourceRemarks()
      typeInfo=res.builder:dumpTypeInfo()
     end
-    row[k]={bytecodeHex=toHex(res.bytecode),remarks=remarks,typeInfo=typeInfo}
+    row[k]={bytecodeHex=toHex(wireBc),remarks=remarks,typeInfo=typeInfo}
    else
-    row[k]=toHex(res.bytecode)
+    row[k]=toHex(wireBc)
    end
   end
   return row
@@ -182,6 +184,7 @@ end
 '''
     elif args.vm:
         script+='''local Compiler=require("../../src/Compiler")
+local BytecodeCodec=require("../../src/BytecodeCodec")
 local VM=require("../../src/VM")
 local Profiles=require("../../src/Profiles")
 local function grammarFlags(flags)
@@ -204,7 +207,8 @@ for _,case in cases do
   local compileFlags=compilerFlags(case.flags)
   local row={name=case.name}
   for _,opt in {0,1,2} do
-   local bc=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,flags=compileFlags,parseOptions=parseOpts}).bytecode
+   local cr=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,flags=compileFlags,parseOptions=parseOpts})
+   local bc=cr.bytecode or BytecodeCodec.encodeError(cr.error or "compile error")
    local outLines={}
    local env=VM.createEnvironment({
     print=function(...)

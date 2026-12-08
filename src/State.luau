@@ -213,8 +213,12 @@ function State.expectClose(self: any, exp: number, op: number, bg: number, searc
 			local lastLs = ls[lc]
 			if bg < lastLs or self.start < lastLs then
 				local l, c = Diagnostics.position(ls, bg)
-				local cl, cc = if self.start < lastLs then Diagnostics.position(ls, self.start) else lc - 1, 0
-				cc = if self.start < lastLs then cc else self.start - lastLs
+				local cl: number, cc: number
+				if self.start < lastLs then
+					cl, cc = Diagnostics.position(ls, self.start)
+				else
+					cl, cc = lc - 1, self.start - lastLs
+				end
 				if cl ~= l and cc ~= c and (not self.endMismatchLine or self.endMismatchLine < l) then
 					self.endMismatchKind, self.endMismatchLine = op, l
 				end

@@ -31,6 +31,7 @@ local VOP_AND, VOP_OR, VOP_ANDK, VOP_ORK, VOP_NOT, VOP_MINUS, VOP_LENGTH, VOP_CO
 local VOP_JUMPXEQKNIL, VOP_JUMPXEQKS, VOP_FORGPREP_INEXT, VOP_FORGPREP_NEXT, VOP_GETVARARGS = 77, 80, 81, 82, 83
 local VOP_LOADKX, VOP_JUMPX, VOP_SUBRK, VOP_DIVRK, VOP_GETUDATAKS, VOP_SETUDATAKS = 84, 85, 86, 87, 88, 89
 local VOP_NAMECALLUDATA, VOP_CMPPROTO, VOP_COVERAGE, VOP_BREAK, VOP_CAPTURE, VOP_NOP = 90, 91, 92, 93, 94, 95
+local VOP_FORNLOOP_SLOW = RuntimeEnv.VOP.FORNLOOP_SLOW
 
 local LBF_MATH_ABS, LBF_MATH_CEIL, LBF_MATH_COS, LBF_MATH_FLOOR = 2, 7, 9, 12
 local LBF_MATH_MAX, LBF_MATH_MIN, LBF_MATH_SIN, LBF_MATH_SQRT = 18, 19, 24, 25
@@ -65,23 +66,31 @@ local wrapExtractedValue, chargeMemory, getBudgetAbortErr =
 	RuntimeEnv.wrapExtractedValue, RuntimeEnv.chargeMemory, RuntimeEnv.getBudgetAbortErr
 local hostError, hostPcall, hostXpcall = RuntimeEnv.hostError, RuntimeEnv.hostPcall, RuntimeEnv.hostXpcall
 local inext, execFastcallOp = Fastcalls.inext, Fastcalls.execFastcallOp
-local addActiveCall, lockedMetaMap, HOST_WRAPPERS, envContexts =
-	RuntimeEnv.addActiveCall, RuntimeEnv.lockedMetaMap, RuntimeEnv.HOST_WRAPPERS, RuntimeEnv.envContexts
-local invalidateEnvAll, formatVmError = RuntimeEnv.invalidateEnvAll, RuntimeEnv.formatVmError
+local addActiveCall, lockedMetaMap, HOST_WRAPPERS, envContexts, cleanVmEnvs =
+	RuntimeEnv.addActiveCall,
+	RuntimeEnv.lockedMetaMap,
+	RuntimeEnv.HOST_WRAPPERS,
+	RuntimeEnv.envContexts,
+	RuntimeEnv.cleanVmEnvs
+local invalidateEnvAll, formatVmError, markEnvNeedsHostWrappers =
+	RuntimeEnv.invalidateEnvAll, RuntimeEnv.formatVmError, RuntimeEnv.markEnvNeedsHostWrappers
 local resolveShadowedInstanceMethod, clearErrorState, cloneDuptableSeed =
 	RuntimeEnv.resolveShadowedInstanceMethod, RuntimeEnv.clearErrorState, Verifier.cloneDuptableSeed
 local computeCheckThreshold, reloadBudget, syncAfterExternal =
 	DispatchGuarded.computeCheckThreshold, DispatchGuarded.reloadBudget, DispatchGuarded.syncAfterExternal
 local fireOnCallHook, fireOnLineHook, flushBeforeSlow =
 	DispatchGuarded.fireOnCallHook, DispatchGuarded.fireOnLineHook, DispatchGuarded.flushBeforeSlow
-local execArithSlow, execCompareSlow, execGetImportSlow, execGetTableSlow, execSetTableSlow, execNamecallSlow, tryInVmPcallError =
+local execArithSlow, execCompareSlow, execGuardedLookup, execGetTableSlow, execSetTableSlow, tryInVmPcallError =
 	DispatchGuarded.execArithSlow,
 	DispatchGuarded.execCompareSlow,
-	DispatchGuarded.execGetImportSlow,
+	DispatchGuarded.execGuardedLookup,
 	DispatchGuarded.execGetTableSlow,
 	DispatchGuarded.execSetTableSlow,
-	DispatchGuarded.execNamecallSlow,
 	DispatchGuarded.tryInVmPcallError
+
+local function throwMissingMethod(obj: any, methodName: any): never
+	error("attempt to call missing method '" .. tostring(methodName) .. "' of " .. typeofFn(obj), 0)
+end
 
 local EMPTY_UPVALS: { Upval } = table.freeze({}) :: any
 local EMPTY_VARARGS = table.freeze({}) :: { any }
@@ -283,10 +292,14 @@ end
 local function wrapVal(ctx: ModuleContext, v: any, wr: { [unknown]: unknown }?, markTable: boolean): any
 	local t = type(v)
 	if t == "function" or t == "table" then
-		if markTable and t == "table" then
+		if markTable and t == "table" and not ctx.needsHostWrappers then
 			ctx.needsHostWrappers = true
+			markEnvNeedsHostWrappers(ctx.env)
 		end
 		return wrapExtractedValue(v, wr)
+	elseif markTable and t == "userdata" and not ctx.needsHostWrappers then
+		ctx.needsHostWrappers = true
+		markEnvNeedsHostWrappers(ctx.env)
 	end
 	return v
 end
@@ -398,7 +411,8 @@ local function execForGLoopSlow(
 	nvars: number,
 	targetPc: number
 ): number
-	local stack, wr = tstate.fStack[depth], tstate.fMeta[depth].ctx.resourceLimitWrappers
+	local ctx = tstate.fMeta[depth].ctx
+	local stack, wr = tstate.fStack[depth], ctx.resourceLimitWrappers
 	local gen, tbl, idx = stack[a], stack[a + 1], stack[a + 2]
 	if (gen == RuntimeEnv.hostNext or gen == RuntimeEnv.vmNext) and nvars <= 2 and type(tbl) == "table" then
 		local k1, v2 = RuntimeEnv.hostNext(tbl, idx)
@@ -415,7 +429,7 @@ local function execForGLoopSlow(
 	gen = wrapExtractedValue(gen, wr)
 	local isHostGen = type(gen) ~= "function" or closureMeta[gen] == nil
 	local function maybeWrap(v: any): any
-		return if isHostGen then wrapExtractedValue(v, wr) else v
+		return if isHostGen then wrapVal(ctx, v, wr, true) else v
 	end
 	if nvars <= 2 then
 		local v1, v2 = gen(tbl, idx)
@@ -446,15 +460,19 @@ local function execForGPrep(tstate: ThreadState, depth: number, op: number, a: n
 			local mt = if tgen == "table" or tgen == "userdata" then RuntimeEnv.getInternalMetatable(gen) else nil
 			local iterMm: any = if mt ~= nil then rawget(mt, "__iter") else nil
 			if iterMm ~= nil then
-				local wr = tstate.fMeta[depth].ctx.resourceLimitWrappers
+				local ctx = tstate.fMeta[depth].ctx
+				local wr = ctx.resourceLimitWrappers
 				tstate.nonYieldableDepth += 1
 				local okIter, g, s, initIdx = hostPcall(wrapExtractedValue(iterMm, wr), gen)
 				tstate.nonYieldableDepth -= 1
 				if not okIter then
 					error(g, 0)
 				end
+				local isHostIter = type(iterMm) ~= "function" or closureMeta[iterMm] == nil
 				stack[a], stack[a + 1], stack[a + 2] =
-					wrapExtractedValue(g, wr), wrapExtractedValue(s, wr), wrapExtractedValue(initIdx, wr)
+					wrapVal(ctx, g, wr, isHostIter),
+					wrapVal(ctx, s, wr, isHostIter),
+					wrapVal(ctx, initIdx, wr, isHostIter)
 				if g == nil then
 					error("attempt to call a nil value", 0)
 				end
@@ -491,6 +509,7 @@ local function execConcat(
 	ctx: ModuleContext?
 )
 	local count = c - b + 1
+	local maxMem = if ctx ~= nil then ctx.maxMemoryBytes else nil
 	if count >= 3 or maxStrLen ~= nil then
 		local allFast, totalLen = true, 0
 		for i = b, c do
@@ -507,10 +526,10 @@ local function execConcat(
 			if maxStrLen ~= nil and totalLen > maxStrLen then
 				error("string length limit exceeded", 0)
 			elseif count >= 3 then
-				stack[a] = table.concat(stack :: { any }, "", b, c)
-				if ctx ~= nil and ctx.maxMemoryBytes ~= nil then
-					chargeMemory(ctx, totalLen)
+				if maxMem ~= nil then
+					chargeMemory(ctx :: ModuleContext, totalLen)
 				end
+				stack[a] = table.concat(stack :: { any }, "", b, c)
 				return
 			end
 		end
@@ -518,16 +537,18 @@ local function execConcat(
 	local acc = stack[c]
 	for i = c - 1, b, -1 do
 		local lhs = stack[i]
-		if maxStrLen ~= nil then
+		local preCharged = false
+		if maxStrLen ~= nil or maxMem ~= nil then
 			local lt, rt = type(lhs), type(acc)
-			if
-				(lt == "string" or lt == "number")
-				and (rt == "string" or rt == "number")
-				and (if lt == "string" then #(lhs :: string) else #tostring(lhs))
-						+ (if rt == "string" then #(acc :: string) else #tostring(acc))
-					> maxStrLen
-			then
-				error("string length limit exceeded", 0)
+			if (lt == "string" or lt == "number") and (rt == "string" or rt == "number") then
+				local pairLen = (if lt == "string" then #(lhs :: string) else #tostring(lhs))
+					+ (if rt == "string" then #(acc :: string) else #tostring(acc))
+				if maxStrLen ~= nil and pairLen > maxStrLen then
+					error("string length limit exceeded", 0)
+				elseif maxMem ~= nil then
+					chargeMemory(ctx :: ModuleContext, pairLen)
+					preCharged = true
+				end
 			end
 		end
 		acc = lhs .. acc
@@ -535,8 +556,8 @@ local function execConcat(
 			local accLen = #(acc :: string)
 			if maxStrLen ~= nil and accLen > maxStrLen then
 				error("string length limit exceeded", 0)
-			elseif ctx ~= nil and ctx.maxMemoryBytes ~= nil then
-				chargeMemory(ctx, accLen)
+			elseif not preCharged and maxMem ~= nil then
+				chargeMemory(ctx :: ModuleContext, accLen)
 			end
 		end
 	end
@@ -590,6 +611,11 @@ local function stepColdOpcode(tstate: ThreadState, depth: number, pc: number, op
 		end
 		stack[a], stack[a + 1], stack[a + 2] = limit, step, idx
 		return if if step > 0 then idx <= limit else limit <= idx then pc + 1 else pdata.argD[pc]
+	elseif op == VOP_FORNLOOP_SLOW then
+		local lim, step, cur = stack[a], stack[a + 1], stack[a + 2]
+		local idx = cur + step
+		stack[a + 2] = idx
+		return if if step > 0 then idx <= lim else lim <= idx then pdata.argD[pc] else pc + 1
 	elseif op == VOP_DUPTABLE then
 		local tc = pdata.kValues[pdata.argD[pc]]
 		local kLen = if type(tc) == "table" then (tc :: { length: number }).length else 0
@@ -621,14 +647,35 @@ local function stepColdOpcode(tstate: ThreadState, depth: number, pc: number, op
 	elseif op == VOP_SETLIST then
 		local bBase, cRaw, aux = pdata.argB[pc], pdata.argC[pc], pdata.argD[pc]
 		local cnt = if cRaw == 0 then (tstate.fTop[depth] - bBase) else (cRaw - 1)
+		local tbl = stack[a]
 		if cnt > 0 then
-			if ctx.maxTableSize ~= nil and (cnt > ctx.maxTableSize or (aux + cnt - 1) > ctx.maxTableSize) then
-				error("table size limit exceeded", 0)
-			elseif ctx.maxMemoryBytes ~= nil then
+			if ctx.maxTableSize ~= nil then
+				local maxTbl = ctx.maxTableSize
+				if cnt > maxTbl or (aux + cnt - 1) > maxTbl then
+					error("table size limit exceeded", 0)
+				end
+				local nonNil = 0
+				for i = 0, cnt - 1 do
+					if stack[bBase + i] ~= nil then
+						nonNil += 1
+					end
+				end
+				if nonNil > 0 then
+					local existing = 0
+					for k in next, tbl do
+						if not (type(k) == "number" and k >= aux and k < aux + cnt and math.floor(k) == k) then
+							existing += 1
+							if existing + nonNil > maxTbl then
+								error("table size limit exceeded", 0)
+							end
+						end
+					end
+				end
+			end
+			if ctx.maxMemoryBytes ~= nil then
 				chargeMemory(ctx, cnt * 16)
 			end
 		end
-		local tbl = stack[a]
 		for i = 0, cnt - 1 do
 			tbl[aux + i] = stack[bBase + i]
 		end
@@ -890,6 +937,10 @@ local function pushCalleeFrame(
 			if callerCtx.callLimit ~= nil or calleeCtx.callLimit ~= nil then "call stack overflow" else "stack overflow",
 			0
 		)
+	end
+	if calleeCtx ~= callerCtx and callerCtx.needsHostWrappers and not calleeCtx.needsHostWrappers then
+		calleeCtx.needsHostWrappers = true
+		markEnvNeedsHostWrappers(calleeCtx.env)
 	end
 	return pushFrameWithArgs(tstate, meta, fn, callerStack, argStart, callArgs, false)
 end
@@ -1288,15 +1339,19 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 						type(tbl) == "table"
 						and tbl ~= meta.env
 						and argC[pc] == 0
+						and ((type(val) ~= "table" and type(val) ~= "function" and type(val) ~= "userdata") or (envContexts[tbl] == nil and cleanVmEnvs[tbl] == nil))
 						and (
 							not isGuarded
 							or (
-								ctx.maxMemoryBytes == nil
+								not ctx.hasWriteLimits
 								and not table.isfrozen(tbl)
 								and (rawget(tbl, k) ~= nil or getmetatable(tbl :: any) == nil)
 							)
 						)
 					then
+						if not isGuarded then
+							fPc[depth] = pc
+						end
 						tbl[k] = val
 					else
 						ic, thr = execSetTableSlow(tstate, depth, pc, tbl, k, val, argC[pc], ic, bsp, thr)
@@ -1321,6 +1376,9 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 								if resolved == nil and not isGuarded then
 									fPc[depth] = pc
 									resolved = obj[methodName]
+									if resolved == nil then
+										throwMissingMethod(obj, methodName)
+									end
 								end
 							end
 						elseif type(obj) == "string" and not ctx.blockStringMethods then
@@ -1337,7 +1395,8 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 							end
 							stack[a] = resolved
 						else
-							stack[a], ic, thr = execNamecallSlow(tstate, depth, pc, obj, methodName, ic, bsp, thr)
+							stack[a], ic, thr =
+								execGuardedLookup(tstate, depth, pc, true, obj, methodName, ic, bsp, thr)
 							bsp = pc + 2
 						end
 					elseif op == VOP_GETTABLEKS_CALL then
@@ -1359,7 +1418,7 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 						if v ~= nil then
 							stack[a] = v
 						else
-							stack[a], ic, thr = execGetImportSlow(tstate, depth, pc, ic, bsp, thr)
+							stack[a], ic, thr = execGuardedLookup(tstate, depth, pc, false, nil, nil, ic, bsp, thr)
 							bsp = pc + 2
 						end
 					end
@@ -1536,6 +1595,10 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 					if cm ~= meta then
 						meta, upvals, pdata = cm, cm.upvals, cm.pdata :: PredecodedProto
 						if cm.ctx ~= ctx then
+							if ctx.needsHostWrappers and not cm.ctx.needsHostWrappers then
+								cm.ctx.needsHostWrappers = true
+								markEnvNeedsHostWrappers(cm.ctx.env)
+							end
 							isGuarded, hasLimits, hasLineHook, ic, thr = switchCtx(ctx, cm.ctx, true, ic)
 							ctx = cm.ctx
 						end
@@ -1741,7 +1804,7 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 					if v ~= nil then
 						stack[a] = v
 					else
-						stack[a], ic, thr = execGetImportSlow(tstate, depth, pc, ic, bsp, thr)
+						stack[a], ic, thr = execGuardedLookup(tstate, depth, pc, false, nil, nil, ic, bsp, thr)
 						bsp = pc + 2
 					end
 					pc += 2
@@ -1808,7 +1871,8 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 					if
 						type(tbl) == "table"
 						and (not isDyn or (type(k) == "number" and k == k and tbl ~= meta.env))
-						and ctx.maxMemoryBytes == nil
+						and ((type(val) ~= "table" and type(val) ~= "function" and type(val) ~= "userdata") or (tbl ~= meta.env and envContexts[tbl] == nil and cleanVmEnvs[tbl] == nil))
+						and not ctx.hasWriteLimits
 						and not table.isfrozen(tbl)
 						and (rawget(tbl, k) ~= nil or getmetatable(tbl :: any) == nil)
 					then
@@ -1859,16 +1923,19 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 					if
 						argC[pc] == 0
 						and ctx.setGlobal == nil
-						and (type(val) == "number" or ctx.needsHostWrappers or (type(val) ~= "function" and type(val) ~= "table"))
+						and (type(val) == "number" or (type(val) ~= "function" and type(val) ~= "table" and type(val) ~= "userdata"))
 						and (
 							not isGuarded
 							or (
-								ctx.maxMemoryBytes == nil
+								not ctx.hasWriteLimits
 								and not table.isfrozen(curEnv)
 								and (rawget(curEnv, key) ~= nil or getmetatable(curEnv :: any) == nil)
 							)
 						)
 					then
+						if not isGuarded then
+							fPc[depth] = pc
+						end
 						curEnv[key] = val
 					else
 						ic, thr = execSetTableSlow(tstate, depth, pc, curEnv, key, val, argC[pc], ic, bsp, thr)
@@ -1877,7 +1944,7 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 				else -- VOP_NAMECALL
 					local obj = stack[argB[pc]]
 					stack[a + 1] = obj
-					stack[a], ic, thr = execNamecallSlow(tstate, depth, pc, obj, auxVal[pc], ic, bsp, thr)
+					stack[a], ic, thr = execGuardedLookup(tstate, depth, pc, true, obj, auxVal[pc], ic, bsp, thr)
 					bsp = pc + 2
 				end
 				pc += 2
@@ -1995,9 +2062,14 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 				end
 				pc += 1
 			else -- VOP_FORGLOOP
-				local gen, nvars, targetPc, tbl = stack[a], argC[pc], argD[pc], stack[a + 1]
-				if gen == inext and nvars <= 2 and type(tbl) == "table" then
-					local nextIdx = (stack[a + 2] or 0) + 1
+				local gen, nvars, targetPc, tbl, curIdx = stack[a], argC[pc], argD[pc], stack[a + 1], stack[a + 2]
+				if
+					gen == inext
+					and nvars <= 2
+					and type(tbl) == "table"
+					and (curIdx == nil or type(curIdx) == "number")
+				then
+					local nextIdx = (curIdx or 0) + 1
 					local v2 = rawget(tbl, nextIdx)
 					if v2 ~= nil then
 						stack[a + 3], stack[a + 2] = nextIdx, nextIdx
@@ -2076,7 +2148,11 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 			else
 				fPc[depth] = pc
 			end
-			stack[a], pc, bsp = if c == b + 1 then s1 .. s2 else s1 .. s2 .. stack[c], pc + 1, pc + 1
+			local concatRes = if c == b + 1 then s1 .. s2 else s1 .. s2 .. stack[c]
+			if hasLimits and (ctx.insnCount ~= ic or ctx.interrupted or ctx.budgetAbortErr ~= nil) then
+				ic, thr = syncAfterExternal(ctx, tstate, depth, pc, thr)
+			end
+			stack[a], pc, bsp = concatRes, pc + 1, pc + 1
 		elseif op == VOP_GETVARARGS then
 			local b, nva, va = argB[pc], tstate.fNvarargs[depth], tstate.fVarargs[depth]
 			for i = 1, if b == 0 then nva else (b - 1) do
@@ -2136,7 +2212,8 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 	end
 end
 
-unwindFrames = @native function(tstate: ThreadState, targetDepth: number, co: thread?)
+@native
+function unwindFrames(tstate: ThreadState, targetDepth: number, co: thread?)
 	while tstate.depth > targetDepth do
 		local d = tstate.depth
 		if not tstate.fIsCFrame[d] and tstate.fHasOpenUv[d] then

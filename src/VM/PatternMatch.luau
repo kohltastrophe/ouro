@@ -593,6 +593,7 @@ local function gsub(
 			end
 			local rLen, i, litStart = #replStr, 1, 1
 			while i <= rLen do
+				consumeStep(ms)
 				local pct = sfind(replStr, "%", i, true)
 				if pct == nil then
 					break

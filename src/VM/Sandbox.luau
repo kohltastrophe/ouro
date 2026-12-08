@@ -7,6 +7,7 @@ local Types = require("../Types")
 
 type ProtoModule = Types.ProtoModule
 type ParseResult = Types.ParseResult
+type ChunkInput = Types.ChunkInput
 type CompileOptions = Types.CompileOptions
 type LoadMode = Types.LoadMode
 type LoadOptions = Types.LoadOptions
@@ -18,18 +19,22 @@ type SandboxLoadOptions = Types.SandboxLoadOptions
 type RunOptions = Types.RunOptions
 type Sandbox = Types.Sandbox
 type ModuleContext = RuntimeEnv.ModuleContext
-type LoadFn = (chunk: string | buffer | ProtoModule, options: LoadOptions?) -> (((...any) -> ...any)?, string?)
+type LoadFn = (chunk: ChunkInput, options: LoadOptions?) -> (((...any) -> ...any)?, string?)
 
 RuntimeEnv.registerCallerErrorSource()
 
 local argError, hostPcall, closureMeta = RuntimeEnv.argError, RuntimeEnv.hostPcall, RuntimeEnv.closureMeta
-local createEnvironment, forkEnvironment, cloneReadOnlyEnv =
-	RuntimeEnv.createEnvironment, RuntimeEnv.sandbox, RuntimeEnv.cloneReadOnlyEnv
+local createEnvironment, forkEnvironment, cloneReadOnlyEnv, createIsolatedMath =
+	RuntimeEnv.createEnvironment, RuntimeEnv.sandbox, RuntimeEnv.cloneReadOnlyEnv, RuntimeEnv.createIsolatedMath
 local hideEnvKey, unhideEnvKey, cleanVmEnvs = RuntimeEnv.hideEnvKey, RuntimeEnv.unhideEnvKey, RuntimeEnv.cleanVmEnvs
 local setFromWords, isFiniteNonNeg = RuntimeEnv.setFromWords, RuntimeEnv.isFiniteNonNeg
 local validateCompileOptions, validateResourceLimits, validateLibrariesList =
 	RuntimeEnv.validateCompileOptions, RuntimeEnv.validateResourceLimits, RuntimeEnv.validateLibrariesList
-local resetModuleContext, invalidateEnvRoot = RuntimeEnv.resetModuleContext, RuntimeEnv.invalidateEnvRoot
+local resetModuleContext, invalidateEnvRoot, invalidateEnvAll, markEnvNeedsHostWrappers =
+	RuntimeEnv.resetModuleContext,
+	RuntimeEnv.invalidateEnvRoot,
+	RuntimeEnv.invalidateEnvAll,
+	RuntimeEnv.markEnvNeedsHostWrappers
 
 local PRESET_LOOKUP: { [any]: SandboxPresetConfig } = nil :: any
 local vmLoadFn: LoadFn = nil :: any
@@ -103,17 +108,28 @@ local function validatePreset(raw: any, errLevel: number): SandboxPreset
 	end
 	return raw :: SandboxPreset
 end
+local function isParseResult(v: any): boolean
+	return type(v) == "table" and type(v.arena) == "table" and type(v.root) == "number" and type(v.source) == "string"
+end
 local function validateChunkArg(chunk: any, fnName: string, mode: LoadMode?, errLevel: number)
 	local t = type(chunk)
-	if t == "table" or t == "buffer" then
+	if t == "table" then
+		if isParseResult(chunk) then
+			if mode == "binary" then
+				argError("ParseResult cannot be loaded in binary mode", errLevel)
+			end
+		elseif mode == "text" then
+			argError("ProtoModule cannot be loaded in text mode", errLevel)
+		end
+	elseif t == "buffer" then
 		if mode == "text" then
-			argError((if t == "table" then "ProtoModule" else "buffer") .. " cannot be loaded in text mode", errLevel)
+			argError("buffer cannot be loaded in text mode", errLevel)
 		end
 	elseif t ~= "string" then
 		argError(
 			"bad argument #1 to '"
 				.. fnName
-				.. "' (expected source string, bytecode buffer, or ProtoModule, got "
+				.. "' (expected source string, bytecode buffer, ProtoModule, or ParseResult, got "
 				.. t
 				.. ")",
 			errLevel
@@ -311,8 +327,10 @@ function SandboxMt:set(name: string, value: any)
 			sb._hiddenGlobals = if next(hidden) ~= nil then hidden else nil
 		end
 		sb.env[name] = value
-		if type(value) == "table" or type(value) == "function" then
+		local vt = type(value)
+		if vt == "table" or vt == "function" or vt == "userdata" then
 			cleanVmEnvs[sb.env] = nil
+			markEnvNeedsHostWrappers(sb.env)
 		end
 		ng = ng or {}
 		(ng :: { [string]: any })[name], sb._globals = value, ng
@@ -321,13 +339,80 @@ function SandboxMt:set(name: string, value: any)
 	invalidateEnvRoot(nil, sb.env, name)
 end
 
-function SandboxMt:reset()
-	local sb = assertSandboxSelf(self, "reset")
+local function resetBudgetsInternal(sb: SandboxInternal)
 	if sb._contexts ~= nil then
 		for ctx in sb._contexts do
 			resetModuleContext(ctx)
 		end
 	end
+end
+
+local deriveEnvFromBase: (
+	baseEnv: { [any]: any }?,
+	globals: { [string]: any }?,
+	extraGlobals: { [string]: any }?,
+	hidden: { [string]: boolean }?,
+	libraries: { string }?,
+	inheritHost: boolean,
+	readOnly: boolean,
+	resourceLimits: ResourceLimits?
+) -> ({ [any]: any }?, { [any]: any })
+
+local function resetEnvInternal(sb: SandboxInternal)
+	if sb.readOnly then
+		local freshBase, freshEnv = deriveEnvFromBase(
+			nil,
+			sb._globals,
+			nil,
+			sb._hiddenGlobals,
+			sb._libraries,
+			sb._inheritHost,
+			true,
+			sb._resourceLimits
+		)
+		sb._baseEnv, sb.env = freshBase, freshEnv
+		local tpl = table.clone(sb._loadOptsTemplate :: any)
+		tpl.env = freshEnv
+		sb._loadOptsTemplate = tpl :: LoadOptions
+		return
+	end
+	local env = sb.env
+	table.clear(env)
+	env._G = env
+	if
+		(sb._globals == nil or sb._globals.math == nil)
+		and (sb._hiddenGlobals == nil or not sb._hiddenGlobals.math)
+		and (sb._libraries == nil or table.find(sb._libraries, "math") ~= nil)
+	then
+		env.math = createIsolatedMath()
+	end
+	if sb._globals ~= nil then
+		for k, v in sb._globals do
+			if sb._hiddenGlobals == nil or not sb._hiddenGlobals[k] then
+				env[k] = v
+			end
+		end
+	end
+	if sb._hiddenGlobals ~= nil then
+		for k in sb._hiddenGlobals do
+			hideEnvKey(env, k)
+		end
+	end
+	invalidateEnvAll(nil, env)
+end
+
+function SandboxMt:resetBudgets()
+	resetBudgetsInternal(assertSandboxSelf(self, "resetBudgets"))
+end
+
+function SandboxMt:resetEnv()
+	resetEnvInternal(assertSandboxSelf(self, "resetEnv"))
+end
+
+function SandboxMt:reset()
+	local sb = assertSandboxSelf(self, "reset")
+	resetBudgetsInternal(sb)
+	resetEnvInternal(sb)
 end
 
 function SandboxMt:compile(source: string | ParseResult, options: CompileOptions?): (string?, string?)
@@ -350,7 +435,7 @@ end
 
 local function loadWithPolicy(
 	sb: SandboxInternal,
-	chunk: string | buffer | ProtoModule,
+	chunk: ChunkInput,
 	options: SandboxLoadOptions?,
 	fnName: string,
 	errLevel: number
@@ -395,22 +480,11 @@ local function runLoaded(fn: ((...any) -> ...any)?, err: string?, ...: any): (bo
 	end
 	return hostPcall(fn, ...)
 end
-function SandboxMt:load(
-	chunk: string | buffer | ProtoModule,
-	options: SandboxLoadOptions?
-): (((...any) -> ...any)?, string?)
+function SandboxMt:load(chunk: ChunkInput, options: SandboxLoadOptions?): (((...any) -> ...any)?, string?)
 	return loadWithPolicy(assertSandboxSelf(self, "load"), chunk, options, "Sandbox:load", 4)
 end
-function SandboxMt:run(chunk: string | buffer | ProtoModule, ...: any): (boolean, ...any)
-	local fn, err = loadWithPolicy(assertSandboxSelf(self, "run"), chunk, nil, "Sandbox:run", 4)
-	return runLoaded(fn, err, ...)
-end
-function SandboxMt:runWith(
-	chunk: string | buffer | ProtoModule,
-	options: SandboxLoadOptions?,
-	...: any
-): (boolean, ...any)
-	local fn, err = loadWithPolicy(assertSandboxSelf(self, "runWith"), chunk, options, "Sandbox:runWith", 4)
+function SandboxMt:run(chunk: ChunkInput, options: SandboxLoadOptions?, ...: any): (boolean, ...any)
+	local fn, err = loadWithPolicy(assertSandboxSelf(self, "run"), chunk, options, "Sandbox:run", 4)
 	return runLoaded(fn, err, ...)
 end
 function SandboxMt:eval(expression: string, options: SandboxLoadOptions?, ...: any): (boolean, ...any)
@@ -418,9 +492,11 @@ function SandboxMt:eval(expression: string, options: SandboxLoadOptions?, ...: a
 	if type(expression) ~= "string" then
 		argError("bad argument #1 to 'Sandbox:eval' (string expected, got " .. type(expression) .. ")", 2)
 	end
-	validateCommonPolicyOptions(options, VALID_SANDBOX_LOAD_KEYS, "sandbox load option", 3)
-	if options ~= nil and options.mode == "binary" then
-		argError("Sandbox:eval does not accept mode = 'binary'", 2)
+	if options ~= nil then
+		validateCommonPolicyOptions(options, VALID_SANDBOX_LOAD_KEYS, "sandbox load option", 3)
+		if (options :: any).mode == "binary" then
+			argError("Sandbox:eval does not accept mode = 'binary'", 2)
+		end
 	end
 	local evalOpts: SandboxLoadOptions = if options ~= nil then table.clone(options) :: any else {}
 	evalOpts.mode, evalOpts.name = "text", evalOpts.name or "=eval"
@@ -428,7 +504,7 @@ function SandboxMt:eval(expression: string, options: SandboxLoadOptions?, ...: a
 	return runLoaded(fn, err, ...)
 end
 
-local function deriveEnvFromBase(
+function deriveEnvFromBase(
 	baseEnv: { [any]: any }?,
 	globals: { [string]: any }?,
 	extraGlobals: { [string]: any }?,
@@ -574,11 +650,25 @@ local function newSandbox(options: SandboxOptions?): Sandbox
 	validateCommonPolicyOptions(options, VALID_SANDBOX_OPTION_KEYS, "sandbox option", 3)
 	return (buildSandboxOrLoadOpts(nil, options, true)) :: Sandbox
 end
-local function run(chunk: string | buffer | ProtoModule, options: RunOptions?, ...: any): (boolean, ...any)
+local function run(chunk: ChunkInput, options: RunOptions?, ...: any): (boolean, ...any)
 	validateCommonPolicyOptions(options, VALID_RUN_OPTION_KEYS, "run option", 3)
 	validateChunkArg(chunk, "run", if options ~= nil then options.mode else nil, 3)
 	local _, loadOpts = buildSandboxOrLoadOpts(nil, options, false)
 	local fn, err = vmLoadFn(chunk, loadOpts)
+	return runLoaded(fn, err, ...)
+end
+local function eval(expression: string, options: RunOptions?, ...: any): (boolean, ...any)
+	if type(expression) ~= "string" then
+		argError("bad argument #1 to 'eval' (string expected, got " .. type(expression) .. ")", 2)
+	end
+	validateCommonPolicyOptions(options, VALID_RUN_OPTION_KEYS, "eval option", 3)
+	if options ~= nil and options.mode == "binary" then
+		argError("eval does not accept mode = 'binary'", 2)
+	end
+	local evalOpts: RunOptions = if options ~= nil then table.clone(options) :: any else {}
+	evalOpts.mode, evalOpts.name = "text", evalOpts.name or "=eval"
+	local _, loadOpts = buildSandboxOrLoadOpts(nil, evalOpts, false)
+	local fn, err = vmLoadFn("return " .. expression .. "\n", loadOpts)
 	return runLoaded(fn, err, ...)
 end
 
@@ -588,4 +678,5 @@ return table.freeze({
 	end,
 	new = newSandbox,
 	run = run,
+	eval = eval,
 })

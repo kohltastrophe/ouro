@@ -62,6 +62,8 @@ local TWO_WORD_OP_ARR: { boolean }, CLASS_OPCODE_ARR: { boolean } = table.create
 local OP_VERIFY_META, OP_REG_MASK, OP_NZ_MODE, SCALAR_TAG_BUF =
 	buffer.create(256), buffer.create(256), buffer.create(256), buffer.create(16)
 local INLINE_FC1_ARR: { boolean }, INLINE_FC2_ARR: { boolean } = table.create(256, false), table.create(256, false)
+local VOP_WRITE_KIND: { [number]: number } = {}
+local LOP_FORNLOOP, LOP_LOADB_OP, LOP_JUMPX_OP = Opcodes.LOP_FORNLOOP, Opcodes.LOP_LOADB, Opcodes.LOP_JUMPX
 
 do
 	local opTbl, bTbl = (Opcodes :: unknown) :: { [string]: number }, (Builtins :: unknown) :: { [string]: number }
@@ -180,6 +182,96 @@ do
 	do
 		INLINE_FC2_ARR[bTbl["LBF_" .. name] + 1] = true
 	end
+	VOP_WRITE_KIND[VOP.FORGLOOP], VOP_WRITE_KIND[VOP.CALL], VOP_WRITE_KIND[VOP.GETVARARGS] = 4, 5, 6
+	VOP_WRITE_KIND[VOP.CAPTURE], VOP_WRITE_KIND[VOP.FASTPCALL] = 7, 9
+	for k, spec in
+		{
+			[0] = "NOP BREAK COVERAGE PREPVARARGS JUMP JUMPBACK JUMPX JUMPIF JUMPIFNOT JUMPIFEQ JUMPIFLE JUMPIFLT JUMPIFNOTEQ JUMPIFNOTLE JUMPIFNOTLT JUMPXEQKNIL JUMPXEQKB JUMPXEQKN JUMPXEQKS RETURN SETTABLE SETTABLEN SETTABLEKS SETUDATAKS SETGLOBAL SETUPVAL SETLIST CLOSEUPVALS NATIVECALL",
+			[1] = "MOVE LOADNIL LOADB LOADN LOADK LOADKX GETGLOBAL GETUPVAL GETIMPORT GETTABLE GETTABLEKS GETTABLEN GETUDATAKS NEWCLOSURE DUPCLOSURE DUPTABLE NEWTABLE ADD SUB MUL DIV MOD POW IDIV ADDK SUBK MULK DIVK MODK POWK IDIVK SUBRK DIVRK AND OR ANDK ORK CONCAT NOT MINUS LENGTH CMPPROTO",
+			[2] = "NAMECALL NAMECALLUDATA",
+			[3] = "FORNPREP FORNLOOP FORNLOOP_SLOW FORGPREP FORGPREP_INEXT FORGPREP_NEXT",
+			[8] = "FASTCALL FASTCALL1 FASTCALL2 FASTCALL2K FASTCALL3",
+		}
+	do
+		for name in string.gmatch(spec, "%S+") do
+			VOP_WRITE_KIND[VOP[name]] = k
+		end
+	end
+	table.freeze(VOP_WRITE_KIND)
+end
+
+local function isSafeFornLoop(
+	pcode: { number },
+	ops: { number },
+	argA: { number },
+	argB: { number },
+	argC: { number },
+	argD: { number },
+	auxVal: { [number]: any },
+	fcRa: { [number]: number }?,
+	fcInfo: { [number]: FastcallDesc }?,
+	clen: number,
+	pc: number
+): boolean
+	local a, target = argA[pc], argD[pc]
+	local prev = target - 1
+	if prev < 1 or target > pc or ops[prev] ~= VOP.FORNPREP or argA[prev] ~= a or argD[prev] ~= pc + 1 then
+		return false
+	end
+	local aEnd, opMeta, k = a + 2, OP_VERIFY_META, 1
+	while k <= clen do
+		local rawOp = bit32.band(pcode[k], 0xff)
+		local meta = buffer.readu8(opMeta, rawOp)
+		local vop = ops[k]
+		if vop == VOP.CAPTURE and argA[k] == 1 and argB[k] >= a and argB[k] <= aEnd then
+			return false
+		end
+		if k < target or k > pc then
+			local isJumpD = bit32.band(meta, OP_FLAG_JUMPD) ~= 0 or rawOp == LOP_JUMPX_OP
+			local dst = if VOP_WRITE_KIND[vop] == 8
+				then (if fcInfo ~= nil and fcInfo[k] ~= nil then fcInfo[k].afterCallPc else 0)
+				elseif isJumpD or vop == VOP.FASTPCALL then argD[k]
+				elseif rawOp == LOP_LOADB_OP and argC[k] ~= k + 1 then argC[k]
+				else 0
+			if dst >= target and dst <= pc then
+				return false
+			end
+		elseif k < pc then
+			local wk = VOP_WRITE_KIND[vop]
+			if wk == nil then
+				return false
+			elseif wk > 0 then
+				local ra, lo, hi = if wk == 9 then auxVal[k] else argA[k], 1, 0
+				if wk <= 3 then
+					lo, hi = ra, ra + wk - 1
+				elseif wk == 4 then
+					lo, hi = ra + 2, ra + 2 + argC[k]
+				elseif wk == 5 or wk == 9 then
+					local nr = argC[k]
+					lo, hi = if nr ~= 0 then ra else 1, if nr < 0 then 256 elseif nr > 0 then ra + nr - 1 else 0
+				elseif wk == 6 then
+					local b = argB[k]
+					lo, hi = if b ~= 1 then ra else 1, if b == 0 then 256 elseif b > 1 then ra + b - 2 else 0
+				elseif wk == 7 and ra == 1 then
+					lo, hi = argB[k], argB[k]
+				elseif wk == 8 then
+					local fc = if fcInfo ~= nil then fcInfo[k] else nil
+					if fc ~= nil then
+						local nr = fc.callNresults
+						lo = if nr ~= 0 then fc.ra else 1
+						hi = if nr < 0 then 256 elseif nr > 0 then fc.ra + nr - 1 else 0
+					elseif fcRa ~= nil and fcRa[k] ~= nil then
+						lo, hi = fcRa[k], fcRa[k]
+					end
+				end
+				if lo <= aEnd and hi >= a then
+					return false
+				end
+			end
+		end
+		k += if meta >= OP_FLAG_TWOWORD then 2 else 1
+	end
+	return true
 end
 
 local DUPTABLE_SEEDS: { [number]: { [unknown]: unknown } } = { [0] = table.freeze({} :: { [unknown]: unknown }) }
@@ -444,30 +536,32 @@ local function predecodeBaseConstants(proto: Proto): ({ [number]: any }, { numbe
 			hasComposite = true
 		end
 	end
-	if hasComposite then
-		for ki = 1, sizek do
-			local kt = kTypes[ki]
-			if kt == LBC_CONSTANT_TABLE or kt == LBC_CONSTANT_TABLE_WITH_CONSTANTS then
-				local c = kValues[ki]
-				local tmpl, keys = cloneDuptableSeed(c.length), c.keys
-				for m = 1, c.length do
-					local k = kv[keys[m] + 1]
-					if k ~= nil then
-						tmpl[k] = true
-					end
-				end
-				table.clear(tmpl)
-				if kt == LBC_CONSTANT_TABLE_WITH_CONSTANTS then
-					for m = 1, c.length do
-						local cid, k = c.constants[m], kv[keys[m] + 1]
-						if cid >= 0 and k ~= nil then
-							tmpl[k] = kv[cid + 1]
-						end
-					end
-				end
-				kv[ki] = table.freeze(tmpl)
+	if not hasComposite then
+		return kv, importIndices
+	end
+	for ki = 1, sizek do
+		local kt = kTypes[ki]
+		if kt ~= LBC_CONSTANT_TABLE and kt ~= LBC_CONSTANT_TABLE_WITH_CONSTANTS then
+			continue
+		end
+		local c = kValues[ki]
+		local tmpl, keys = cloneDuptableSeed(c.length), c.keys
+		for m = 1, c.length do
+			local k = kv[keys[m] + 1]
+			if k ~= nil then
+				tmpl[k] = true
 			end
 		end
+		table.clear(tmpl)
+		if kt == LBC_CONSTANT_TABLE_WITH_CONSTANTS then
+			for m = 1, c.length do
+				local cid, k = c.constants[m], kv[keys[m] + 1]
+				if cid >= 0 and k ~= nil then
+					tmpl[k] = kv[cid + 1]
+				end
+			end
+		end
+		kv[ki] = table.freeze(tmpl)
 	end
 	return kv, importIndices
 end
@@ -654,6 +748,7 @@ local function scanProto(
 		kv, importIndices = predecodeBaseConstants(proto)
 	end
 	local fcInfo: { [number]: FastcallDesc }?, fcRa: { [number]: number }?, hasOpenTop = nil, nil, false
+	local fornLoops: { number }? = nil
 
 	local ci, lastInsnCi = 1, 1
 	while ci <= clen do
@@ -732,6 +827,10 @@ local function scanProto(
 				argD[ci] = target
 				if target >= 1 and target <= clen then
 					buffer.writeu8(jTargetsBuf, target, 1)
+				end
+				if op == LOP_FORNLOOP then
+					fornLoops = fornLoops or {}
+					table.insert(fornLoops :: { number }, ci)
 				end
 			end
 		end
@@ -935,6 +1034,7 @@ local function scanProto(
 						ra = ra,
 						callB = callB,
 						callNresults = callNresults,
+						callPc = callPc,
 						afterCallPc = afterCallPc,
 						handler = handler,
 						rootBit = rootBit,
@@ -1008,7 +1108,7 @@ local function scanProto(
 			if doVerify then
 				if kind == VK_UPVAL and bRaw >= nups then
 					return nil, "upvalue index out of bounds"
-				elseif (kind == VK_CONCAT and bRaw > cRaw) or (kind == VK_CLOSEUPVALS and aRaw > maxstack) then
+				elseif (kind == VK_CONCAT and bRaw >= cRaw) or (kind == VK_CLOSEUPVALS and aRaw > maxstack) then
 					return nil, "register out of bounds"
 				end
 			end
@@ -1094,6 +1194,14 @@ local function scanProto(
 	end
 	if not doPredecode then
 		return nil, nil
+	end
+
+	if fornLoops ~= nil then
+		for _, flPc in fornLoops do
+			if not isSafeFornLoop(pcode, ops, argA, argB, argC, argD, auxVal, fcRa, fcInfo, clen, flPc) then
+				ops[flPc] = VOP.FORNLOOP_SLOW
+			end
+		end
 	end
 
 	local needsZero, lastFusedTail =
@@ -1309,9 +1417,6 @@ end
 
 return table.freeze({
 	verify = verify,
-	verifyProto = function(proto: Proto, protos: { Proto }): string?
-		return if not isValidProtoHeader(proto) then "malformed proto header" else verifyProtoBody(proto, protos)
-	end,
 	verifyProtoBody = verifyProtoBody,
 	verifyModule = verifyModule,
 	verifyAndPredecodeProto = function(

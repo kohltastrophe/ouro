@@ -29,6 +29,20 @@ local result: Ouro.ParseResult = Ouro.parse("return 1")
 local badStatus: "unknownStatus" = result.status -- expect-error
 local badRange: string = result:kind(result.root) -- expect-error
 local badText: number = result:text(result.root) -- expect-error
+local badProfile: Ouro.ProfileName = "invalid" -- expect-error
+local badErrKind: Ouro.ErrorKind = "bogus" -- expect-error
+local badEvalCall = Ouro.eval(123) -- expect-error
+local badDisOpts: Ouro.DisassembleOptions = { flags = "bad" } -- expect-error
+local badAstCall = Ouro.Ast.toTables(123) -- expect-error
+local compileRes: Ouro.CompileResult = Ouro.compileResult("return 1")
+local badCompileBytecode: string = compileRes.bytecode -- expect-error
+local sb: Ouro.Sandbox = Ouro.sandbox()
+local badSbRunOpts = sb:run("return 1", 123) -- expect-error
+local badSbRunField = sb:run("return 1", { timeout = "bad" }) -- expect-error
+local badSbEvalField = sb:eval("1 + 1", { mode = "invalid" }) -- expect-error
+local badKind = Ouro.Kinds.DoesNotExist -- expect-error
+local badVmHelper = Ouro.VM.getUpvalues("not_fn") -- expect-error
+local badVmReset = Ouro.VM.resetBudget(123) -- expect-error
 
 return {
 	badOptions = badOptions,
@@ -52,4 +66,16 @@ return {
 	badStatus = badStatus,
 	badRange = badRange,
 	badText = badText,
+	badProfile = badProfile,
+	badErrKind = badErrKind,
+	badEvalCall = badEvalCall,
+	badDisOpts = badDisOpts,
+	badAstCall = badAstCall,
+	badCompileBytecode = badCompileBytecode,
+	badSbRunOpts = badSbRunOpts,
+	badSbRunField = badSbRunField,
+	badSbEvalField = badSbEvalField,
+	badKind = badKind,
+	badVmHelper = badVmHelper,
+	badVmReset = badVmReset,
 }

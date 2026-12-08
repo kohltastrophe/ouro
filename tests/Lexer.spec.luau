@@ -1,5 +1,5 @@
 --!strict
--- Lexer regression and property tests derived from the MIT-licensed Luau 0.748 lexer.
+-- Lexer regression and property tests derived from the MIT-licensed Luau 0.749 lexer.
 local Lexer = require("../src/Lexer")
 local T = require("../src/Token")
 local sert = require("@sert") :: any

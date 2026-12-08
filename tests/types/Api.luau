@@ -167,6 +167,10 @@ local envOpts: Ouro.EnvironmentOptions = {
 local sandboxEnv = Ouro.VM.forkEnvironment(Ouro.VM.createEnvironment(nil, envOpts))
 local presetName: Ouro.SandboxPreset = "balanced"
 local presetCfg: Ouro.SandboxPresetConfig = Ouro.PRESETS[presetName]
+local strictPresetCfg: Ouro.SandboxPresetConfig = Ouro.PRESETS.strict
+local profName: Ouro.ProfileName = "studio"
+local profFlags: Ouro.ResolvedFlags = Ouro.Profiles.named[profName]
+local stdLibName: Ouro.StandardLibrary = "math"
 local sandboxOpts: Ouro.SandboxOptions = {
 	preset = presetName,
 	globals = { answer = 40 },
@@ -181,12 +185,21 @@ local sandboxOpts: Ouro.SandboxOptions = {
 }
 local sb: Ouro.Sandbox = Ouro.sandbox(sandboxOpts)
 local sbRunOk: boolean, sbRunRes: any = sb:run("return answer + 2")
+local sbEvalOk: boolean, sbEvalRes: any = sb:eval("answer + 2")
 local sbLoadOpts: Ouro.SandboxLoadOptions = { name = "=sb_api", instructionLimit = false }
+local sbRunArgsOk: boolean, sbRunArgsVal: any = sb:run("local a, b = ...; return a + b", sbLoadOpts, 1, 2)
+local sbEvalArgsOk: boolean, sbEvalArgsVal: any = sb:eval("1 + ...", sbLoadOpts, 1)
+local parsedChunk: Ouro.ChunkInput = result
+local bufChunk: Ouro.ChunkInput = buffer.fromstring(bytecode)
+local sbRunParsedOk: boolean = sb:run(parsedChunk, sbLoadOpts)
+local sbRunBufOk: boolean, sbRunBufVal: any = sb:run(bufChunk, { mode = "binary" })
 local sbLoadedFn, sbLoadErr = sb:load("return answer + 2", sbLoadOpts)
 local sbBc, sbBcErr = sb:compile("return 1 + 1")
 local sbFork: Ouro.Sandbox = sb:fork({ globals = { extra = 1 } })
 sb:set("extra", 2)
 local _sbGetVal: any = sb:get("extra")
+sb:resetBudgets()
+sb:resetEnv()
 sb:reset()
 local runOpts: Ouro.RunOptions = {
 	preset = "strict",
@@ -194,15 +207,36 @@ local runOpts: Ouro.RunOptions = {
 	name = "=run_api",
 }
 local runOk: boolean, runVal: any = Ouro.run("return x * 2", runOpts)
+local evalOk: boolean, evalVal: any = Ouro.eval("x * 2", runOpts)
+local errKind: Ouro.ErrorKind = Ouro.VM.classifyError("instruction limit exceeded")
+local disOpts: Ouro.DisassembleOptions = { flags = Ouro.Bytecode.DumpFlags.Code }
+local disOptOut, disOptErr = Ouro.Bytecode.disassemble(assert(compileRes.bytecode), disOpts)
+local _formattedCompileDiags: string = compileRes:formatDiagnostics()
 assert(
 	presetCfg.allowDirectives == false
+		and strictPresetCfg.allowDirectives == false
+		and profFlags.LuauSolverV2 == true
+		and stdLibName == "math"
 		and sbRunOk
 		and sbRunRes == 42
+		and sbEvalOk
+		and sbEvalRes == 42
+		and sbRunArgsOk
+		and sbRunArgsVal == 3
+		and sbEvalArgsOk
+		and sbEvalArgsVal == 2
+		and sbRunParsedOk
+		and sbRunBufOk
+		and sbRunBufVal == 3
 		and assert(sbLoadedFn, sbLoadErr)() == 42
 		and assert(sbBc, sbBcErr) ~= ""
 		and sbFork.preset == "balanced"
 		and runOk
 		and runVal == 42
+		and evalOk
+		and evalVal == 42
+		and errKind == "budget"
+		and assert(disOptOut, disOptErr) ~= ""
 		and rootText == "local x: number = 1"
 		and formattedAllDiags == ""
 		and formattedSingleDiag == ""

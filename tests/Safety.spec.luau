@@ -270,7 +270,7 @@ describe("Safety", function()
 					`unexpected compileResult status {comp.status}`
 				)
 				if comp.status ~= "ok" then
-					sert.eq(string.byte(comp.bytecode, 1), 0)
+					sert.eq(comp.bytecode, nil)
 					expect(type(comp.error) == "string" and #comp.error > 0, "structured error message present")
 					expect(#comp.diagnostics > 0, "structured diagnostics present")
 				end
@@ -5054,7 +5054,7 @@ describe("Safety", function()
 			})
 			local okRoMut, mutVal = sbRo:run([[
 				local ins = table.unpack(t0)
-				pcall(function()
+				local _okIter = pcall(function()
 					for _ in ins, getfenv(1), 999 do
 						break
 					end
@@ -5309,7 +5309,7 @@ describe("Safety", function()
 				label = "namecall missing method",
 				body = [[
 					for i = 1, 500 do
-						pcall(function()
+						local _okP = pcall(function()
 							local s = 0
 							for j = 1, 17 do
 								s += j
@@ -5324,7 +5324,7 @@ describe("Safety", function()
 				label = "frozen table field write",
 				body = [[
 					for i = 1, 500 do
-						pcall(function()
+						local _okP = pcall(function()
 							local s = 0
 							for j = 1, 17 do
 								s += j
@@ -5340,7 +5340,7 @@ describe("Safety", function()
 				label = "numeric for invalid start",
 				body = [[
 					for i = 1, 500 do
-						pcall(function()
+						local _okP = pcall(function()
 							local s = 0
 							for j = 1, 17 do
 								s += j
@@ -5897,7 +5897,7 @@ return ok, err
 local function noop(...) return ... end
 local args = table.create(128, 1)
 for i = 1, 50 do
-	pcall(noop, table.unpack(args))
+	local _okNoop = pcall(noop, table.unpack(args))
 end
 ]],
 				{ resourceLimits = { maxMemoryBytes = 4096 } }
@@ -6154,6 +6154,281 @@ return tbl.gf
 			local pmBlocked = assert(BytecodeCodec.deserialize(bcBlocked))
 			sert.eq(bit32.btest(pmBlocked.protos[2].flags, BytecodeDefs.ProtoFlags.LPF_NATIVE_MODULE), false)
 			sert.eq(bit32.btest(pmBlocked.protos[1].flags, BytecodeDefs.ProtoFlags.LPF_NATIVE_FUNCTION), false)
+		end
+	)
+
+	test(
+		"enforces needsHostWrappers taint propagation across env writes, host iterators, userdata, coroutines, and resource bounds",
+		function()
+			local Ouro = require("../")
+			local rl: Types.ResourceLimits = { maxStringLength = 32 }
+
+			-- 1a. VOP_SETGLOBAL taint propagation (even when writer ctx already had needsHostWrappers = true)
+			do
+				local env = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local writer = assert(
+					Ouro.load("return function(getBox) SHARED = getBox() end", { env = env, resourceLimits = rl })
+				)()
+				local reader = assert(Ouro.load('return SHARED.rep("a", 100)', { env = env, resourceLimits = rl }))
+				writer(function()
+					return { rep = string.rep }
+				end)
+				local ok1, err1 = pcall(reader)
+				sert.eq(ok1, false)
+				expect(string.find(tostring(err1), "string length limit exceeded", 1, true) ~= nil, tostring(err1))
+				local reader2 = assert(Ouro.load('return SHARED.rep("a", 100)', { env = env, resourceLimits = rl }))
+				local ok2, err2 = pcall(reader2)
+				sert.eq(ok2, false)
+				expect(string.find(tostring(err2), "string length limit exceeded", 1, true) ~= nil, tostring(err2))
+			end
+
+			-- 1b. VOP_SETTABLEKS taint propagation to another tracked env
+			do
+				local envA = VM.createEnvironment(nil, { libraries = { "base" } })
+				local envB = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local readerB = assert(Ouro.load('return SHARED.rep("a", 100)', { env = envB, resourceLimits = rl }))
+				local writerA = assert(Ouro.load("local dst, box = ...; dst.SHARED = box", { env = envA }))
+				writerA(envB, { rep = string.rep })
+				local ok1, err1 = pcall(readerB)
+				sert.eq(ok1, false)
+				expect(string.find(tostring(err1), "string length limit exceeded", 1, true) ~= nil, tostring(err1))
+				local readerB2 = assert(Ouro.load('return SHARED.rep("a", 100)', { env = envB, resourceLimits = rl }))
+				local ok2, err2 = pcall(readerB2)
+				sert.eq(ok2, false)
+				expect(string.find(tostring(err2), "string length limit exceeded", 1, true) ~= nil, tostring(err2))
+			end
+
+			-- 1c. rawset (both fcRawset fastcall and vmRawset) taint propagation to tracked env
+			for _, withLimits in { false, true } do
+				local envSrc = VM.createEnvironment(nil, { libraries = { "base" } })
+				local envDst = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local reader = assert(Ouro.load('return SHARED.rep("a", 100)', { env = envDst, resourceLimits = rl }))
+				local writerOpts: Types.LoadOptions = if withLimits
+					then { env = envSrc, resourceLimits = { maxTableSize = 32 } }
+					else { env = envSrc }
+				local writer = assert(Ouro.load('local dst, box = ...; rawset(dst, "SHARED", box)', writerOpts))
+				writer(envDst, { rep = string.rep })
+				local ok1, err1 = pcall(reader)
+				sert.eq(ok1, false)
+				expect(string.find(tostring(err1), "string length limit exceeded", 1, true) ~= nil, tostring(err1))
+				local reader2 = assert(Ouro.load('return SHARED.rep("a", 100)', { env = envDst, resourceLimits = rl }))
+				local ok2, err2 = pcall(reader2)
+				sert.eq(ok2, false)
+				expect(string.find(tostring(err2), "string length limit exceeded", 1, true) ~= nil, tostring(err2))
+			end
+
+			-- 1d. Sandbox:set with userdata taints env
+			local hostUd = newproxy(true)
+			getmetatable(hostUd).__index = { rep = string.rep, box = { rep = string.rep } }
+			do
+				local sb = Ouro.sandbox({ resourceLimits = rl })
+				sb:set("hostUd", hostUd)
+				local okDirect, errDirect = sb:run('return hostUd.rep("a", 100)')
+				sert.eq(okDirect, false)
+				expect(
+					string.find(tostring(errDirect), "string length limit exceeded", 1, true) ~= nil,
+					tostring(errDirect)
+				)
+				local okNested, errNested = sb:run('return hostUd.box.rep("a", 100)')
+				sert.eq(okNested, false)
+				expect(
+					string.find(tostring(errNested), "string length limit exceeded", 1, true) ~= nil,
+					tostring(errNested)
+				)
+			end
+
+			-- 2. Host iterator FORGLOOP, host __iter, and userdata.__index escape vectors
+			do
+				local env = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local hostGen = function(_s: any, idx: any): (number?, { rep: typeof(string.rep) }?)
+					if idx == nil then
+						return 1, { rep = string.rep }
+					end
+					return nil, nil
+				end
+				local iterFn = assert(
+					Ouro.load(
+						'local gen = ...; for _, box in gen do return box.rep("a", 100) end',
+						{ env = env, resourceLimits = rl }
+					)
+				)
+				local okIter, errIter = pcall(iterFn, hostGen)
+				sert.eq(okIter, false)
+				expect(
+					string.find(tostring(errIter), "string length limit exceeded", 1, true) ~= nil,
+					tostring(errIter)
+				)
+
+				local envMm = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local iterable = setmetatable({}, {
+					__iter = function()
+						return hostGen, nil, nil
+					end,
+				})
+				local iterMmFn = assert(
+					Ouro.load(
+						'local obj = ...; for _, box in obj do return box.rep("a", 100) end',
+						{ env = envMm, resourceLimits = rl }
+					)
+				)
+				local okMm, errMm = pcall(iterMmFn, iterable)
+				sert.eq(okMm, false)
+				expect(string.find(tostring(errMm), "string length limit exceeded", 1, true) ~= nil, tostring(errMm))
+
+				local envUd = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local udDirect =
+					assert(Ouro.load('local u = ...; return u.rep("a", 100)', { env = envUd, resourceLimits = rl }))
+				local okUd1, errUd1 = pcall(udDirect, hostUd)
+				sert.eq(okUd1, false)
+				expect(string.find(tostring(errUd1), "string length limit exceeded", 1, true) ~= nil, tostring(errUd1))
+
+				local envUd2 = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local udNested = assert(
+					Ouro.load(
+						'local u = ...; local b = u.box; return b.rep("a", 100)',
+						{ env = envUd2, resourceLimits = rl }
+					)
+				)
+				local okUd2, errUd2 = pcall(udNested, hostUd)
+				sert.eq(okUd2, false)
+				expect(string.find(tostring(errUd2), "string length limit exceeded", 1, true) ~= nil, tostring(errUd2))
+			end
+
+			-- 3. coroutine.create / coroutine.wrap ResourceLimits enforcement on stdlib functions
+			do
+				local okCreateRawset, errCreateRawset = Ouro.run(
+					[[
+					local t = {}
+					for i = 1, 10 do
+						local co = coroutine.create(rawset)
+						local ok, err = coroutine.resume(co, t, i, i)
+						if not ok then
+							error(err)
+						end
+					end
+				]],
+					{ resourceLimits = { maxTableSize = 4 } }
+				)
+				sert.eq(okCreateRawset, false)
+				expect(
+					string.find(tostring(errCreateRawset), "table size limit exceeded", 1, true) ~= nil,
+					tostring(errCreateRawset)
+				)
+
+				local okCreateBuf, errCreateBuf = Ouro.run(
+					[[
+					local co = coroutine.create(buffer.create)
+					local ok, err = coroutine.resume(co, 128)
+					if not ok then
+						error(err)
+					end
+				]],
+					{ resourceLimits = { maxBufferSize = 32 } }
+				)
+				sert.eq(okCreateBuf, false)
+				expect(
+					string.find(tostring(errCreateBuf), "buffer size limit exceeded", 1, true) ~= nil,
+					tostring(errCreateBuf)
+				)
+
+				local okCreateBufMem, errCreateBufMem = Ouro.run(
+					[[
+					local out = {}
+					for i = 1, 100 do
+						local co = coroutine.create(buffer.create)
+						local ok, res = coroutine.resume(co, 32)
+						if not ok then
+							error(res)
+						end
+						out[i] = res
+					end
+				]],
+					{ resourceLimits = { maxBufferSize = 64, maxMemoryBytes = 2048 } }
+				)
+				sert.eq(okCreateBufMem, false)
+				expect(
+					string.find(tostring(errCreateBufMem), "memory limit exceeded", 1, true) ~= nil,
+					tostring(errCreateBufMem)
+				)
+
+				local okWrapRawset, errWrapRawset = Ouro.run(
+					[[
+					local t = {}
+					for i = 1, 10 do
+						coroutine.wrap(rawset)(t, i, i)
+					end
+				]],
+					{ resourceLimits = { maxTableSize = 4 } }
+				)
+				sert.eq(okWrapRawset, false)
+				expect(
+					string.find(tostring(errWrapRawset), "table size limit exceeded", 1, true) ~= nil,
+					tostring(errWrapRawset)
+				)
+
+				local okWrapParity, a, b = Ouro.run(
+					[[
+					local w = coroutine.wrap(function(x) return x + 1, x + 2 end)
+					return w(5)
+				]],
+					{ resourceLimits = { maxTableSize = 16 } }
+				)
+				sert.eq(okWrapParity, true)
+				sert.eq(a, 6)
+				sert.eq(b, 7)
+
+				local okWrapErr, errWrapErr = Ouro.run(
+					[[
+					local w = coroutine.wrap(function() error("wrap-boom") end)
+					w()
+				]],
+					{ resourceLimits = { maxTableSize = 16 } }
+				)
+				sert.eq(okWrapErr, false)
+				expect(string.find(tostring(errWrapErr), "wrap-boom", 1, true) ~= nil, tostring(errWrapErr))
+			end
+
+			-- 5. PatternMatch.gsub empty-capture huge replacement string budget enforcement
+			do
+				local okGsub, errGsub = Ouro.run(
+					'return string.gsub("a", "()", string.rep("%1", 5000))',
+					{ resourceLimits = { maxPatternSteps = 200 } }
+				)
+				sert.eq(okGsub, false)
+				expect(
+					string.find(tostring(errGsub), "pattern complexity limit exceeded", 1, true) ~= nil,
+					tostring(errGsub)
+				)
+				sert.eq(Ouro.VM.classifyError(errGsub), "pattern")
+			end
+
+			-- 7. table.insert sparse huge position under maxTableSize
+			do
+				local okIns, errIns =
+					Ouro.run('local t = {}; table.insert(t, 1000000, "x")', { resourceLimits = { maxTableSize = 10 } })
+				sert.eq(okIns, false)
+				expect(string.find(tostring(errIns), "table size limit exceeded", 1, true) ~= nil, tostring(errIns))
+				sert.eq(Ouro.VM.classifyError(errIns), "memory")
+			end
+
+			-- 10. execConcat maxMemoryBytes pre-check without maxStringLength (both 3-op and 2-op paths)
+			do
+				local okCat3, errCat3 = Ouro.run(
+					'local s = string.rep("x", 400); return s .. s .. s',
+					{ resourceLimits = { maxMemoryBytes = 1024 } }
+				)
+				sert.eq(okCat3, false)
+				expect(string.find(tostring(errCat3), "memory limit exceeded", 1, true) ~= nil, tostring(errCat3))
+				sert.eq(Ouro.VM.classifyError(errCat3), "memory")
+
+				local okCat2, errCat2 = Ouro.run(
+					'local s = string.rep("x", 600); return s .. s',
+					{ resourceLimits = { maxMemoryBytes = 1024 } }
+				)
+				sert.eq(okCat2, false)
+				expect(string.find(tostring(errCat2), "memory limit exceeded", 1, true) ~= nil, tostring(errCat2))
+				sert.eq(Ouro.VM.classifyError(errCat2), "memory")
+			end
 		end
 	)
 end)

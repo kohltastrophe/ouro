@@ -355,7 +355,7 @@ describe("Roblox", function()
 			wsEnv
 		)
 		local wsOk, wsRes = pcall(wsFn)
-		pcall(function()
+		local _okDestroy = pcall(function()
 			wsShadowChild:Destroy()
 		end)
 		sert.ok(wsOk and wsRes == true, "Workspace shadowed Instance NAMECALL failed: " .. tostring(wsRes))

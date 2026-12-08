@@ -501,7 +501,7 @@ describe("Properties", function()
 			if target.kind == "parse" then
 				okT, errT = pcall(Parser.parse, "return 1", { [typo] = true } :: any)
 			elseif target.kind == "profile" then
-				okT, errT = pcall(Profiles.resolve, typo)
+				okT, errT = pcall(Profiles.resolve, typo :: any)
 			elseif target.kind == "preset" then
 				okT, errT = pcall(Ouro.sandbox, { preset = typo } :: any)
 			elseif target.kind == "mode" then
@@ -1022,7 +1022,7 @@ describe("Properties", function()
 			})
 			assert(res.status == "ok" or res.status == "compileError", "unexpected inline bomb status")
 			if res.status == "ok" then
-				local pm = assert(BytecodeCodec.deserialize(res.bytecode))
+				local pm = assert(BytecodeCodec.deserialize(assert(res.bytecode)))
 				local total = 0
 				for _, p in pm.protos do
 					total += #p.code
@@ -1458,7 +1458,7 @@ describe("Properties", function()
 				end)
 				assert(okL, "loadBytecode threw uncaught error on verified bytecode")
 				if fn ~= nil then
-					pcall(fn :: any)
+					local _okExec = pcall(fn :: any)
 				end
 			end
 			return true
@@ -1937,7 +1937,7 @@ describe("Properties", function()
 			local src = string.format(
 				[[
 				for i = 1, 600 do
-					pcall(function()
+					local _okInner = pcall(function()
 						local s = 0
 						for j = 1, %d do s += j end
 						%s
@@ -2767,7 +2767,7 @@ describe("Properties", function()
 		end, { trials = 16 })
 	end)
 
-	test("SBX-09: Sandbox:eval and Sandbox:runWith expression/vararg parity and validation", function()
+	test("SBX-09: Sandbox:eval, Ouro.eval, and Sandbox:run expression/vararg parity and validation", function()
 		local gen = Gen.record({
 			expr = Gen.luauArithExpr(2),
 			x = Gen.int(-20, 20),
@@ -2782,8 +2782,22 @@ describe("Properties", function()
 			})
 			local okE, e1, e2 =
 				box:eval(string.format("(%s), ... -- trailing comment", r.expr), { name = "=ev" }, r.arg)
-			local okR, r1, r2 = box:runWith(string.format("return (%s), ...", r.expr), { name = "=rw" }, r.arg)
-			assert(okE and okR and Helpers.sameValue(e1, r1) and e2 == r2, "eval vs runWith mismatch")
+			local okR, r1, r2 = box:run(string.format("return (%s), ...", r.expr), { name = "=rw" }, r.arg)
+			local okTop, t1, t2 = Ouro.eval(
+				string.format("(%s), ...", r.expr),
+				{ preset = "strict", globals = { x = r.x, y = r.y, z = r.z } },
+				r.arg
+			)
+			assert(
+				okE
+					and okR
+					and okTop
+					and Helpers.sameValue(e1, r1)
+					and Helpers.sameValue(e1, t1)
+					and e2 == r2
+					and e2 == t2,
+				"eval vs run mismatch"
+			)
 			assert((box:eval("local bad = 1")) == false, "statement should fail in eval")
 			local okBin = pcall(function()
 				return box:eval("1 + 1", { mode = "binary" })
@@ -3169,6 +3183,324 @@ describe("Properties", function()
 			return true
 		end, { trials = 60 })
 	end)
+
+	test("INV-07: VOP_CONCAT fast path enforces budget monotonicity across nested __concat metamethods", function()
+		local gen = Gen.record({
+			iters = Gen.int(8, 16),
+			limit = Gen.int(120, 350),
+		})
+		check("INV-07", gen, function(r)
+			local src = string.format(
+				[[
+				local steps = 0
+				local leaf = setmetatable({}, {
+					__concat = function()
+						for i = 1, %d do steps += 1 end
+						return "ok"
+					end
+				})
+				local mid = setmetatable({}, {
+					__concat = function()
+						for j = 1, %d do local _ = leaf .. "a" end
+						return "ok"
+					end
+				})
+				for k = 1, %d do local _ = mid .. "a" end
+				return steps
+				]],
+				r.iters,
+				r.iters,
+				r.iters
+			)
+			local ok, err = Ouro.run(src, { instructionLimit = r.limit, resourceLimits = false })
+			assert(
+				not ok and Ouro.VM.classifyError(err) == "budget",
+				"VOP_CONCAT bypassed instructionLimit: " .. tostring(err)
+			)
+			return true
+		end, { trials = 12 })
+	end)
+
+	test("INV-08: needsHostWrappers taint propagates across Sandbox:set and cross-context calls/returns", function()
+		local hostGetfenv: any = getfenv :: any
+		-- Sandbox:set after :load()
+		local sb = Ouro.sandbox({ preset = "trusted" })
+		local fn = assert(sb:load("return function() local b = box; return b.fn, b.fn(0) end"))()
+		sb:set("box", { fn = hostGetfenv })
+		local ok1, leakedFn, leakedEnv = pcall(fn)
+		expect(
+			not ok1 or (leakedFn ~= hostGetfenv and leakedEnv ~= hostGetfenv(0)),
+			"Sandbox:set leaked raw host getfenv"
+		)
+		-- Cross-context VM call & return
+		local env1 = VM.createEnvironment()
+		local env2 = VM.createEnvironment({ box = { fn = hostGetfenv } })
+		local f1 = assert(Ouro.load("return function(b) return b.fn, b.fn(0) end", { env = env1 }))()
+		local f2 = assert(Ouro.load("return function(cb) return cb(box) end", { env = env2 }))()
+		local ok2, fn2, env02 = pcall(f2, f1)
+		expect(
+			not ok2 or (fn2 ~= hostGetfenv and env02 ~= hostGetfenv(0)),
+			"cross-context call leaked raw host getfenv"
+		)
+		local getter = assert(Ouro.load("return function() return box end", { env = env2 }))()
+		local caller = assert(
+			Ouro.load("local g = ...; return function() local b = g(); return b.fn, b.fn(0) end", { env = env1 })
+		)(getter)
+		local ok3, fn3, env03 = pcall(caller)
+		expect(
+			not ok3 or (fn3 ~= hostGetfenv and env03 ~= hostGetfenv(0)),
+			"cross-context return leaked raw host getfenv"
+		)
+	end)
+
+	test("INV-09: Verifier rejects LOP_CONCAT b == c and Disassembler rejects unbounded nups", function()
+		local proto = makeMinimalProto({
+			Helpers.encodeAD(Opcodes.LOP_LOADK, 0, 0),
+			Helpers.encodeAD(Opcodes.LOP_LOADK, 1, 1),
+			Helpers.encodeABC(Opcodes.LOP_CONCAT, 0, 0, 0),
+			Helpers.encodeABC(Opcodes.LOP_RETURN, 0, 2, 0),
+		}, 2)
+		proto.kTypes = { Tags.LBC_CONSTANT_STRING, Tags.LBC_CONSTANT_STRING }
+		proto.kValues = { "hi", "OOB" }
+		local okV, errV = Bytecode.verify(makeMinimalModule(proto))
+		sert.eq(okV, false)
+		expect(errV ~= nil, "expected Verifier to reject LOP_CONCAT b == c")
+
+		local badNups = makeMinimalProto({ Helpers.encodeABC(Opcodes.LOP_RETURN, 0, 1, 0) }, 2, 1e9)
+		badNups.upvalues = {}
+		local outD, errD = BytecodeDisassembler.disassemble(makeMinimalModule(badNups), Bytecode.DumpFlags.Locals)
+		sert.eq(outD, nil)
+		expect(errD ~= nil, "expected Disassembler to reject nups = 1e9")
+	end)
+
+	test("INV-10: SETTABLE* enforces maxTableSize and zero-size table/buffer.create charges maxMemoryBytes", function()
+		local gen = Gen.int(2, 8)
+		check("INV-10", gen, function(cap: number)
+			local okDyn, errDyn = Ouro.run(
+				string.format("local t = {} for i = 1, %d do t[i] = i end return #t", cap + 5),
+				{ resourceLimits = { maxTableSize = cap } }
+			)
+			assert(not okDyn and Ouro.VM.classifyError(errDyn) == "memory", "SETTABLE bypassed maxTableSize")
+
+			local okKs, errKs = Ouro.run(
+				"local t = {} t.a=1 t.b=2 t.c=3 t.d=4 t.e=5 t.f=6 t.g=7 t.h=8 t.i=9 t.j=10 return t.j",
+				{ resourceLimits = { maxTableSize = cap } }
+			)
+			assert(not okKs and Ouro.VM.classifyError(errKs) == "memory", "SETTABLEKS bypassed maxTableSize")
+
+			local okNum, errNum = Ouro.run(
+				"local t = {} t[1]=1 t[2]=2 t[3]=3 t[4]=4 t[5]=5 t[6]=6 t[7]=7 t[8]=8 t[9]=9 return #t",
+				{ resourceLimits = { maxTableSize = cap } }
+			)
+			assert(not okNum and Ouro.VM.classifyError(errNum) == "memory", "SETTABLEN bypassed maxTableSize")
+			return true
+		end, { trials = 7 })
+
+		local okT0, errT0 = Ouro.run("local a = {} for i = 1, 200 do a[i] = table.create(0) end return #a", {
+			resourceLimits = { maxMemoryBytes = 128 },
+		})
+		assert(not okT0 and Ouro.VM.classifyError(errT0) == "memory", "table.create(0) bypassed maxMemoryBytes")
+		local okB0, errB0 = Ouro.run("local a = {} for i = 1, 200 do a[i] = buffer.create(0) end return #a", {
+			resourceLimits = { maxMemoryBytes = 128 },
+		})
+		assert(not okB0 and Ouro.VM.classifyError(errB0) == "memory", "buffer.create(0) bypassed maxMemoryBytes")
+
+		-- Overwriting an existing key or deleting keys (nil) must NOT trigger maxTableSize or charge new-key memory
+		local okOverwrite, ovVal = Ouro.run(
+			[[
+			local t = { a = 1, b = 2 }
+			for i = 1, 100 do
+				t.a = i
+				t.c = nil
+			end
+			return t.a
+		]],
+			{ resourceLimits = { maxTableSize = 2, maxMemoryBytes = 512 } }
+		)
+		sert.eq(okOverwrite, true)
+		sert.eq(ovVal, 100)
+
+		-- Writing NaN or nil keys errors as a runtime key error, never as a spurious table-size/memory error
+		local okNan, errNan = Ouro.run("local t = {}; t[0/0] = 1", {
+			resourceLimits = { maxTableSize = 2, maxMemoryBytes = 512 },
+		})
+		sert.eq(okNan, false)
+		sert.eq(Ouro.VM.classifyError(errNan), "runtime")
+		local okNilK, errNilK = Ouro.run("local t = {}; t[nil] = 1", {
+			resourceLimits = { maxTableSize = 2, maxMemoryBytes = 512 },
+		})
+		sert.eq(okNilK, false)
+		sert.eq(Ouro.VM.classifyError(errNilK), "runtime")
+	end)
+
+	test(
+		"INV-11: Unguarded vs guarded parity on NAMECALL missing method and SETTABLEKS/SETGLOBAL error lines",
+		function()
+			local namecallSrc = [[
+			local n = 0
+			local t = setmetatable({}, {
+				__index = function()
+					n += 1
+					if n == 2 then return function() return "BAD" end end
+					return nil
+				end
+			})
+			local ok = pcall(function() return t:missing() end)
+			return ok, n
+		]]
+			local okF, nF = assert(Ouro.load(namecallSrc))()
+			local okG, nG = assert(Ouro.load(namecallSrc, { instructionLimit = 10_000 }))()
+			sert.eq(okF, false)
+			sert.eq(nF, 1)
+			sert.eq(okG, false)
+			sert.eq(nG, 1)
+
+			local ksFn = assert(Ouro.load("local t = table.freeze({})\nlocal a = 1\nt.x = 42\n", { name = "=ks" }))
+			local okKs, errKs = pcall(ksFn)
+			expect(not okKs and string.find(tostring(errKs), ":3:", 1, true) ~= nil, tostring(errKs))
+
+			local roEnv = VM.createEnvironment(nil, { readOnly = true })
+			local glFn = assert(Ouro.load("local a = 1\nlocal b = 2\ng = 9\n", { name = "=gl", env = roEnv }))
+			local okGl, errGl = pcall(glFn)
+			expect(not okGl and string.find(tostring(errGl), ":3:", 1, true) ~= nil, tostring(errGl))
+		end
+	)
+
+	test(
+		"INV-12: Sandbox resetBudgets/resetEnv/reset isolation, readOnly resetEnv, and ParseResult/disassemble errors",
+		function()
+			local sb = Ouro.sandbox({ preset = "strict", globals = { base = 10 }, instructionLimit = 600 })
+			local ok1, v1 = sb:run("g = 5; math.randomseed(7); return g + base, math.random(1, 100000)")
+			assert(ok1 and v1 == 15)
+			sb:resetBudgets()
+			sert.eq(sb:get("g"), 5)
+			sb:resetEnv()
+			sert.eq(sb:get("g"), nil)
+			sert.eq(sb:get("base"), 10)
+
+			local ro = Ouro.sandbox({ readOnly = true, globals = { k = 42 } })
+			ro:resetEnv()
+			local okRo, valRo = ro:run("return k")
+			assert(okRo and valRo == 42)
+
+			local pr = Ouro.parse("return 1")
+			sert.throws(function()
+				Ouro.load(pr, { mode = "binary" })
+			end, "ParseResult cannot be loaded in binary mode")
+			sert.throws(function()
+				Ouro.eval(123 :: any)
+			end, "bad argument #1")
+			sert.throws(function()
+				Ouro.eval("1 + 1", { mode = "binary" })
+			end, "mode = 'binary'")
+			sert.throws(function()
+				Ouro.Bytecode.disassemble(assert(Ouro.compile("return 1")), { unknownOpt = true } :: any)
+			end, "Unknown disassemble option")
+			sert.throws(function()
+				Ouro.load("return 1", { compile = { flags = { BogusCompilerFlag = true } } })
+			end, "Unknown compiler flag")
+		end
+	)
+
+	test(
+		"INV-13: Sandbox resetEnv preserves revocations and inheritHost/set globals; Sandbox:eval validates options",
+		function()
+			-- Revoked globals (including math and os) stay hidden across resetEnv()
+			local sb = Ouro.sandbox({ globals = { keep = 7 } })
+			sb:set("os", nil)
+			sb:set("math", nil)
+			sb:set("added", 99)
+			local okMut = sb:run("leaked = 123")
+			sert.eq(okMut, true)
+			sb:resetEnv()
+			sert.eq(sb:get("leaked"), nil)
+			sert.eq(sb:get("keep"), 7)
+			sert.eq(sb:get("added"), 99)
+			sert.eq(sb:get("os"), nil)
+			sert.eq(sb:get("math"), nil)
+			local okCheck, hasOs, hasMath, addedVal = sb:run("return os ~= nil, math ~= nil, added")
+			sert.eq(okCheck, true)
+			sert.eq(hasOs, false)
+			sert.eq(hasMath, false)
+			sert.eq(addedVal, 99)
+
+			-- Writable inheritHost=true sandbox keeps sb:set globals and host inheritance after resetEnv()
+			local sbHost = Ouro.sandbox({ inheritHost = true, readOnly = false, globals = { seed = 11 } })
+			sbHost:set("injected", 22)
+			local okH1 = sbHost:run("tempGlobal = 1")
+			sert.eq(okH1, true)
+			sbHost:resetEnv()
+			sert.eq(sbHost:get("tempGlobal"), nil)
+			sert.eq(sbHost:get("seed"), 11)
+			sert.eq(sbHost:get("injected"), 22)
+			local okH2, sVal, iVal, hasPrint = sbHost:run("return seed, injected, type(print)")
+			sert.eq(okH2, true)
+			sert.eq(sVal, 11)
+			sert.eq(iVal, 22)
+			sert.eq(hasPrint, "function")
+
+			-- Sandbox:eval validates mode & name before applying defaults
+			sert.throws(function()
+				sb:eval("1 + 1", { mode = "invalid" :: any })
+			end, "invalid load mode")
+			sert.throws(function()
+				sb:eval("1 + 1", { name = 123 :: any })
+			end, "invalid chunk name")
+		end
+	)
+
+	test(
+		"INV-14: ResourceLimits (_G/SETLIST/%g), classifyError precision, and non-finite compile string arrays",
+		function()
+			-- _G growth is bounded by maxTableSize
+			local okG, errG = Ouro.run("for i = 1, 50 do _G['k' .. i] = i end", {
+				resourceLimits = { maxTableSize = 8 },
+			})
+			sert.eq(okG, false)
+			sert.eq(Ouro.VM.classifyError(errG), "memory")
+
+			-- Mixed hash+array SETLIST literal is bounded by maxTableSize
+			local okSL, errSL = Ouro.run(
+				"local function f() return 1, 2, 3, 4 end; local t = { a=1, b=2, c=3, d=4, e=5, f=6, g=7, h=8, f() }; return t",
+				{ resourceLimits = { maxTableSize = 8 } }
+			)
+			sert.eq(okSL, false)
+			sert.eq(Ouro.VM.classifyError(errSL), "memory")
+
+			-- string.format %g/%G respects minimum field width against maxStringLength
+			local okFmt, errFmt = Ouro.run("return string.format('%100g', 1)", {
+				resourceLimits = { maxStringLength = 32 },
+			})
+			sert.eq(okFmt, false)
+			sert.eq(Ouro.VM.classifyError(errFmt), "memory")
+
+			-- classifyError does not misclassify guest errors containing 'cancelled', and classifies codec/verifier errors as 'compile'
+			local okCancel, errCancel = Ouro.run("error('order cancelled by user')")
+			sert.eq(okCancel, false)
+			sert.eq(Ouro.VM.classifyError(errCancel), "runtime")
+			sert.eq(Ouro.VM.classifyError("parse cancelled"), "cancelled")
+			local _, bcErr = Ouro.VM.loadBytecode("\xFF\x00\x00")
+			sert.eq(Ouro.VM.classifyError(bcErr), "compile")
+			local _, eofErr = Ouro.VM.loadBytecode("\x06\x03")
+			sert.eq(Ouro.VM.classifyError(eofErr), "compile")
+			local _, emptyErr = Ouro.VM.loadBytecode("")
+			sert.eq(Ouro.VM.classifyError(emptyErr), "compile")
+			local _, maxInsnErr = Ouro.compile("local a = 1; local b = 2; return a + b", { maxInstructions = 1 })
+			sert.eq(Ouro.VM.classifyError(maxInsnErr), "compile")
+			local validBc = assert(Ouro.compile("return 1"))
+			local _, trailErr = Ouro.VM.loadBytecode(validBc .. "\x00")
+			sert.eq(Ouro.VM.classifyError(trailErr), "compile")
+			sert.eq(Ouro.VM.classifyError("misaligned jump target"), "compile")
+			sert.eq(Ouro.VM.classifyError("https://example.com/a.luau:12: instruction limit exceeded"), "budget")
+			sert.eq(Ouro.VM.classifyError('[string "https://example.com"]:12: instruction limit exceeded'), "budget")
+			sert.eq(Ouro.VM.classifyError("http://host:8080: instruction limit exceeded"), "runtime")
+
+			-- Non-finite index in compile string arrays is rejected consistently in Ouro.load
+			sert.throws(function()
+				Ouro.load("return 1", { compile = { mutableGlobals = { [math.huge] = "x" } :: any } })
+			end, "mutableGlobals")
+		end
+	)
 end)
 
 if not sert._bundled then
