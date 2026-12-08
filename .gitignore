@@ -22,3 +22,4 @@ __pycache__/
 /release-notes.md
 node_modules/
 sourcemap.json
+/.plexerignore

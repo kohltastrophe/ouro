@@ -24,13 +24,14 @@ exclude = ["src/BytecodeDefs.luau", "src/Confusables.luau", "src/Grammar.luau", 
 
 [mutate.specs]
 "src/Arena.luau" = "@file=Lifecycle,Runtime,Types"
-"src/Ast.luau" = "@file=Runtime,Types,Lifecycle,Package"
-"src/Bytecode.luau" = "@file=BytecodeBuilder,Compiler,Package"
-"src/BytecodeBuilder.luau" = "@file=BytecodeBuilder,Compiler,VM"
-"src/BytecodeCodec.luau" = "@file=BytecodeBuilder,Compiler,VM,Package,Safety"
-"src/BytecodeDisassembler.luau" = "@file=BytecodeBuilder,Compiler"
+"src/Ast.luau" = "@file=Runtime,Types,Lifecycle,Package,BytecodeBuilder"
+"src/Bytecode.luau" = "@file=BytecodeBuilder,Compiler,Package,Properties"
+"src/BytecodeBuilder.luau" = "@file=BytecodeBuilder,Compiler,VM,Properties"
+"src/BytecodeCodec.luau" = "@file=BytecodeBuilder,Compiler,VM,Package,Safety,Properties"
+"src/BytecodeDisassembler.luau" = "@file=BytecodeBuilder,Compiler,Properties"
 "src/CallerError.luau" = "@file=Package"
-"src/Compiler.luau" = "@file=Compiler,VM,Package,Safety"
+"src/Compiler.luau" = "@file=Compiler,VM,Package,Safety,Properties"
+"src/CompilerBuiltinFolding.luau" = "@file=Compiler,VM,Properties"
 "src/CompilerBuiltins.luau" = "@file=Compiler,VM"
 "src/CompilerClass.luau" = "@file=Compiler"
 "src/CompilerExpr.luau" = "@file=Compiler,VM"
@@ -39,26 +40,28 @@ exclude = ["src/BytecodeDefs.luau", "src/Confusables.luau", "src/Grammar.luau", 
 "src/CompilerTypes.luau" = "@file=Compiler,VM"
 "src/Declarations.luau" = "@file=Runtime,Types"
 "src/Diagnostics.luau" = "@file=Lifecycle,Lexer"
-"src/VM/Dispatch.luau" = "@file=VM,Package,Safety"
-"src/VM/DispatchGuarded.luau" = "@file=VM,Package,Safety"
-"src/VM/Fastcalls.luau" = "@file=VM,Package,Safety"
+"src/VM/Dispatch.luau" = "@file=VM,Package,Safety,Properties"
+"src/VM/DispatchGuarded.luau" = "@file=VM,Package,Safety,Properties"
+"src/VM/Fastcalls.luau" = "@file=VM,Package,Safety,Properties"
 "src/VM/HostEnv.luau" = "@file=VM,Package"
-"src/VM/PatternMatch.luau" = "@file=VM,Safety"
-"src/VM/RuntimeEnv.luau" = "@file=VM,Package,Safety"
-"src/VM/Sandbox.luau" = "@file=VM,Package,Safety"
-"src/VM/Verifier.luau" = "@file=VM,Package,Safety"
+"src/VM/PatternMatch.luau" = "@file=VM,Safety,Properties"
+"src/VM/ResourceLimits.luau" = "@file=VM,Safety,Properties,Package"
+"src/VM/RuntimeEnv.luau" = "@file=VM,Package,Safety,Properties"
+"src/VM/Sandbox.luau" = "@file=VM,Package,Safety,Properties"
+"src/VM/Verifier.luau" = "@file=VM,Package,Safety,Properties"
 "src/Lexer.luau" = "@file=Lexer,Lifecycle,Safety"
 "src/Parser.luau" = "@file=Lifecycle,Runtime,Types,Package"
 "src/Profiles.luau" = "@file=Types,Lifecycle,Package"
 "src/RuntimeParser.luau" = "@file=Runtime,Lifecycle,Safety"
 "src/Schema.luau" = "@file=Lifecycle,Types,Runtime"
 "src/State.luau" = "@file=Runtime,Types,Lifecycle"
+"src/Suggest.luau" = "@file=VM,Package,Properties"
 "src/TypeParser.luau" = "@file=Types,Runtime,Safety"
 "src/VM/init.luau" = "@file=VM,Package,Safety"
 "src/init.luau" = "@file=Package"
 
 [lint]
-paths = ["src", "tests", "init.luau"]
+paths = ["src", "tests", "init.luau", "tools/proofs/invariants.luau"]
 project = "tests/studio/test.project.json"
 solvers = ["old", "new"]
 selene = false
@@ -78,7 +81,7 @@ solvers = ["old", "new"]
 
 [[lint.analyze]]
 name = "tests"
-paths = ["tests"]
+paths = ["tests", "tools/proofs/invariants.luau"]
 ignore = ["tests/studio/**", "tests/types/fail/**"]
 platform = "standard"
 defs = false

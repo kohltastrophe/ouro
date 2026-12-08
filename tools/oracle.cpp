@@ -15,8 +15,8 @@
 #include <vector>
 #include <cstring>
 #include <iomanip>
-LUAU_FASTFLAGVARIABLE(LuauExperimentalIfLocalAnalysis)
-LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis)
+LUAU_FASTFLAGVARIABLE(LuauExperimentalIfLocalAnalysis);
+LUAU_FASTFLAGVARIABLE(LuauExperimentalWhileLocalAnalysis);
 #include "AstJsonEncoder.cpp"
 #ifndef LUAU_UPSTREAM_REVISION
 #error "Build with the checksum-guarded CMake target"

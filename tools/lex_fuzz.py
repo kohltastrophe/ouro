@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Seeded malformed-token differential corpus; exact byte inputs, no skipped mismatches. MIT."""
-import argparse,json,pathlib,random,subprocess,sys,tempfile,time
+import argparse,json,pathlib,random,subprocess,sys,tempfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 
 def main():

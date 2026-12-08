@@ -62,12 +62,12 @@ def _ouro_version() -> str:
         pkg = data.get("package")
         if isinstance(pkg, dict) and isinstance(pkg.get("version"), str):
             return pkg["version"]
-    return "0.1.1"
+    return "0.1.2"
 
 
 def _download_file(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "ouro-bench/0.1.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"ouro-bench/{_ouro_version()}"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         data = resp.read()
     tmp = dest.with_suffix(dest.suffix + ".part")

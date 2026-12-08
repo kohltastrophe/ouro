@@ -83,6 +83,9 @@ jobs:
           luau --codegen tests/run.luau -a --compact
           luau tests/types/Api.luau
 
+      - name: Formal invariant proofs
+        run: python3 tools/proofs/run_proofs.py
+
       - name: Verify benchmarks
         if: "steps.changes.outputs.bench == 'true' && !startsWith(github.event.head_commit.message || github.event.pull_request.title, 'chore: release')"
         run: python3 docs/benchmarks/bench.py --fetch-deps "$RUNNER_TEMP/bench-deps" --verify
@@ -93,11 +96,8 @@ jobs:
       - name: Verify API doc comments & links
         run: python3 tools/audit_docs.py
 
-      - name: Check LuauDocs build
-        run: npx --yes luaudocs@0.5.0 build --emit-only --strict
-
-      - name: Check llms.txt
-        run: npx --yes luaudocs@0.5.0 llms --check
+      - name: Check docs and llms.txt
+        run: npx --yes luaudocs@0.6.2 check
 
       - name: sert coverage
         run: python3 tools/sert.py coverage --badge
