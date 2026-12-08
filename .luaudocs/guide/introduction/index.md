@@ -38,7 +38,7 @@ Each stage can be used independently. Precompiled bytecode never loads the parse
 | Use Case | Entrypoint | Default Safety / Speed |
 | :--- | :--- | :--- |
 | Run untrusted text once | [`Ouro.run`](/api/Ouro#run) | Safe by default (`"balanced"` preset), returns `(ok, ...)` |
-| Run multiple scripts under one policy | [`Ouro.sandbox`](/api/Ouro#sandbox) | Safe by default, reusable `:run` / `:load` / `:fork` / `:reset` |
+| Run multiple scripts under one policy | [`Ouro.sandbox`](/api/Ouro#sandbox-1) | Safe by default, reusable `:run` / `:load` / `:fork` / `:reset` |
 | Load trusted or custom-guarded chunks | [`Ouro.load`](/api/Ouro#load) | Isolated env, fast `@native` loop unless budgets/hooks set |
 | Run precompiled binary or IR | [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode) / [`loadProto`](/api/VM#loadproto) | Skips parser and compiler completely |
 | Compile source or AST to bytecode | [`Ouro.compile`](/api/Ouro#compile) / [`Ouro.compileResult`](/api/Ouro#compileresult-1) | O0–O2 compiler matching Luau `0.749` |
@@ -55,7 +55,7 @@ Every stage from lexing through VM execution runs in standard `--!strict` Luau o
 
 ### 2. Safe High-Level Defaults, Uncoupled Low-Level Primitives
 
-[`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox) apply explicit named presets (`"strict"`, `"balanced"`, `"trusted"` in [`Ouro.PRESETS`](/api/VM#presets)) so untrusted execution has budgets, allocation limits, and directive clamping without boilerplate. Low-level [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), and [`VM.loadProto`](/api/VM#loadproto) stay uncoupled and run on the unguarded `@native` dispatch loop unless you explicitly configure limits or hooks.
+[`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox-1) apply explicit named presets (`"strict"`, `"balanced"`, `"trusted"` in [`Ouro.PRESETS`](/api/VM#presets)) so untrusted execution has budgets, allocation limits, and directive clamping without boilerplate. Low-level [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), and [`VM.loadProto`](/api/VM#loadproto) stay uncoupled and run on the unguarded `@native` dispatch loop unless you explicitly configure limits or hooks.
 
 ### 3. Flat Arenas & Lossless Reconstruction
 

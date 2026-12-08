@@ -7,7 +7,7 @@ sidebar_position: 4
 
 # Benchmarks
 
-The [`Benchmarks` workflow](https://github.com/kohltastrophe/ouro/actions/workflows/benchmark.yml) runs sequentially on Ubuntu runners under headless `luau 0.749` across both `--codegen -O2` (matching Roblox native codegen) and `-O2` interpreter execution. Before timing any workload, [`docs/benchmarks/bench.py`](https://github.com/kohltastrophe/ouro/blob/main/docs/benchmarks/bench.py) runs `--verify` to confirm exact output parity against host Luau `loadstring`.
+The `benchmark` job in [`.github/workflows/ci.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/ci.yml) runs sequentially on Ubuntu runners under headless `luau 0.749` across both `--codegen -O2` (matching Roblox native codegen) and `-O2` interpreter execution. Before timing any workload, [`docs/benchmarks/bench.py`](https://github.com/kohltastrophe/ouro/blob/main/docs/benchmarks/bench.py) runs `--verify` to confirm exact output parity against host Luau `loadstring`.
 
 ## Results
 

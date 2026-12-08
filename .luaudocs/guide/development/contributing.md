@@ -36,7 +36,7 @@ tests/                   unit, differential, coverage, fuzz, and Roblox Studio/C
   studio/                Roblox engine specs and grammar profile validation
 docs/
   benchmarks/            reproducible comparative suite (`run.luau`, `bench.py`, `chart.py`)
-.luaudocs/               VitePress guides, landing page, custom CSS, and static logo
+.luaudocs/               VitePress guides, landing page, and static logo
 .github/                 workflows, image assets, and GitHub doc stubs
 tools/                   upstream sync, codegen (`generate.py`), C++ oracle build, and `sert.py`
 ```
@@ -45,15 +45,24 @@ Files marked as generated in headers (`src/Token.luau`, `src/Confusables.luau`, 
 
 ## Verification
 
-Run formatting, static type checks, unit tests, coverage (`>= 95%` required across `src/`), and tool tests:
+Run the full local verification pipeline (formatting, old+new solver analysis, tests, coverage `>= 95%`, codegen, formal invariant proofs, doc audits, and tool tests):
 
 ```sh
-stylua --check src tests init.luau docs/benchmarks/run.luau
+python3 tools/verify.py
+```
+
+Or run individual checks directly:
+
+```sh
 python3 tools/sert.py lint
 python3 tools/sert.py run --coverage --compact
 python3 tools/sert.py coverage
+python3 tools/sert.py audit
 luau --codegen tests/run.luau -a --compact
 luau tests/types/Api.luau
+python3 tools/proofs/run_proofs.py
+python3 tools/audit_docs.py
+python3 tools/verify_doc_snippets.py
 python3 -m unittest discover -s tools/tests -v
 ```
 
@@ -90,26 +99,24 @@ python3 docs/benchmarks/bench.py --finu /path/to/Fin/Finu/Source.luau --fiu /pat
 python3 docs/benchmarks/chart.py
 ```
 
-The [`Benchmarks` workflow](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/benchmark.yml) verifies parity with `--verify` on pull requests and pushes to `main`, then publishes `chart.svg`, `chart-small.svg`, `chart-interp.svg`, and `results.json` to the orphan `assets` branch. Generated `.json` and `.svg` outputs under `docs/benchmarks/` stay gitignored on `main`; inspect rendered SVGs for text clipping whenever editing `chart.py`. Local ad-hoc benchmarks and Roblox Studio scripts live in `benchmarks/` (gitignored).
+The `benchmark` job in [`.github/workflows/ci.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/ci.yml) verifies parity with `--verify` on code changes, and publishes `chart.svg`, `chart-small.svg`, `chart-interp.svg`, and `results.json` to the orphan `assets` branch on releases or manual `workflow_dispatch`. Generated `.json` and `.svg` outputs under `docs/benchmarks/` stay gitignored on `main`; inspect rendered SVGs for text clipping whenever editing `chart.py`. Local ad-hoc benchmarks and Roblox Studio scripts live in `benchmarks/` (gitignored).
 
 ## Documentation Site & `llms.txt`
 
 The documentation site in `.luaudocs/` is built with [LuauDocs](https://github.com/kohltastrophe/luaudocs) from `src/` doc comments and guides under `.luaudocs/guide/`:
 
 ```sh
-python3 tools/verify_doc_snippets.py                   # typecheck & execute all doc Luau snippets
-npx --yes luaudocs@latest build --emit-only --strict   # verify public API extraction and links
-npx --yes luaudocs@latest dev                          # preview locally with HMR
-npx --yes luaudocs@latest build                        # build static VitePress site
-npx --yes luaudocs@latest llms                         # regenerate root llms.txt
-npx --yes luaudocs@latest llms --check                 # verify committed llms.txt is current
+python3 tools/audit_docs.py                               # verify API doc comments & links
+python3 tools/verify_doc_snippets.py                      # typecheck & execute all doc Luau snippets
+npx --yes luaudocs@0.6.2 check                            # verify public API extraction & llms.txt freshness
+npx --yes luaudocs@0.6.2 llms                             # regenerate root llms.txt
 ```
 
-After changing any public API signature, doc comment, or guide page, run `npx --yes luaudocs@latest llms` (or `luaudocs build --emit-only --strict`) before committing. CI checks `llms.txt` freshness on pull requests and auto-updates it on pushes to `main`.
+After changing any public API signature, doc comment, or guide page, run `npx --yes luaudocs@0.6.2 llms`, `python3 tools/audit_docs.py`, and `python3 tools/verify_doc_snippets.py` before committing.
 
 ## Releasing
 
-[`.github/workflows/release.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/release.yml) uses `kohltastrophe/release` to maintain a release PR on `main` that bumps `wally.toml`, `src/init.luau`, and `.luaudocs/guide/introduction/getting-started.md` from Conventional Commits. Merging the release PR tags `v<version>`, verifies CI, builds `Ouro.rbxm` and `Ouro-<version>-package.zip` with `SHA256SUMS`, updates the runtime-only `dist` branch, and publishes to Wally.
+The `release` job in [`.github/workflows/ci.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/ci.yml) uses `kohltastrophe/release` to maintain a release PR on `main` that bumps `wally.toml`, `src/init.luau`, and `.luaudocs/guide/introduction/getting-started.md` from Conventional Commits. Merging the release PR tags `v<version>`, verifies CI, builds `Ouro.rbxm` and `Ouro-<version>-package.zip` with `SHA256SUMS`, updates the runtime-only `dist` branch, and publishes to Wally.
 
 To validate packaging locally without publishing:
 

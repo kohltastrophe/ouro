@@ -25,7 +25,7 @@ hero:
 
 ## Execute <span>in a sandbox</span>
 
-Run untrusted scripts safely in one call with [`Ouro.run`](/api/Ouro#run), or build a reusable policy with [`Ouro.sandbox`](/api/Ouro#sandbox). Built-in `"strict"`, `"balanced"`, and `"trusted"` presets configure library allowlists, instruction/call/time limits, memory and pattern caps, and compiler directive clamping explicitly. See [Sandboxed VM](/guide/pipeline/vm) and [Security & Sandbox](/guide/pipeline/security).
+Run untrusted scripts safely in one call with [`Ouro.run`](/api/Ouro#run), or build a reusable policy with [`Ouro.sandbox`](/api/Ouro#sandbox-1). Built-in `"strict"`, `"balanced"`, and `"trusted"` presets configure library allowlists, instruction/call/time limits, memory and pattern caps, and compiler directive clamping explicitly. See [Sandboxed VM](/guide/pipeline/vm) and [Security & Sandbox](/guide/pipeline/security).
 
 ```luau
 --!strict

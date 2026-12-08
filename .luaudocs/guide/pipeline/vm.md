@@ -9,7 +9,7 @@ sidebar_position: 3
 
 Ouro provides two execution surfaces over the same pure-Luau `v3`–`v14` register VM (experimental `v100` class bytecode is rejected cleanly):
 
-- **High-level sandboxes ([`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox)):** Safe by default, backed by explicit named presets (`"strict"`, `"balanced"`, `"trusted"`), reusable policies, `:fork()` per-script isolation, and `pcall`-style `(ok, ...resultsOrErr)` execution.
+- **High-level sandboxes ([`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox-1)):** Safe by default, backed by explicit named presets (`"strict"`, `"balanced"`, `"trusted"`), reusable policies, `:fork()` per-script isolation, and `pcall`-style `(ok, ...resultsOrErr)` execution.
 - **Low-level loaders ([`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), [`VM.loadProto`](/api/VM#loadproto)):** Uncoupled primitives that isolate environments (`inheritHost = false`) and run on the unguarded `@native` dispatch loop unless budgets or hooks are explicitly configured.
 
 ```text
@@ -25,7 +25,7 @@ Ouro.load / VM.loadBytecode / VM.loadProto ────▶ Verifier + Predecoder
 
 ## High-Level Execution (`Ouro.run` & `Ouro.sandbox`)
 
-Use [`Ouro.run`](/api/Ouro#run) for one-shot sandboxed execution, or [`Ouro.sandbox`](/api/Ouro#sandbox) to define a policy once and share it across scripts:
+Use [`Ouro.run`](/api/Ouro#run) for one-shot sandboxed execution, or [`Ouro.sandbox`](/api/Ouro#sandbox-1) to define a policy once and share it across scripts:
 
 ```luau
 --!strict
@@ -58,7 +58,7 @@ assert(okB and seenA == nil and rounded == 4)
 local bytecode = assert(policy:compile("local n = ...; return round(n * 1.5)"))
 local fn = assert(childA:load(bytecode, { mode = "binary" }))
 assert(fn(4) == 6)
-childA:reset()
+childA:resetBudgets()
 assert(fn(6) == 9)
 ```
 
@@ -82,13 +82,14 @@ Pass any individual field in `SandboxOptions` or `RunOptions` to override the pr
 | `sandbox.env` | Isolated global environment table owned by this sandbox. |
 | `sandbox.readOnly` | `true` when guest global writes and `sandbox:set` are blocked. |
 | `sandbox.allowDirectives` | `true` when `--!optimize`/`--!native`/`@native` escalation is permitted. |
-| `sandbox:run(chunk, ...args)` | Loads and executes `chunk` (source, binary `buffer`, or `ProtoModule`) with `...args`, returning `(ok, ...resultsOrErr)`. |
-| `sandbox:runWith(chunk, options?, ...args)` | Loads and executes `chunk` with per-call `SandboxLoadOptions` overrides (such as chunk `name`, `timeout`, or debug hooks), returning `(ok, ...resultsOrErr)`. |
+| `sandbox:run(chunk, options?, ...args)` | Loads and executes `chunk` (source, binary `buffer`, `ProtoModule`, or `ParseResult`) with optional per-call `SandboxLoadOptions` and `...args`, returning `(ok, ...resultsOrErr)`. |
 | `sandbox:eval(expression, options?, ...args)` | Evaluates a Luau expression string (`return <expression>`) inside `sandbox.env` with optional per-call `SandboxLoadOptions`, returning `(ok, ...resultsOrErr)`. |
-| `sandbox:load(chunk, options?)` | Loads `chunk` into a reusable callable closure `(fn?, err?)` with optional per-chunk overrides (`SandboxLoadOptions`). |
+| `sandbox:load(chunk, options?)` | Loads `chunk` (source, binary `buffer`, `ProtoModule`, or `ParseResult`) into a reusable callable closure `(fn?, err?)` with optional per-chunk overrides (`SandboxLoadOptions`). |
 | `sandbox:compile(source, options?)` | Compiles source or a `ParseResult` under the sandbox's compile policy (`allowDirectives`, `maxInstructions`), returning `(bytecode?, err?)`. |
 | `sandbox:fork(overrides?)` | Creates a child `Sandbox` inheriting this policy and globals, backed by a fresh writable overlay and independent `PCG32` `math.random` state. |
-| `sandbox:reset()` | Resets instruction, memory, and timeout budgets on closures loaded through this sandbox handle. |
+| `sandbox:resetBudgets()` | Resets instruction, memory, and timeout budgets on closures loaded through this sandbox handle without clearing `sandbox.env`. |
+| `sandbox:resetEnv()` | Clears mutable guest globals written to `sandbox.env` and reseeds its `PCG32` RNG state while preserving policy and `:set` globals. |
+| `sandbox:reset()` | Resets both execution budgets (`:resetBudgets()`) and mutable guest environment/RNG state (`:resetEnv()`). |
 | `sandbox:get(name)` / `sandbox:set(name, value)` | Reads or writes a top-level global in `sandbox.env` (`:set` throws if `readOnly = true`). |
 
 ## Low-Level Fast Loading (`Ouro.load`)

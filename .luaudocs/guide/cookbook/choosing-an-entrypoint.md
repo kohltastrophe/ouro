@@ -14,7 +14,7 @@ Pick the narrowest Ouro entrypoint that matches your trust boundary and performa
 | Need | Use | Notes |
 | :--- | :--- | :--- |
 | Run one untrusted script safely | [`Ouro.run`](/api/Ouro#run) | Defaults to `"balanced"` preset, `mode = "text"` for strings, returns `(ok, ...resultsOrErr)`. |
-| Run many scripts under a shared policy | [`Ouro.sandbox`](/api/Ouro#sandbox) | Define globals, libraries, and budgets once; call `:fork()` per user and `:reset()` between ticks. |
+| Run many scripts under a shared policy | [`Ouro.sandbox`](/api/Ouro#sandbox-1) | Define globals, libraries, and budgets once; call `:fork()` per user, `:resetBudgets()` between ticks, or `:reset()` to also clear guest globals and RNG. |
 | Maximum warm VM speed on trusted code | [`Ouro.load`](/api/Ouro#load) / [`VM.loadBytecode`](/api/VM#loadbytecode) | Runs on the unguarded `@native` dispatch loop with zero wrapper overhead; isolated env by default. |
 | Skip parser & compiler completely at runtime | [`VM.loadBytecode`](/api/VM#loadbytecode) / [`VM.loadProto`](/api/VM#loadproto) | Only loads `Ouro.VM`; works well for server-compiled scripts and plugin bytecode. |
 | Compile source or AST for storage or inspection | [`Ouro.compile`](/api/Ouro#compile) / [`Ouro.compileResult`](/api/Ouro#compileresult-1) | `compile` returns `(bytecode?, err?)`; `compileResult` returns structured diagnostics and `BytecodeBuilder`. |

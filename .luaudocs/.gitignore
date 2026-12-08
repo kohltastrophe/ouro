@@ -5,6 +5,7 @@
 /public/docmodel.json
 /public/llms.txt
 /public/llms-full.txt
+/public/_headers
 /package.json
 
 # Installed dependencies inside .luaudocs/

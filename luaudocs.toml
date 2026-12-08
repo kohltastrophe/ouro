@@ -1,6 +1,3 @@
-title = "Ouro"
-description = "Self-hosted Luau 0.749 parser, bytecode compiler, and sandboxed register VM in pure Luau."
-
 [source]
 entries = ["src"]
 exclude = [
@@ -39,18 +36,11 @@ exclude = [
 	"src/VM/Verifier.luau",
 ]
 
-[repo]
-url = "https://github.com/kohltastrophe/ouro"
-
 [site]
-siteTitle = "Ouro"
-logo = "/logo.svg"
-favicon = "/logo.svg"
+accent = { light = "#0077d4", dark = "#33b5ff" }
+heroGradient = { light = ["#0077d4", "#5071ea"], dark = ["#00a2ff", "#5071ea"] }
 ogImage = "/logo.png"
-
-[api]
-includePrivate = false
-linkRobloxTypes = true
+socialLinks = [{ icon = "discord", link = "https://discord.gg/kohl" }]
 
 [docs]
 url = "https://ouro.kohl.gg"

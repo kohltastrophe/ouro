@@ -16,7 +16,7 @@
 
 _Ouro is a self-hosted Luau 0.749 lexer, lossless parser, bytecode compiler, and sandboxed register VM written in pure `--!strict` Luau. It runs on Roblox and standalone Luau without FFI, `loadstring`, or native code-loading services._
 
-[![CI](https://img.shields.io/github/actions/workflow/status/kohltastrophe/ouro/ci.yml?label=CI&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/ci.yml) [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/kohltastrophe/ouro/badges/coverage.json&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/ci.yml) [![Benchmarks](https://img.shields.io/github/actions/workflow/status/kohltastrophe/ouro/benchmark.yml?label=Benchmarks&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/benchmark.yml) [![Upstream](https://img.shields.io/github/actions/workflow/status/kohltastrophe/ouro/upstream.yml?label=Upstream&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/upstream.yml) [![Luau 0.749](https://img.shields.io/badge/Luau-0.749-00A2FF?style=for-the-badge)](https://github.com/kohltastrophe/ouro/blob/main/UPSTREAM.json) [![License](https://img.shields.io/github/license/kohltastrophe/ouro?style=for-the-badge)](https://github.com/kohltastrophe/ouro/blob/main/LICENSE.md) [![GitHub Release](https://img.shields.io/github/v/release/kohltastrophe/ouro?style=for-the-badge)](https://github.com/kohltastrophe/ouro/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/kohltastrophe/ouro/ci.yml?label=CI&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/ci.yml) [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/kohltastrophe/ouro/badges/coverage.json&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/ci.yml) [![Upstream](https://img.shields.io/github/actions/workflow/status/kohltastrophe/ouro/upstream.yml?label=Upstream&style=for-the-badge)](https://github.com/kohltastrophe/ouro/actions/workflows/upstream.yml) [![Luau 0.749](https://img.shields.io/badge/Luau-0.749-00A2FF?style=for-the-badge)](https://github.com/kohltastrophe/ouro/blob/main/UPSTREAM.json) [![License](https://img.shields.io/github/license/kohltastrophe/ouro?style=for-the-badge)](https://github.com/kohltastrophe/ouro/blob/main/LICENSE.md) [![GitHub Release](https://img.shields.io/github/v/release/kohltastrophe/ouro?style=for-the-badge)](https://github.com/kohltastrophe/ouro/releases)
 
 ---
 
@@ -27,7 +27,7 @@ _Ouro is a self-hosted Luau 0.749 lexer, lossless parser, bytecode compiler, and
 
 <div align="left">
 
-Run untrusted Luau code safely in a few lines with [`Ouro.run`](https://ouro.kohl.gg/api/Ouro#run) or build a reusable policy with [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox). Both default to the `"balanced"` safety preset (isolated pure-Luau libraries, instruction/call/time budgets, string/table/pattern/memory limits, and clamped compiler directives) and return `pcall`-style `(ok, ...resultsOrErr)` tuples so guest errors never crash the host.
+Run untrusted Luau code safely in a few lines with [`Ouro.run`](https://ouro.kohl.gg/api/Ouro#run) or build a reusable policy with [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox-1). Both default to the `"balanced"` safety preset (isolated pure-Luau libraries, instruction/call/time budgets, string/table/pattern/memory limits, and clamped compiler directives) and return `pcall`-style `(ok, ...resultsOrErr)` tuples so guest errors never crash the host.
 
 ```luau
 --!strict
@@ -121,7 +121,7 @@ assert(#listing > 0)
 
 <div align="left">
 
-Ouro pairs dual `@native` fast and guarded VM dispatch loops with lazy submodule loading: root `require` loads types and a thin facade, deferring `Parser`, `Compiler`, `Bytecode`, and `VM` until accessed. The `Benchmarks` workflow verifies host parity across every workload before timing `--codegen -O2`, `-O2` interpreter execution, O2 compilation, and cold startup against `Finu`, `Fiu`, and `LuauCeption`. See [Benchmarks](https://ouro.kohl.gg/guide/benchmarks) for full charts and methodology.
+Ouro pairs dual `@native` fast and guarded VM dispatch loops with lazy submodule loading: root `require` loads types and a thin facade, deferring `Parser`, `Compiler`, `Bytecode`, and `VM` until accessed. The `benchmark` job in `.github/workflows/ci.yml` verifies host parity across every workload before timing `--codegen -O2`, `-O2` interpreter execution, O2 compilation, and cold startup against `Finu`, `Fiu`, and `LuauCeption`. See [Benchmarks](https://ouro.kohl.gg/guide/benchmarks) for full charts and methodology.
 
 </div>
 
@@ -144,7 +144,7 @@ Luau Source ──▶ Ouro.parse ──▶ ParseResult (Flat Arena)
 | Goal | Recommended API | Return Contract |
 | :--- | :--- | :--- |
 | Run untrusted text once with safe defaults | [`Ouro.run`](https://ouro.kohl.gg/api/Ouro#run) | `(ok, ...resultsOrErr)` |
-| Run many scripts under a shared policy & host APIs | [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox) (`:fork`, `:run`, `:load`, `:reset`) | `Sandbox` handle |
+| Run many scripts under a shared policy & host APIs | [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox-1) (`:fork`, `:run`, `:load`, `:reset`) | `Sandbox` handle |
 | Load source or bytecode on the fast unguarded loop | [`Ouro.load`](https://ouro.kohl.gg/api/Ouro#load) | `(fn?, err?)` |
 | Execute precompiled bytecode without loading the compiler | [`Ouro.VM.loadBytecode`](https://ouro.kohl.gg/api/VM#loadbytecode) / [`loadProto`](https://ouro.kohl.gg/api/VM#loadproto) | `(fn?, err?)` |
 | Compile source or `ParseResult` to binary bytecode | [`Ouro.compile`](https://ouro.kohl.gg/api/Ouro#compile) / [`Ouro.compileResult`](https://ouro.kohl.gg/api/Ouro#compileresult-1) | `(bytecode?, err?)` / `CompileResult` |
@@ -153,7 +153,7 @@ Luau Source ──▶ Ouro.parse ──▶ ParseResult (Flat Arena)
 
 ## Batteries Included
 
-- **Safe-by-default sandboxes & presets:** Choose `"strict"`, `"balanced"`, or `"trusted"` in [`Ouro.PRESETS`](https://ouro.kohl.gg/api/VM#presets), expose custom host globals, fork isolated per-script overlays with independent `PCG32` `math.random` state, and reset budgets between runs via [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox).
+- **Safe-by-default sandboxes & presets:** Choose `"strict"`, `"balanced"`, or `"trusted"` in [`Ouro.PRESETS`](https://ouro.kohl.gg/api/VM#presets), expose custom host globals, fork isolated per-script overlays with independent `PCG32` `math.random` state, and reset budgets between runs via [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox-1).
 - **Arena parser & lossless reconstruction:** Parse scripts, expressions, type packs, and `.d.luau` files, slice node text with `:text()`, render caret diagnostics with `:formatDiagnostics()`, preserve exact bytes with `lossless = true`, and traverse arenas via [`Ouro.parse`](https://ouro.kohl.gg/api/Ouro#parse) and [`Ouro.Ast`](https://ouro.kohl.gg/api/Ast).
 - **Grammar profiles & strict flags:** Switch between `upstream`, `studio`, and `experimental` presets or toggle individual syntax flags via [`Ouro.Profiles`](https://ouro.kohl.gg/api/Profiles).
 - **Full O0–O2 bytecode compiler:** Inline functions, fold builtins and constants, emit vector, native, and usercall fastcalls, enforce `maxInstructions` and `allowDirectives`, and verify or inspect bytecode (`v3`–`v14`, `v100` classes) through [`Ouro.Compiler`](https://ouro.kohl.gg/api/Compiler) and [`Ouro.Bytecode`](https://ouro.kohl.gg/api/Bytecode).

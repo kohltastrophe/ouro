@@ -29,7 +29,7 @@ Untrusted Source or Bytecode
 
 ## Hardened Sandbox Baseline
 
-Start with [`Ouro.sandbox`](/api/Ouro#sandbox) using `preset = "strict"` (or `preset = "balanced"` if guests need `buffer`, `coroutine`, and `os`). Call `:fork()` to create an isolated child environment per user or script.
+Start with [`Ouro.sandbox`](/api/Ouro#sandbox-1) using `preset = "strict"` (or `preset = "balanced"` if guests need `buffer`, `coroutine`, and `os`). Call `:fork()` to create an isolated child environment per user or script.
 
 ```luau
 --!strict
@@ -89,7 +89,7 @@ Low-level [`Ouro.load`](/api/Ouro#load) does not apply a preset automatically; p
 - **Cross-Sandbox Introspection Isolation:** Guest `getfenv`, `setfenv`, `debug.info`, and `debug.traceback` filter out host frames and closures belonging to other sandboxes or contexts (including level-`0` C-frame probes and both live and dead foreign coroutines). Guests cannot extract host functions, mutate another sandbox's environment, or read another sandbox's stack frames.
 - **Locked Metatables & String Method Blocking:** `getmetatable("")` returns `"The metatable is locked"` on both standalone Luau and Roblox. Writable and forked environments lock `__metatable = "locked"`, and `readOnly = true` freezes the table (or returns a locked proxy under `inheritHost = true`). When `"string"` is omitted from `libraries`, VM dispatch also blocks string indexing and method calls (`("abc"):upper()`, `("").find`).
 - **CPU, Recursion & Memory DoS Controls:** Combine `instructionLimit`, `timeout`, `callLimit`, and `resourceLimits`:
-  - Standard-library constructors and formatters (`string.rep`, `format`, `pack`, `char`, `upper`, `lower`, `reverse`, `sub`, `unpack`, `table.create`, `table.insert`, `table.concat`, `table.move`, `table.clone`, `rawset`, `buffer.create`, `utf8.char`, `os.date`, `newproxy`) pre-check output sizes and enforce `maxTableSize` and `maxMemoryBytes` (`maxTableSize` bounds `table.*` and `rawset` operations, while incremental hash-key growth via `t[k] = v` is bounded by `maxMemoryBytes` at `32` bytes per new key).
+  - Standard-library constructors, formatters, and VM table writes (`string.rep`, `format`, `pack`, `char`, `upper`, `lower`, `reverse`, `sub`, `unpack`, `table.create`, `table.insert`, `table.concat`, `table.move`, `table.clone`, `rawset`, `SETTABLE`, `SETTABLEKS`, `SETTABLEN`, `buffer.create`, `utf8.char`, `os.date`, `newproxy`) pre-check output sizes and enforce `maxTableSize` and `maxMemoryBytes` (`maxTableSize` bounds table constructors, `SETTABLE*` writes, `rawset`, and `table.*` operations, while new key allocations also charge `maxMemoryBytes` at `32` bytes per new key).
   - Pattern APIs (`string.find`, `match`, `gmatch`, `gsub`) run through a step-budgeted Luau `0.749` matcher (`maxPatternLength`, `maxPatternSteps`) with streaming replacement length checks to stop catastrophic backtracking (ReDoS) and exponential `gsub` bombs.
   - Same-context `pcall`, `xpcall`, and `coroutine.resume` cannot swallow `instructionLimit`, `timeout`, `interrupt`, or `maxMemoryBytes` aborts.
   - `allowDirectives = false` prevents guest source from smuggling `--!optimize 2`, `--!native`, or `@native` to bypass compiler budgets, while `CompileOptions.maxInstructions` caps total emitted bytecode words.
@@ -106,6 +106,6 @@ When exposing host functions in `globals` (especially in Roblox):
 
 ## Supported Versions & Reporting a Vulnerability
 
-Ouro tracks pinned official Luau releases (`0.749` for `v0.1.x`). Security fixes target the latest `0.1.x` release on `main` and the runtime-only `dist` branch.
+Ouro tracks pinned official Luau releases (currently `0.749`). Security fixes target the latest released minor series on `main` and the runtime-only `dist` branch.
 
 To report a sandbox escape, verifier bypass, or DoS vulnerability, open a private [GitHub Security Advisory](https://github.com/kohltastrophe/ouro/security/advisories/new) with a minimal reproducer, expected behavior, and observed impact instead of filing a public issue.

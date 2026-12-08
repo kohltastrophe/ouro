@@ -75,7 +75,7 @@ assert(scores.alice == 25 and scores.bob == 10 and #logs == 1)
 
 ## Reusing a Compiled Tick Handler Across Frames
 
-Compile and load a guest callback once, then call `sandbox:reset()` before each tick so the budget starts fresh every frame:
+Compile and load a guest callback once, then call `sandbox:resetBudgets()` before each tick so the budget starts fresh every frame while preserving guest globals (or `sandbox:reset()` to clear globals and RNG too):
 
 ```luau
 --!strict
@@ -97,7 +97,7 @@ local handler, loadErr = sb:load([[
 assert(handler ~= nil, loadErr)
 
 for _ = 1, 5 do
-	sb:reset()
+	sb:resetBudgets()
 	local ok, elapsed = pcall(handler, 0.016)
 	assert(ok and type(elapsed) == "number")
 end

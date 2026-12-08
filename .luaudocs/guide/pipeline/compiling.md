@@ -56,8 +56,7 @@ if result.status == "ok" and result.builder then
 	local ir = result.builder:toProtoModule()
 	assert(#dump > 0 and #ir.protos == 1)
 else
-	local wireMsg = Ouro.Bytecode.decodeError(result.bytecode)
-	print(result.error, wireMsg)
+	print(result.error, result:formatDiagnostics())
 end
 ```
 

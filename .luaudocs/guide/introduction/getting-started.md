@@ -98,7 +98,7 @@ assert(okA and valA == 42)
 assert(okB and seenA == nil and rounded == 4)
 ```
 
-Calling `policy:reset()` resets instruction, memory, and timeout budgets on closures loaded through that sandbox handle so you can reuse compiled functions across frames or rounds.
+Calling `policy:resetBudgets()` resets instruction, memory, and timeout budgets on closures loaded through that sandbox handle so you can reuse compiled functions across frames or rounds (while `policy:resetEnv()` clears guest globals and reseeds RNG, and `policy:reset()` resets both).
 
 ## Low-Level Fast Loading
 
@@ -142,7 +142,7 @@ Passing an existing `ParseResult` to [`Ouro.compile`](/api/Ouro#compile) skips r
 Every public entrypoint follows one consistent contract:
 
 - **Invalid caller arguments** (wrong types, unknown option keys, invalid preset names, out-of-range numbers): always throw immediately.
-- **High-level execution** (`Ouro.run`, `sandbox:run`): returns `(ok, ...resultsOrErr)` so guest syntax, compile, runtime, or budget failures never crash the host.
+- **High-level execution** (`Ouro.run`, `Ouro.eval`, `sandbox:run`, `sandbox:eval`): returns `(ok, ...resultsOrErr)` so guest syntax, compile, runtime, or budget failures never crash the host.
 - **Compiler, loader, and bytecode APIs** (`Ouro.compile`, `Ouro.Compiler.compileProto`, `Ouro.load`, `VM.loadBytecode`, `VM.loadProto`, `Bytecode.verify`, `serialize`, `deserialize`, `disassemble`): return `(value?, err?)` (or `(ok, err?)` for `verify`).
 - **Diagnostic operations** (`Ouro.parse`, `parseExpression`, `parseType`, `compileResult`): return structured result objects with `status` and `diagnostics`.
 

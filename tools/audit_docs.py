@@ -11,6 +11,7 @@ import tomllib
 
 BASE_URL = "https://ouro.kohl.gg"
 DOC_URL_RE = re.compile(r"https://ouro\.kohl\.gg(/[^\s\)\"\>]*)")
+MARKDOWN_API_LINK_RE = re.compile(r"\]\((?:https://ouro\.kohl\.gg)?(/api(?:/[^\s\)\"\>]*)?)\)")
 OPEN_DOC_LINK_RE = re.compile(r"\[Open Documentation\]\(https://ouro\.kohl\.gg/[^\s\)]+\)")
 TRIPLE_DASH_DIRECTIVE = re.compile(r"^---\s*@(ignore|private|within|class|param|return|deprecated|tag)\b")
 TRIPLE_DASH_LINE = re.compile(r"^---(?:\s|$)")
@@ -68,6 +69,48 @@ def _vitepress_slug(heading: str) -> str:
     return text
 
 
+def _extract_markdown_anchors(text: str) -> set[str]:
+    anchors: set[str] = set()
+    seen_counts: dict[str, int] = {}
+    in_fence = False
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^#{1,6}\s+(.+)$", line)
+        if not m:
+            continue
+        slug = _vitepress_slug(m.group(1).strip())
+        if not slug:
+            continue
+        if slug in seen_counts:
+            seen_counts[slug] += 1
+            anchors.add(f"{slug}-{seen_counts[slug]}")
+        else:
+            seen_counts[slug] = 0
+            anchors.add(slug)
+    return anchors
+
+
+def discover_markdown_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
+    files: list[pathlib.Path] = []
+    readme = repo_root / "README.md"
+    if readme.is_file():
+        files.append(readme)
+    docs_root = repo_root / ".luaudocs"
+    if docs_root.is_dir():
+        root_index = docs_root / "index.md"
+        if root_index.is_file():
+            files.append(root_index)
+        guide_root = docs_root / "guide"
+        if guide_root.is_dir():
+            files.extend(sorted(guide_root.rglob("*.md")))
+    return files
+
+
 def build_link_index(repo_root: pathlib.Path, excludes: set[str], require_dist: bool = False) -> tuple[bool, dict[str, set[str]]]:
     dist = repo_root / ".luaudocs" / ".vitepress" / "dist"
     if dist.is_dir():
@@ -90,19 +133,7 @@ def build_link_index(repo_root: pathlib.Path, excludes: set[str], require_dist: 
             rel = "/guide/" + md_path.relative_to(guide_root).as_posix()[: -len(".md")]
             if rel.endswith("/index"):
                 rel = rel[: -len("/index")]
-            anchors: set[str] = set()
-            seen_counts: dict[str, int] = {}
-            for m in re.finditer(r"^#{1,6}\s+(.+)$", md_path.read_text(encoding="utf-8"), re.M):
-                slug = _vitepress_slug(m.group(1).strip())
-                if not slug:
-                    continue
-                if slug in seen_counts:
-                    seen_counts[slug] += 1
-                    anchors.add(f"{slug}-{seen_counts[slug]}")
-                else:
-                    seen_counts[slug] = 0
-                    anchors.add(slug)
-            routes[rel] = anchors
+            routes[rel] = _extract_markdown_anchors(md_path.read_text(encoding="utf-8"))
 
     entries, _ = load_doc_config(repo_root)
     for entry in entries:
@@ -121,6 +152,15 @@ def build_link_index(repo_root: pathlib.Path, excludes: set[str], require_dist: 
             else:
                 mod = rel_sub.stem
             routes[f"/api/{mod}"] = set()
+
+    api_root = repo_root / ".luaudocs" / "api"
+    if api_root.is_dir():
+        for md_path in sorted(api_root.glob("*.md")):
+            anchors = _extract_markdown_anchors(md_path.read_text(encoding="utf-8"))
+            if md_path.stem == "index":
+                routes["/api"] = anchors
+            else:
+                routes[f"/api/{md_path.stem}"] = anchors
     return False, routes
 
 
@@ -284,9 +324,46 @@ def audit_file(
                 hits.append(f"{repo_rel}:{i + 1}: broken doc link route `{path_part}`")
             elif frag:
                 anchors = link_routes[route]
-                if (has_dist or route.startswith("/guide")) and frag not in anchors:
+                if (has_dist or route.startswith("/guide") or (route.startswith("/api") and anchors)) and frag not in anchors:
                     hits.append(f"{repo_rel}:{i + 1}: broken doc link anchor `{path_part}`")
 
+    return hits
+
+
+def audit_markdown_file(
+    path: pathlib.Path,
+    repo_root: pathlib.Path,
+    has_dist: bool,
+    link_routes: dict[str, set[str]],
+) -> list[str]:
+    text = path.read_text(encoding="utf-8")
+    try:
+        repo_rel = path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        repo_rel = path.as_posix()
+
+    hits: list[str] = []
+    in_fence = False
+    has_api_pages = has_dist or (repo_root / ".luaudocs" / "api").is_dir()
+    for i, line in enumerate(text.splitlines()):
+        stripped = line.lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for match in MARKDOWN_API_LINK_RE.finditer(line):
+            path_part = match.group(1)
+            route, _, frag = path_part.partition("#")
+            if route != "/" and route.endswith("/"):
+                route = route[:-1]
+            if route not in link_routes:
+                if has_api_pages:
+                    hits.append(f"{repo_rel}:{i + 1}: broken API doc link route `{path_part}`")
+            elif frag:
+                anchors = link_routes[route]
+                if (has_dist or anchors) and frag not in anchors:
+                    hits.append(f"{repo_rel}:{i + 1}: broken API doc link anchor `{path_part}`")
     return hits
 
 
@@ -296,6 +373,8 @@ def run_audit(repo_root: pathlib.Path, require_dist: bool = False) -> list[str]:
     hits: list[str] = []
     for path in discover_public_files(repo_root):
         hits.extend(audit_file(path, repo_root, has_dist, link_routes))
+    for md_path in discover_markdown_files(repo_root):
+        hits.extend(audit_markdown_file(md_path, repo_root, has_dist, link_routes))
     return hits
 
 
