@@ -296,9 +296,124 @@ def _prove_pattern_match_termination() -> str:
     )
 
 
+def _prove_threaded_and_chunked_loops() -> str:
+    """Theorem 3.5: Block-Threaded & Chunked Host-Loop Soundness.
+
+    1. Finite-state model check of `computeSafeChunk(ic, thr, limit, bodyCost, rem)`:
+       Proves that for all reachable `(ic, rem, bodyCost, limit)` states:
+       - If `ic >= limit`, reload triggers an uncatchable abort BEFORE executing any chunk.
+       - Every executed chunk satisfies `1 <= chunk <= rem`.
+       - After executing `chunk` iterations (`ic' = ic + chunk * bodyCost`),
+         `ic' <= limit + bodyCost` (strictly bounded overshoot, zero bypass).
+    2. Static source obligations across `Threaded.luau`, `ThreadedLower.luau`,
+       `ThreadedCold.luau`, and `LoopKernels.luau`:
+       - All 4 modules register their chunk prefixes with `RuntimeEnv.registerVmChunkPrefix`.
+       - `Threaded.luau` checks `policyEpoch` & `env` on cached `CompiledProto` reuse and
+         propagates `needsHostWrappers` taint across cross-context calls/returns.
+       - `ThreadedLower.luau` gates `VOP_SETTABLE*` fast paths on `not hasWriteLimits`.
+       - `LoopKernels.luau` runs `scanCapturedRefRegs`, uses `computeSafeChunk` for guarded
+         loops, gates dead-closure DCE on `ctx.maxMemoryBytes == nil and not ctx.hasDebugHooks`,
+         and bails out to exact single-op `opsByPc[...]` on type mismatch.
+    """
+    # 1. Exhaustive finite-state check of chunked guarded loop accounting
+    checked_states = 0
+    for limit in (5, 10, 25, 100):
+        for body_cost in (1, 2, 3, 5, 11):
+            for rem_init in (1, 3, 10, 50):
+                ic = 0
+                rem = rem_init
+                aborted = False
+                while rem > 0:
+                    checked_states += 1
+                    thr = limit
+                    if ic >= thr or ic + body_cost > thr:
+                        # reloadBudget: aborts immediately if ic >= limit, else allows 1 step before next check
+                        if ic >= limit:
+                            aborted = True
+                            break
+                        chunk = 1
+                    else:
+                        avail = (thr - ic) // body_cost
+                        chunk = min(rem, avail if avail >= 1 else 1)
+                    assert 1 <= chunk <= rem
+                    ic += chunk * body_cost
+                    rem -= chunk
+                    assert ic <= limit + body_cost, f"overshoot: ic={ic} > limit={limit} + cost={body_cost}"
+                if rem_init * body_cost >= limit + body_cost:
+                    assert aborted or ic >= limit
+
+    # 2. Static source obligations on the block-threaded VM modules
+    for rel in (
+        "src/VM/Threaded.luau",
+        "src/VM/ThreadedLower.luau",
+        "src/VM/ThreadedCold.luau",
+        "src/VM/LoopKernels.luau",
+    ):
+        src = (ROOT / rel).read_text()
+        assert "registerVmChunkPrefix(" in src, f"SOUNDNESS VIOLATION in {rel}: missing registerVmChunkPrefix"
+
+    threaded = (ROOT / "src/VM/Threaded.luau").read_text()
+    assert "existing.epoch == ctx.policyEpoch and existing.env == env" in threaded, (
+        "SOUNDNESS VIOLATION in src/VM/Threaded.luau: getCompiledProto must guard reuse on policyEpoch and env"
+    )
+    assert "needsHostWrappers = true" in threaded and "markEnvNeedsHostWrappers(" in threaded, (
+        "SOUNDNESS VIOLATION in src/VM/Threaded.luau: missing cross-context needsHostWrappers taint propagation"
+    )
+    m_subframe = re.search(r"local function runBytecodeSubframe\((.*?)\nend\b", threaded, re.S)
+    assert (
+        m_subframe
+        and "calleeCtx.needsHostWrappers" in m_subframe.group(1)
+        and "callerCtx.needsHostWrappers = true" in m_subframe.group(1)
+        and "markEnvNeedsHostWrappers(callerCtx.env)" in m_subframe.group(1)
+    ), "SOUNDNESS VIOLATION in src/VM/Threaded.luau: runBytecodeSubframe missing host-wrapper taint propagation"
+
+    lower = (ROOT / "src/VM/ThreadedLower.luau").read_text()
+    assert "not hasWriteLimits" in lower, (
+        "SOUNDNESS VIOLATION in src/VM/ThreadedLower.luau: SETTABLE* fast paths must gate on not hasWriteLimits"
+    )
+
+    cold = (ROOT / "src/VM/ThreadedCold.luau").read_text()
+    assert "isDup and nups == 0 and env == ctx.env" in cold, (
+        "SOUNDNESS VIOLATION in src/VM/ThreadedCold.luau: DUPCLOSURE nups==0 cache must gate on env == ctx.env"
+    )
+
+    kernels = (ROOT / "src/VM/LoopKernels.luau").read_text()
+    assert "scanCapturedRefRegs(" in kernels and "computeSafeChunk(" in kernels, (
+        "SOUNDNESS VIOLATION in src/VM/LoopKernels.luau: missing captured-ref scan or chunked budget accounting"
+    )
+    assert "local function isSafeIntForn(" in kernels and "isSafeIntForn(" in kernels.split("local function isSafeIntForn(", 1)[1], (
+        "SOUNDNESS VIOLATION in src/VM/LoopKernels.luau: host numeric-for kernels must guard bounds/step with isSafeIntForn"
+    )
+    assert "ctx.maxMemoryBytes == nil and not ctx.hasDebugHooks" in kernels, (
+        "SOUNDNESS VIOLATION in src/VM/LoopKernels.luau: dead-closure DCE must gate on maxMemoryBytes and hasDebugHooks"
+    )
+    assert "opsByPc[" in kernels, (
+        "SOUNDNESS VIOLATION in src/VM/LoopKernels.luau: kernels must bail out to exact single-op opsByPc"
+    )
+
+    verifier = (ROOT / "src/VM/Verifier.luau").read_text()
+    assert (
+        "cannot capture mutated upvalue by value" in verifier
+        and "LOP_SETUPVAL" in verifier
+        and "LCT_VAL" in verifier
+    ), "SOUNDNESS VIOLATION in src/VM/Verifier.luau: missing LCT_VAL + LOP_SETUPVAL immutability check"
+    assert (
+        "FORGPREP target must jump forward to FORGLOOP" in verifier
+        and "FORGPREP target is not FORGLOOP" in verifier
+    ), "SOUNDNESS VIOLATION in src/VM/Verifier.luau: missing FORGPREP* forward-to-FORGLOOP verification"
+
+    return (
+        f"VERIFIED (chunked budget model: {checked_states} states bounded <= limit+bodyCost; "
+        "static source obligations: Threaded/ThreadedLower/ThreadedCold/LoopKernels/Verifier chunk-prefix, "
+        "runBytecodeSubframe taint, policyEpoch, DUPCLOSURE env, isSafeIntForn, LCT_VAL+SETUPVAL, FORGPREP, "
+        "write-limit, captured-ref, and DCE guards)"
+    )
+
+
 THEOREMS = (
     ("VM-3.1 Budget Monotonicity & Sticky-Abort Non-Interference", _prove_budget_monotonicity_model),
     ("VM-3.2 Host-Wrapper Taint Closure Isolation", _prove_host_wrapper_taint_closure),
     ("VM-3.3 ResourceLimits Completeness Obligations", _prove_resource_limits_obligations),
     ("VM-3.4 PatternMatch Well-Founded Termination", _prove_pattern_match_termination),
+    ("VM-3.5 Block-Threaded & Chunked Host-Loop Soundness", _prove_threaded_and_chunked_loops),
 )

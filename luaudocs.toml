@@ -29,10 +29,14 @@ exclude = [
 	"src/VM/DispatchGuarded.luau",
 	"src/VM/Fastcalls.luau",
 	"src/VM/HostEnv.luau",
+	"src/VM/LoopKernels.luau",
 	"src/VM/PatternMatch.luau",
 	"src/VM/ResourceLimits.luau",
 	"src/VM/RuntimeEnv.luau",
 	"src/VM/Sandbox.luau",
+	"src/VM/Threaded.luau",
+	"src/VM/ThreadedCold.luau",
+	"src/VM/ThreadedLower.luau",
 	"src/VM/Verifier.luau",
 ]
 

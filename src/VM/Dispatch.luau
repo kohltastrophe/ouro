@@ -9,7 +9,6 @@ local Types = require("../Types")
 local Verifier = require("./Verifier")
 
 type Proto = Types.Proto
-type LoadOptions = Types.LoadOptions
 type Upval = RuntimeEnv.Upval
 type PredecodedProto = RuntimeEnv.PredecodedProto
 type SnapshotFrame = RuntimeEnv.SnapshotFrame
@@ -64,7 +63,7 @@ local typeofFn: (any) -> string = (typeof or type) :: any
 local closureMeta, findNearestLuaFrame = RuntimeEnv.closureMeta, RuntimeEnv.findNearestLuaFrame
 local wrapExtractedValue, chargeMemory, getBudgetAbortErr =
 	RuntimeEnv.wrapExtractedValue, RuntimeEnv.chargeMemory, RuntimeEnv.getBudgetAbortErr
-local hostError, hostPcall, hostXpcall = RuntimeEnv.hostError, RuntimeEnv.hostPcall, RuntimeEnv.hostXpcall
+local hostError, hostPcall = RuntimeEnv.hostError, RuntimeEnv.hostPcall
 local inext, execFastcallOp = Fastcalls.inext, Fastcalls.execFastcallOp
 local addActiveCall, lockedMetaMap, HOST_WRAPPERS, envContexts, cleanVmEnvs =
 	RuntimeEnv.addActiveCall,
@@ -87,6 +86,7 @@ local execArithSlow, execCompareSlow, execGuardedLookup, execGetTableSlow, execS
 	DispatchGuarded.execGetTableSlow,
 	DispatchGuarded.execSetTableSlow,
 	DispatchGuarded.tryInVmPcallError
+local resolveNamecall = DispatchGuarded.resolveNamecall
 
 local function throwMissingMethod(obj: any, methodName: any): never
 	error("attempt to call missing method '" .. tostring(methodName) .. "' of " .. typeofFn(obj), 0)
@@ -167,18 +167,22 @@ end
 local invokeClosure: (meta: ClosureMeta, ...any) -> ...any
 local unwindFrames: (tstate: ThreadState, targetDepth: number, co: thread?) -> ()
 
+local computeModuleUpvalMutability = RuntimeEnv.computeModuleUpvalMutability
+
 @native
 local function instantiateClosure(
 	ctx: ModuleContext,
 	proto: Proto,
 	upvals: { Upval },
-	env: { [any]: any }
+	env: { [any]: any },
+	upvalMutable: { boolean }?
 ): (...any) -> ...any
 	local meta: ClosureMeta = {
 		ctx = ctx,
 		proto = proto,
 		pdata = ctx.predecoded[proto.id + 1] or getPredecoded(ctx, proto),
 		upvals = upvals,
+		upvalMutable = upvalMutable,
 		env = env,
 		closure = nil,
 	}
@@ -202,6 +206,8 @@ local function spawnChildClosure(
 	local ctx, stack, upvals, pdata = meta.ctx, tstate.fStack[depth], meta.upvals, meta.pdata :: PredecodedProto
 	local argA, argB, childProto = pdata.argA, pdata.argB, ctx.protos[childFid + 1]
 	local nups = childProto.nups
+	local childMut: { boolean }? = if nups > 0 then computeModuleUpvalMutability(ctx)[childProto.id + 1] else nil
+	local srcMut = meta.upvalMutable
 	local cachedFn = if isDupClosure
 			and meta.env == ctx.env
 			and ctx.dupClosureCache
@@ -209,16 +215,37 @@ local function spawnChildClosure(
 		else nil
 	if cachedFn ~= nil then
 		local kclMeta = if nups > 0 then closureMeta[cachedFn] else nil
-		local ok = nups == 0 or (kclMeta ~= nil and kclMeta.env == meta.env)
+		local ok = nups == 0 or (kclMeta ~= nil and kclMeta.env == meta.env and kclMeta.upvalMutable == childMut)
 		if ok and kclMeta ~= nil then
-			local kclUpvals = kclMeta.upvals
+			local kclUpvals: { any } = kclMeta.upvals
 			for ui = 1, nups do
 				local capType, capReg, prevU = argA[pc + ui], argB[pc + ui], kclUpvals[ui]
+				local isMut = childMut == nil or childMut[ui]
 				if capType == LCT_VAL then
-					ok = prevU[4] == true and rawequal(prevU[3], if capReg == a then cachedFn else stack[capReg])
-				else
-					local uv = upvals[capReg]
-					ok = prevU == uv or (prevU[4] == true and uv[4] == true and rawequal(prevU[3], uv[3]))
+					if isMut then
+						ok = false
+					else
+						local curV = if capReg == a then cachedFn else stack[capReg]
+						ok = rawequal(prevU, curV)
+							and (
+								type(curV) ~= "number"
+								or curV ~= 0
+								or (1 / (prevU :: number)) == (1 / (curV :: number))
+							)
+					end
+				elseif capType == LCT_REF then
+					ok = false
+				else -- LCT_UPVAL
+					local uv: any = upvals[capReg]
+					local srcIsMut = srcMut == nil or srcMut[capReg]
+					if isMut and srcIsMut then
+						ok = prevU == uv
+					elseif not isMut and not srcIsMut then
+						ok = rawequal(prevU, uv)
+							and (type(uv) ~= "number" or uv ~= 0 or (1 / (prevU :: number)) == (1 / (uv :: number)))
+					else
+						ok = false
+					end
 				end
 				if not ok then
 					break
@@ -234,16 +261,33 @@ local function spawnChildClosure(
 		tstate.fPc[depth] = pc
 		chargeMemory(ctx, 64 + nups * 16)
 	end
-	local childUpvals: { Upval } = if nups == 0 then EMPTY_UPVALS else table.create(nups) :: { Upval }
-	local newFn = instantiateClosure(ctx, childProto, childUpvals, meta.env)
+	local childUpvals: { any } = if nups == 0 then EMPTY_UPVALS else table.create(nups)
+	local newFn = instantiateClosure(ctx, childProto, childUpvals :: { Upval }, meta.env, childMut)
 	stack[a] = newFn
 	for ui = 1, nups do
 		local capType, capReg = argA[pc + ui], argB[pc + ui]
+		local isMut = childMut == nil or childMut[ui]
 		if capType == LCT_VAL then
-			local u: Upval = { false, 3, stack[capReg], true }
-			u[1], childUpvals[ui] = u, u
-		else
-			childUpvals[ui] = if capType == LCT_REF then getOpenUpval(tstate, depth, capReg) else upvals[capReg]
+			if isMut then
+				local u: Upval = { false, 3, stack[capReg], true }
+				u[1], childUpvals[ui] = u, u
+			else
+				childUpvals[ui] = stack[capReg]
+			end
+		elseif capType == LCT_REF then
+			childUpvals[ui] = getOpenUpval(tstate, depth, capReg)
+		else -- LCT_UPVAL
+			local srcUv: any = upvals[capReg]
+			local srcIsMut = srcMut == nil or srcMut[capReg]
+			if isMut and not srcIsMut then
+				local u: Upval = { false, 3, srcUv, true }
+				u[1], childUpvals[ui] = u, u
+			elseif not isMut and srcIsMut then
+				local boxed = srcUv :: Upval
+				childUpvals[ui] = boxed[1][boxed[2]]
+			else
+				childUpvals[ui] = srcUv
+			end
 		end
 	end
 	if isDupClosure and meta.env == ctx.env then
@@ -294,11 +338,13 @@ local function wrapVal(ctx: ModuleContext, v: any, wr: { [unknown]: unknown }?, 
 	if t == "function" or t == "table" then
 		if markTable and t == "table" and not ctx.needsHostWrappers then
 			ctx.needsHostWrappers = true
+			ctx.policyEpoch += 1
 			markEnvNeedsHostWrappers(ctx.env)
 		end
 		return wrapExtractedValue(v, wr)
 	elseif markTable and t == "userdata" and not ctx.needsHostWrappers then
 		ctx.needsHostWrappers = true
+		ctx.policyEpoch += 1
 		markEnvNeedsHostWrappers(ctx.env)
 	end
 	return v
@@ -565,31 +611,6 @@ local function execConcat(
 end
 
 @native
-local function resolveNamecall(meta: ClosureMeta, obj: any, methodName: any): any
-	local ctx = meta.ctx
-	if ctx.blockStringMethods and type(obj) == "string" then
-		error("attempt to call missing method '" .. tostring(methodName) .. "' of string", 0)
-	elseif type(obj) == "userdata" then
-		local mt = RuntimeEnv.getInternalMetatable(obj)
-		local nc = if mt ~= nil then rawget(mt, "__namecall") else nil
-		if nc ~= nil then
-			return nc
-		end
-	end
-	local resolved: any = if obj == meta.env
-			and ctx.getGlobal ~= nil
-			and type(methodName) == "string"
-		then ctx.getGlobal(methodName, meta.env)
-		else obj[methodName]
-	if resolved == nil then
-		error("attempt to call missing method '" .. tostring(methodName) .. "' of " .. typeofFn(obj), 0)
-	elseif type(resolved) == "userdata" and typeofFn(resolved) == "Instance" then
-		return resolveShadowedInstanceMethod(obj, methodName, resolved)
-	end
-	return wrapExtractedValue(resolved, ctx.resourceLimitWrappers)
-end
-
-@native
 local function stepColdOpcode(tstate: ThreadState, depth: number, pc: number, op: number, a: number): number
 	local stack, meta = tstate.fStack[depth], tstate.fMeta[depth]
 	local ctx, pdata = meta.ctx, meta.pdata :: PredecodedProto
@@ -686,7 +707,7 @@ local function stepColdOpcode(tstate: ThreadState, depth: number, pc: number, op
 			then lhs / rhs
 			elseif op == VOP_IDIV or op == VOP_IDIVK then lhs // rhs
 			elseif op == VOP_POW then lhs ^ rhs
-			elseif rhs == 0.5 and type(lhs) == "number" then math.sqrt(lhs)
+			elseif rhs == 0.5 and type(lhs) == "number" then (if lhs == 0 then lhs else math.sqrt(lhs))
 			else lhs ^ rhs
 		return pc + 1
 	elseif op >= VOP_AND and op <= VOP_ORK then
@@ -940,6 +961,7 @@ local function pushCalleeFrame(
 	end
 	if calleeCtx ~= callerCtx and callerCtx.needsHostWrappers and not calleeCtx.needsHostWrappers then
 		calleeCtx.needsHostWrappers = true
+		calleeCtx.policyEpoch += 1
 		markEnvNeedsHostWrappers(calleeCtx.env)
 	end
 	return pushFrameWithArgs(tstate, meta, fn, callerStack, argStart, callArgs, false)
@@ -1454,7 +1476,8 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 						)
 					end
 					tstate.activeStackSlots += maxstack
-					local calleePdata = calleeMeta.pdata :: PredecodedProto
+					local calleePdata: PredecodedProto = calleeMeta.pdata or getPredecoded(calleeMeta.ctx, calleeProto)
+					calleeMeta.pdata = calleePdata
 					fPc[depth], fRetPc[depth], fCallA[depth], fCallNRes[depth] = pc, argD[pc], a, nresults
 					depth, tstate.depth = nd, nd
 					if nd > tstate.maxDirtyDepth then
@@ -1597,6 +1620,7 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 						if cm.ctx ~= ctx then
 							if ctx.needsHostWrappers and not cm.ctx.needsHostWrappers then
 								cm.ctx.needsHostWrappers = true
+								cm.ctx.policyEpoch += 1
 								markEnvNeedsHostWrappers(cm.ctx.env)
 							end
 							isGuarded, hasLimits, hasLineHook, ic, thr = switchCtx(ctx, cm.ctx, true, ic)
@@ -1884,8 +1908,14 @@ local function runLoop(tstate: ThreadState, entryDepth: number, resumed: boolean
 					end
 					pc += 1
 				elseif op == VOP_GETUPVAL then
-					local uv = upvals[argB[pc]]
-					stack[a] = uv[1][uv[2]]
+					local ub = argB[pc]
+					local mut = meta.upvalMutable
+					if mut ~= nil and not mut[ub] then
+						stack[a] = upvals[ub]
+					else
+						local uv = upvals[ub]
+						stack[a] = uv[1][uv[2]]
+					end
 					pc += 1
 				else -- VOP_SETUPVAL
 					local uv = upvals[argB[pc]]
@@ -2226,7 +2256,7 @@ function unwindFrames(tstate: ThreadState, targetDepth: number, co: thread?)
 	end
 end
 
-DispatchGuarded.init(resolveNamecall, unwindFrames, deliverPcallError)
+DispatchGuarded.init(unwindFrames, deliverPcallError)
 local function pushEntryFrame(tstate: ThreadState, meta: ClosureMeta, closure: (...any) -> ...any, ...: any): number
 	local nargs = select("#", ...)
 	return pushFrameWithArgs(tstate, meta, closure, if nargs > 0 then table.pack(...) else nil, 1, nargs, true)
@@ -2362,218 +2392,21 @@ invokeClosure = function(meta: ClosureMeta, ...: any): ...any
 	error(formatted, 0)
 end
 
-local function vmXpcall(fn: any, errHandler: any, ...: any): (boolean, ...any)
-	if type(errHandler) ~= "function" then
-		hostError(
-			if errHandler == nil and select("#", ...) == 0
-				then "missing argument #2 to 'xpcall' (function expected)"
-				else "invalid argument #2 to 'xpcall' (function expected, got " .. typeofFn(errHandler) .. ")",
-			2
-		)
-	end
-	errHandler = wrapExtractedValue(errHandler, nil)
-	local meta = if fn ~= nil then closureMeta[fn] else nil
-	local activeTs = if not meta then RuntimeEnv.getActiveThreadState(coroutine.running()) else nil
-	local activeTopIdx = if activeTs then findNearestLuaFrame(activeTs) else 0
-	if not meta then
-		if not activeTs or activeTopIdx < 1 then
-			return hostXpcall(fn, errHandler, ...)
-		end
-		local wr = activeTs.fMeta[activeTopIdx].ctx.resourceLimitWrappers
-		fn, errHandler = wrapExtractedValue(fn, wr), wrapExtractedValue(errHandler, wr)
-		meta = if fn ~= nil then closureMeta[fn] else nil
-	end
-	local tstate = activeTs or RuntimeEnv.getThreadState()
-	local entryDepth = tstate.depth
-	local callerCtx = if entryDepth >= 1
-			and not tstate.fIsCFrame[entryDepth]
-			and tstate.fMeta[entryDepth] ~= nil
-		then tstate.fMeta[entryDepth].ctx
-		else nil
-	local ctx = if meta ~= nil then meta.ctx else tstate.fMeta[activeTopIdx].ctx
-	local checkCtx = callerCtx or ctx
-	errHandler = wrapExtractedValue(
-		errHandler,
-		ctx.resourceLimitWrappers or (if callerCtx then callerCtx.resourceLimitWrappers else nil)
-	)
-	local headroom = if ctx.effectiveCallLimit < math.huge
-		then math.max(16, math.floor(ctx.effectiveCallLimit / 8))
-		else 16
-	local function callHandler(formatted: any): (any, unknown)
-		local prevH = tstate.callLimitHeadroom
-		if headroom > prevH then
-			tstate.callLimitHeadroom = headroom
-		end
-		local hOk, hRes = pcall(errHandler, formatted)
-		tstate.callLimitHeadroom = prevH
-		if not hOk then
-			local ab = getBudgetAbortErr(checkCtx)
-			return if ab ~= nil then ab else "error in error handling", ab
-		end
-		return hRes, nil
-	end
-
-	if meta ~= nil then
-		local preAbort = getBudgetAbortErr(ctx)
-		if preAbort ~= nil then
-			error(preAbort, 0)
-		end
-		local earlyErr: unknown = if checkCallLimit(tstate, ctx, entryDepth + 1, true)
-			then stackOverflowMsg(ctx)
-			else nil
-		if earlyErr == nil then
-			local pushOk, pushErr = pcall(pushEntryFrame, tstate, meta, fn, ...)
-			if not pushOk then
-				unwindFrames(tstate, entryDepth)
-				local pAbort = getBudgetAbortErr(ctx) or getBudgetAbortErr(checkCtx)
-				if pAbort ~= nil then
-					error(pAbort, 0)
-				end
-				earlyErr = pushErr
-			end
-		end
-		if earlyErr ~= nil then
-			local topIdx = findNearestLuaFrame(tstate, entryDepth)
-			local hRes, hAbort = callHandler(
-				if topIdx >= 1
-					then formatVmError(tstate, topIdx, earlyErr, false)
-					else string.format("%s:%d: %s", ctx.shortSrc, meta.proto.linedefined or 0, tostring(earlyErr))
-			)
-			clearErrorState()
-			if hAbort ~= nil then
-				error(hAbort, 0)
-			end
-			return false, hRes
-		end
-	end
-
-	local prevCap, prevSnap, prevIns =
-		tstate.xpcallCaptureDepth, tstate.xpcallSnapshot, tstate.xpcallSnapshotInsertDepth
-	tstate.xpcallSnapshot, tstate.xpcallSnapshotInsertDepth, tstate.xpcallCaptureDepth = nil, 0, prevCap + 1
-	local abortedErr: unknown = nil
-	local function wrappedHandler(rawErr: any)
-		local ctxAbort = getBudgetAbortErr(ctx)
-		if
-			ctxAbort ~= nil
-			and (meta == nil or callerCtx == nil or callerCtx == ctx or getBudgetAbortErr(callerCtx) ~= nil)
-		then
-			abortedErr = ctxAbort
-			return ctxAbort
-		end
-		local activeTop = findNearestLuaFrame(tstate)
-		local hRes, hAbort =
-			callHandler(if activeTop >= 1 then formatVmError(tstate, activeTop, rawErr, false) else rawErr)
-		abortedErr = hAbort or abortedErr
-		return hRes
-	end
-	local results: { [number]: any, n: number }
-	if meta ~= nil then
-		results = table.pack(xpcall(function(): ...unknown
-			local ok, r1, r2, overrideErr = runLoopRecovering(tstate, entryDepth)
-			if ok then
-				return unpackEntryResults(tstate, r1, r2)
-			end
-			error(if overrideErr ~= nil then overrideErr else r1, 0)
-		end, wrappedHandler))
-	else
-		local innerCd = if type(fn) == "function" then pushCFrame(tstate, fn, nil) else 0
-		results = table.pack(hostXpcall(fn, wrappedHandler, ...))
-		if innerCd > 0 then
-			popCFrame(tstate, entryDepth, innerCd)
-		end
-	end
-	tstate.xpcallCaptureDepth, tstate.xpcallSnapshot, tstate.xpcallSnapshotInsertDepth = prevCap, prevSnap, prevIns
-	clearErrorState()
-	if abortedErr ~= nil or not results[1] then
-		if meta ~= nil then
-			unwindFrames(tstate, entryDepth)
-		end
-		if abortedErr ~= nil then
-			error(abortedErr, 0)
-		end
-		return false, results[2]
-	end
-	return true, table.unpack(results, 2, results.n)
-end
-
-RuntimeEnv.registerXpcall(vmXpcall)
-RuntimeEnv.registerUnwindFrames(unwindFrames)
-
-local RL_KEYS =
-	string.split("maxStringLength maxTableSize maxBufferSize maxPatternLength maxPatternSteps maxMemoryBytes", " ")
-local CLONE_OPTS =
-	"instructionLimit:insnLimit callLimit:callLimit timeout:timeout interruptInterval:interruptInterval interrupt:interrupt getGlobal:getGlobal setGlobal:setGlobal safeEnv:safeEnvOpt onCall:onCall onReturn:onReturn onLine:onLine onBreak:onBreak"
-
-local function cloneFunction(
-	fn: (...any) -> ...any,
-	newEnv: { [any]: any }?,
-	loadOpts: LoadOptions?
-): ((...any) -> ...any)?
-	if newEnv ~= nil and type(newEnv) ~= "table" then
-		RuntimeEnv.argError("cloneFunction newEnv must be a table", 2)
-	elseif loadOpts ~= nil then
-		if type(loadOpts) ~= "table" then
-			RuntimeEnv.argError("cloneFunction loadOptions must be a table", 2)
-		end
-		RuntimeEnv.validateLoadOptions(loadOpts, 3)
-	end
-	local meta = if type(fn) == "function" then closureMeta[fn] else nil
-	if not meta then
-		return nil
-	end
-	local origCtx, upvals = meta.ctx, if #meta.upvals == 0 then EMPTY_UPVALS else table.clone(meta.upvals)
-	if
-		newEnv == nil
-		and loadOpts == nil
-		and not origCtx.isGuarded
-		and origCtx.getGlobal == nil
-		and origCtx.setGlobal == nil
-	then
-		return instantiateClosure(origCtx, meta.proto, upvals, meta.env)
-	end
-	local optEnv = if loadOpts ~= nil then loadOpts.env else nil
-	if optEnv ~= nil and type(optEnv) ~= "table" then
-		RuntimeEnv.argError("invalid env table", 2)
-	end
-	local env, mergedRl: any =
-		if newEnv ~= nil then newEnv else (optEnv or meta.env), if loadOpts ~= nil then loadOpts.resourceLimits else nil
-	if mergedRl == nil then
-		local origRl: any, envRl: any = origCtx.resourceLimits, RuntimeEnv.envResourceLimits[env]
-		if envRl == nil or origRl == nil or origRl == envRl then
-			mergedRl = envRl or origRl
-		else
-			local m: { [string]: number? } = {}
-			for _, k in RL_KEYS do
-				local a, b = origRl[k], envRl[k]
-				m[k] = if a ~= nil and b ~= nil then math.min(a, b) else (a or b)
-			end
-			mergedRl = table.freeze(m)
-		end
-	end
-	local resolvedOpts: { [string]: any } = { resourceLimits = mergedRl }
-	for optK, ctxK in string.gmatch(CLONE_OPTS, "(%w+):(%w+)") do
-		local ov = if loadOpts ~= nil then (loadOpts :: any)[optK] else nil
-		resolvedOpts[optK] = if ov ~= nil then ov else (origCtx :: any)[ctxK]
-	end
-	local typedOpts = resolvedOpts :: LoadOptions
-	local newCtx = RuntimeEnv.createModuleContext(
-		origCtx.protos,
-		origCtx.templates,
-		if loadOpts ~= nil and loadOpts.name ~= nil then RuntimeEnv.formatChunkSrc(loadOpts.name) else origCtx.shortSrc,
-		env,
-		RuntimeEnv.computeSafeRootsMask(env, typedOpts),
-		(newEnv ~= nil or optEnv ~= nil) or origCtx.needsHostWrappers or (typedOpts.getGlobal ~= nil),
-		typedOpts
-	)
-	local protoIdx = meta.proto.id + 1
-	local tmpl = newCtx.templates[protoIdx] or Verifier.predecodeProtoTemplate(meta.proto)
-	newCtx.templates[protoIdx], newCtx.predecoded[protoIdx] =
-		tmpl, Verifier.instantiatePredecoded(tmpl, meta.proto, env, newCtx.safeRootsMask)
-	return instantiateClosure(newCtx, meta.proto, upvals, env)
-end
-
 return table.freeze({
 	EMPTY_UPVALS = EMPTY_UPVALS,
 	instantiateClosure = instantiateClosure,
-	cloneFunction = cloneFunction,
+	stepColdOpcode = stepColdOpcode,
+	execCall = execCall,
+	execForGLoopSlow = execForGLoopSlow,
+	execForGPrep = execForGPrep,
+	execConcat = execConcat,
+	resolveNamecall = resolveNamecall,
+	getPredecoded = getPredecoded,
+	runLoop = runLoop,
+	runLoopRecovering = runLoopRecovering,
+	unwindFrames = unwindFrames,
+	deliverPcallError = deliverPcallError,
+	tryPushBinaryMm = tryPushBinaryMm,
+	pushCFrame = pushCFrame,
+	popCFrame = popCFrame,
 })

@@ -499,6 +499,485 @@ checkTheorem("LIVE-17 isSafeFornLoop rejects pre-loop CAPTURE LCT_REF and non-in
 	)
 end)
 
+checkTheorem("LIVE-18 Chunked host loops enforce instructionLimit across all loop kernel tiers", function()
+	local loops = {
+		{ "arith", "local s = 0 for i = 1, 100000 do s += (i * 3 - 1) % 97 end return s" },
+		{ "globals", "g = 0 for i = 1, 100000 do g = g + i end return g" },
+		{
+			"table_dict",
+			"local t = { a = 1, b = 2, c = 3, d = 4 } local s = 0 for i = 1, 50000 do t.a = (t.b + i) % 1000 t.b = (t.c + t.a) % 1000 t.c = (t.d + t.b) % 1000 t.d = (t.a + t.c) % 1000 s += t.d end return s",
+		},
+		{
+			"forin_ipairs",
+			"local t = {} for i = 1, 200 do t[i] = i end local s = 0 for _ = 1, 500 do for i, v in ipairs(t) do s += i + v end end return s",
+		},
+		{
+			"while_scan",
+			"local a = {} for i = 1, 2000 do a[i] = i end local i = 1 while a[i] < 1999 do i += 1 end return i",
+		},
+	}
+	for _, entry in loops do
+		local ok, err = Ouro.run(entry[2], { instructionLimit = 250, resourceLimits = false })
+		assert(not ok, entry[1] .. " chunked host loop bypassed instructionLimit")
+		assert(
+			string.find(tostring(err), "instruction limit", 1, true) ~= nil,
+			entry[1] .. " expected instruction limit error, got: " .. tostring(err)
+		)
+	end
+end)
+
+checkTheorem("LIVE-19 Mid-loop OSR bailout preserves exact arithmetic result and error line", function()
+	-- Inject a metatable element mid-table in ipairs loop so host kernel must bail out cleanly to single-op OSR.
+	local okVal, res = Ouro.run([[
+		local mt = { __add = function(a, b) return (type(a) == "table" and a.v or a) + (type(b) == "table" and b.v or b) end }
+		local t = { 10, 20, setmetatable({ v = 30 }, mt), 40 }
+		local s = 0
+		for i, v in ipairs(t) do
+			s += i + v
+		end
+		return s
+	]])
+	assert(okVal and res == 110, "mid-loop ipairs OSR bailout returned wrong result: " .. tostring(res))
+
+	-- Inject a bad type mid-loop and verify exact line number on OSR bailout error.
+	local src = "local t = { 1, 2, 'bad', 4 }\nlocal s = 0\nfor i, v in ipairs(t) do\n\ts += i + v\nend\nreturn s"
+	local okErr, err = Ouro.run(src, { name = "=osr_line" })
+	assert(not okErr, "expected type error on mid-loop OSR bailout")
+	assert(
+		string.find(tostring(err), "osr_line:4:", 1, true) ~= nil,
+		"expected OSR bailout error on line 4, got: " .. tostring(err)
+	)
+end)
+
+checkTheorem("LIVE-20 policyEpoch deoptimizes compiled threaded protos on safeenv/setfenv mutation", function()
+	local ok1, res1 = Ouro.run([[
+		local function f(n)
+			local s = 0
+			for i = 1, n do s += math.abs(-i) end
+			return s
+		end
+		local a = f(10)
+		math = { abs = function(x) return x * 10 end }
+		local b = f(3)
+		return a, b
+	]])
+	assert(ok1 and res1 == 55, "policyEpoch deopt failed on first return: " .. tostring(res1))
+	local ok2, a2, b2 = Ouro.run([[
+		local function f(n)
+			local s = 0
+			for i = 1, n do s += math.abs(-i) end
+			return s
+		end
+		local a = f(10)
+		math = { abs = function(x) return x * 10 end }
+		local b = f(3)
+		return a, b
+	]])
+	assert(ok2 and a2 == 55 and b2 == -60, "policyEpoch deopt mismatch: " .. tostring(a2) .. ", " .. tostring(b2))
+end)
+
+checkTheorem("LIVE-21 coroutine.yield across threaded frames, metamethods, and threaded-to-bytecode hooks", function()
+	local bc = assert(Ouro.compile(
+		[[
+		local mt = {
+			__add = function(a, b)
+				coroutine.yield(a.v + b.v)
+				return setmetatable({ v = a.v + b.v }, getmetatable(a))
+			end,
+		}
+		local co = coroutine.create(function()
+			local x = setmetatable({ v = 10 }, mt)
+			local y = setmetatable({ v = 32 }, mt)
+			return (x + y).v
+		end)
+		local ok1, yv = coroutine.resume(co)
+		local ok2, fv = coroutine.resume(co)
+		return ok1 and ok2 and yv == 42 and fv == 42
+	]],
+		{ optimizationLevel = 2 }
+	))
+	local fn = assert(VM.loadBytecode(bc))
+	assert(fn() == true, "coroutine.yield across threaded __add metamethod failed")
+
+	-- Mixed threaded caller -> bytecode-hooked callee (onLine)
+	local linesHit = 0
+	local hookedBc = assert(Ouro.compile("return function(x) local y = x + 1 return y * 2 end"))
+	local hookedFn = assert(VM.loadBytecode(hookedBc, {
+		onLine = function()
+			linesHit += 1
+		end,
+	}))()
+	local callerBc = assert(Ouro.compile("return function(cb) local s = 0 for i = 1, 5 do s += cb(i) end return s end"))
+	local callerFn = assert(VM.loadBytecode(callerBc))()
+	local mixedRes = callerFn(hookedFn)
+	assert(mixedRes == 40 and linesHit >= 5, "mixed threaded->bytecode call chain failed: " .. tostring(mixedRes))
+end)
+
+checkTheorem("LIVE-22 Dead-closure DCE respects maxMemoryBytes and live upvalue captures", function()
+	local okMem, errMem = Ouro.run(
+		[[
+		local total = 0
+		for i = 1, 5000 do
+			local x = i
+			local function add(y) x += y return x end
+			total += add(2) + add(3)
+		end
+		return total
+	]],
+		{ resourceLimits = { maxMemoryBytes = 1024 } }
+	)
+	assert(not okMem, "dead-closure DCE bypassed maxMemoryBytes: " .. tostring(errMem))
+	assert(
+		string.find(tostring(errMem), "memory limit", 1, true) ~= nil,
+		"expected memory limit error, got: " .. tostring(errMem)
+	)
+end)
+
+checkTheorem("LIVE-23 Cross-mode upvalue boxing isolates bytecode and threaded frames without box leak", function()
+	local factoryBc = assert(Ouro.compile("return function(x) return function() return x end end", {
+		optimizationLevel = 2,
+	}))
+	local threadedFactory = assert(VM.loadBytecode(factoryBc))()
+
+	local lineHits = 0
+	local bcCallerBc = assert(Ouro.compile("return function(f, x) return f(x) end", { optimizationLevel = 2 }))
+	local bcCaller = assert(VM.loadBytecode(bcCallerBc, {
+		onLine = function()
+			lineHits += 1
+		end,
+	}))()
+	local thCallerBc = assert(Ouro.compile("return function(cb) return cb() end", { optimizationLevel = 2 }))
+	local thCaller = assert(VM.loadBytecode(thCallerBc))()
+
+	local inner = bcCaller(threadedFactory, 42)
+	local val = thCaller(inner)
+	assert(lineHits > 0 and type(val) == "number" and val == 42, "upval box leaked: " .. tostring(val))
+
+	-- Threaded-created closure with immutable upval cloned into Dispatch spawns LCT_UPVAL + DUPCLOSURE
+	local outerBc = assert(Ouro.compile(
+		[[
+		local function mk(x)
+			return function()
+				local function byUpval() return x end
+				local function dupZero() return 10 end
+				return byUpval() + dupZero()
+			end
+		end
+		return mk(32)
+	]],
+		{ optimizationLevel = 2 }
+	))
+	local thOuter = assert(VM.loadBytecode(outerBc))()
+	local dispOuter = assert(VM.cloneFunction(thOuter, nil, {
+		onLine = function() end,
+	}))
+	assert(dispOuter() == 42, "Dispatch LCT_UPVAL/DUPCLOSURE on unboxed upval failed")
+end)
+
+checkTheorem("LIVE-24 runBytecodeSubframe propagates host-wrapper taint to clean threaded callers", function()
+	local rawHostRawset = rawset
+	local calleeBc = assert(Ouro.compile("return function() return box end", { optimizationLevel = 2 }))
+	local callee = assert(VM.loadBytecode(calleeBc, {
+		env = { box = { raw = rawHostRawset } },
+		onLine = function() end,
+		resourceLimits = false,
+	}))()
+
+	local callerBc = assert(Ouro.compile(
+		[[
+		return function(getBox)
+			local t = getBox()
+			local rs = t.raw
+			local dst = {}
+			for i = 1, 10 do
+				rs(dst, i, i)
+			end
+			return rs
+		end
+	]],
+		{ optimizationLevel = 2 }
+	))
+	local caller = assert(VM.loadBytecode(callerBc, { resourceLimits = { maxTableSize = 3 } }))()
+	local ok, err = (pcall :: any)(caller, callee)
+	assert(not ok, "clean threaded caller bypassed maxTableSize via leaked rawset")
+	assert(
+		string.find(tostring(err), "table size limit exceeded", 1, true) ~= nil,
+		"expected table size limit exceeded, got: " .. tostring(err)
+	)
+end)
+
+checkTheorem("LIVE-25 Verifier rejects LCT_VAL+SETUPVAL (direct/transitive) and malformed FORGPREP*", function()
+	local Verifier = require("../../src/VM/Verifier")
+	local Captures = BytecodeDefs.Captures
+
+	-- Direct LCT_VAL + LOP_SETUPVAL
+	local directMod: any = {
+		version = Tags.LBC_VERSION_TARGET,
+		typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+		strings = {},
+		mainid = 1,
+		protos = {
+			{
+				id = 0,
+				maxstacksize = 2,
+				numparams = 0,
+				nups = 1,
+				isvararg = false,
+				flags = 0,
+				code = {
+					encodeAD(Opcodes.LOP_LOADN, 0, 5),
+					encodeABC(Opcodes.LOP_SETUPVAL, 0, 0, 0),
+					encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+				},
+				kTypes = {},
+				kValues = {},
+				p = {},
+				linedefined = 1,
+			},
+			{
+				id = 1,
+				maxstacksize = 2,
+				numparams = 0,
+				nups = 0,
+				isvararg = false,
+				flags = 0,
+				code = {
+					encodeAD(Opcodes.LOP_LOADN, 0, 1),
+					encodeAD(Opcodes.LOP_NEWCLOSURE, 1, 0),
+					encodeABC(Opcodes.LOP_CAPTURE, Captures.LCT_VAL, 0, 0),
+					encodeABC(Opcodes.LOP_RETURN, 1, 2, 0),
+				},
+				kTypes = {},
+				kValues = {},
+				p = { 0 },
+				linedefined = 1,
+			},
+		},
+	}
+	local okD, errD = Verifier.verify(directMod)
+	assert(
+		not okD and string.find(tostring(errD), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+		"direct LCT_VAL+SETUPVAL not rejected: " .. tostring(errD)
+	)
+
+	-- Transitive LCT_VAL -> LCT_UPVAL -> LOP_SETUPVAL
+	local transMod: any = {
+		version = Tags.LBC_VERSION_TARGET,
+		typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+		strings = {},
+		mainid = 2,
+		protos = {
+			{
+				id = 0,
+				maxstacksize = 2,
+				numparams = 0,
+				nups = 1,
+				isvararg = false,
+				flags = 0,
+				code = {
+					encodeAD(Opcodes.LOP_LOADN, 0, 5),
+					encodeABC(Opcodes.LOP_SETUPVAL, 0, 0, 0),
+					encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+				},
+				kTypes = {},
+				kValues = {},
+				p = {},
+				linedefined = 1,
+			},
+			{
+				id = 1,
+				maxstacksize = 2,
+				numparams = 0,
+				nups = 1,
+				isvararg = false,
+				flags = 0,
+				code = {
+					encodeAD(Opcodes.LOP_NEWCLOSURE, 0, 0),
+					encodeABC(Opcodes.LOP_CAPTURE, Captures.LCT_UPVAL, 0, 0),
+					encodeABC(Opcodes.LOP_RETURN, 0, 2, 0),
+				},
+				kTypes = {},
+				kValues = {},
+				p = { 0 },
+				linedefined = 1,
+			},
+			{
+				id = 2,
+				maxstacksize = 2,
+				numparams = 0,
+				nups = 0,
+				isvararg = false,
+				flags = 0,
+				code = {
+					encodeAD(Opcodes.LOP_LOADN, 0, 1),
+					encodeAD(Opcodes.LOP_NEWCLOSURE, 1, 0),
+					encodeABC(Opcodes.LOP_CAPTURE, Captures.LCT_VAL, 0, 0),
+					encodeABC(Opcodes.LOP_RETURN, 1, 2, 0),
+				},
+				kTypes = {},
+				kValues = {},
+				p = { 1 },
+				linedefined = 1,
+			},
+		},
+	}
+	local transBin = assert(BytecodeCodec.serialize(transMod))
+	local okT, errT = Verifier.verify(transBin)
+	assert(
+		not okT and string.find(tostring(errT), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+		"transitive LCT_VAL+SETUPVAL not rejected: " .. tostring(errT)
+	)
+	local loadedT = VM.load(transBin, { mode = "binary" })
+	assert(loadedT == nil, "VM.load accepted transitive LCT_VAL+SETUPVAL binary")
+
+	-- Backward and non-FORGLOOP FORGPREP* targets
+	for _, op in { Opcodes.LOP_FORGPREP_INEXT, Opcodes.LOP_FORGPREP_NEXT, Opcodes.LOP_FORGPREP } do
+		local backMod = makeModule(makeProto({
+			encodeABC(Opcodes.LOP_NOP, 0, 0, 0),
+			encodeAD(op, 0, -2),
+			encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+		}, 6))
+		local okB, errB = Verifier.verify(backMod)
+		assert(
+			not okB and string.find(tostring(errB), "FORGPREP target must jump forward to FORGLOOP", 1, true) ~= nil,
+			"backward FORGPREP* not rejected: " .. tostring(errB)
+		)
+
+		local nonLoopMod = makeModule(makeProto({
+			encodeAD(op, 0, 1),
+			encodeABC(Opcodes.LOP_NOP, 0, 0, 0),
+			encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+		}, 6))
+		local okN, errN = Verifier.verify(nonLoopMod)
+		assert(
+			not okN and string.find(tostring(errN), "FORGPREP target is not FORGLOOP", 1, true) ~= nil,
+			"non-FORGLOOP FORGPREP* not rejected: " .. tostring(errN)
+		)
+	end
+end)
+
+checkTheorem("LIVE-26 ResourceLimits table.move explicit nil 5th arg enforces maxTableSize", function()
+	local ok, err = Ouro.run(
+		[[
+		local t = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+		for step = 1, 5 do
+			table.move(t, 1, 10, -step * 10, nil)
+		end
+		return t
+	]],
+		{ resourceLimits = { maxTableSize = 15 } }
+	)
+	assert(not ok, "table.move with explicit nil 5th arg bypassed maxTableSize")
+	assert(
+		string.find(tostring(err), "table size limit exceeded", 1, true) ~= nil,
+		"expected table size limit exceeded, got: " .. tostring(err)
+	)
+end)
+
+checkTheorem(
+	"LIVE-27 policyEpoch deoptimizes across GETTABLEKS_CALL, FASTCALL, ADD_FORNLOOP, AFFINE_K, DUPCLOSURE setfenv",
+	function()
+		local ok1, r1 = Ouro.run([[
+		local first = math.abs(-5)
+		local obj = setmetatable({}, {
+			__index = function()
+				math = { abs = function() return 901 end }
+				return function() return 1 end
+			end,
+		})
+		obj.f()
+		return first == 5 and math.abs(-5) == 901
+	]])
+		assert(ok1 and r1 == true, "GETTABLEKS_CALL policyEpoch deopt failed: " .. tostring(r1))
+
+		local ok2, r2 = Ouro.run([[
+		local first = math.abs(-5)
+		rawset(getfenv(1), "math", { abs = function() return 902 end })
+		return first == 5 and math.abs(-5) == 902
+	]])
+		assert(ok2 and r2 == true, "FASTCALL rawset policyEpoch deopt failed: " .. tostring(r2))
+
+		local ok3, r3 = Ouro.run([[
+		local addMt = {}
+		addMt.__add = function(a, b)
+			math = { abs = function() return 903 end }
+			return setmetatable({ v = a.v + b }, addMt)
+		end
+		local mulMt = {}
+		mulMt.__mul = function(a, b)
+			math = { abs = function() return 904 end }
+			return setmetatable({ v = a.v * b }, mulMt)
+		end
+		mulMt.__add = function(a, b)
+			return setmetatable({ v = a.v + b }, mulMt)
+		end
+		local before = math.abs(-3)
+		local s, d = setmetatable({ v = 0 }, addMt), 2
+		for _ = 1, 2 do
+			s = s + d
+		end
+		local afterFor = math.abs(-3)
+		local x = setmetatable({ v = 3 }, mulMt)
+		local y = x * 2 + 1
+		local afterAffine = math.abs(-3)
+		return before == 3 and s.v == 4 and afterFor == 903 and y.v == 7 and afterAffine == 904
+	]])
+		assert(ok3 and r3 == true, "ADD_FORNLOOP/AFFINE_K policyEpoch deopt failed: " .. tostring(r3))
+
+		local ok4, r4 = Ouro.run([[
+		local function mk()
+			return function() return TAG end
+		end
+		TAG = "A"
+		local a = mk()()
+		setfenv(mk, { TAG = "B" })
+		local b = mk()()
+		return a == "A" and b == "B"
+	]])
+		assert(ok4 and r4 == true, "DUPCLOSURE setfenv isolation failed: " .. tostring(r4))
+	end
+)
+
+checkTheorem("LIVE-28 Host numeric-for step==0 budget, float-step exactness, and WhileScan NaN parity", function()
+	local okZero, errZero = Ouro.run(
+		"local s = 0 for i = 5, 1, 0 do s += i end return s",
+		{ instructionLimit = 200, resourceLimits = false }
+	)
+	assert(
+		not okZero and string.find(tostring(errZero), "instruction limit", 1, true) ~= nil,
+		"step == 0 numeric-for failed to enforce instructionLimit: " .. tostring(errZero)
+	)
+
+	local nativeSum = 0
+	for i = 0, 0.6, 0.1 do
+		nativeSum += i
+	end
+	local okFloat, resFloat = Ouro.run("local s = 0 for i = 0, 0.6, 0.1 do s += i end return s", {
+		interruptInterval = 8,
+		interrupt = function(): boolean?
+			return nil
+		end,
+		resourceLimits = false,
+	})
+	assert(
+		okFloat and math.abs((resFloat :: number) - 2.1) < 1e-12 and resFloat == nativeSum,
+		"float-step numeric-for mismatch: " .. tostring(resFloat)
+	)
+
+	local okNan, iRes, jRes = Ouro.run([[
+		local a = { 5, 4, 0 / 0, 1 }
+		local b = { 5, 0 / 0, 2 }
+		local i, j = 1, 1
+		while not (a[i] < 3) do i += 1 end
+		while not (b[j] <= 3) do j += 1 end
+		return i, j
+	]])
+	assert(
+		okNan and iRes == 4 and jRes == 3,
+		"WhileScan NaN parity mismatch: " .. tostring(iRes) .. "," .. tostring(jRes)
+	)
+end)
+
 print(string.format("\nLIVE INVARIANT SUMMARY: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error(string.format("%d live invariant theorem(s) failed", failed), 0)

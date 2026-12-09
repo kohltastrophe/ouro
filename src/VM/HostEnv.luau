@@ -3,6 +3,7 @@
 -- remain active for VM and host callers until a host fallback is actually requested.
 local hostGetfenv: ((any?) -> { [any]: any })? = getfenv
 local hostSetfenv: ((any, { [any]: any }) -> any)? = setfenv
+local isRoblox: boolean = if hostGetfenv ~= nil then rawget(hostGetfenv(1), "script") ~= nil else false
 local cachedEnv: { [any]: any }? = nil
 
 local function getHostEnv(): { [any]: any }
@@ -31,5 +32,6 @@ end
 return table.freeze({
 	getfenv = hostGetfenv,
 	setfenv = hostSetfenv,
+	isRoblox = isRoblox,
 	getHostEnv = getHostEnv,
 })

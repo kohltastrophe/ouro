@@ -8074,7 +8074,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			sert.eq(okEvalStmt, false)
 
 			local okBinMode, errBinMode = pcall(function()
-				return box:eval("1 + 1", { mode = "binary" })
+				return box:eval("1 + 1", { mode = "binary" :: any })
 			end)
 			sert.eq(okBinMode, false)
 			expect(string.find(tostring(errBinMode), "binary", 1, true) ~= nil, tostring(errBinMode))
@@ -8336,6 +8336,2990 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 			local fn = assert(VM.loadBytecode(bc))
 			sert.eq(fn(), 2)
 		end
+	end)
+
+	test(
+		"exercises block-threaded loop kernels, OSR bailouts, in-VM pcall error levels, and stack-trace hygiene",
+		function()
+			-- 1. All loop kernel tiers match host Luau across O0/O1/O2 and guarded/unguarded
+			local loopSrc = [[
+			local s1 = 0
+			for i = 1, 500 do s1 += (i * 3 - 1) % 97 end
+			local s2 = 0
+			for i = 1, 200 do s2 += math.floor(math.abs(math.sin(i)) * 100) + math.max(i % 7, 3) end
+			local s3 = 0
+			for i = 1, 200 do
+				local str = "k_" .. tostring(i) .. "_v"
+				s3 += #str + (string.byte(str, 3) or 0) + #string.sub(str, 1, 4)
+			end
+			local t = { a = 1, b = 2, c = 3, d = 4 }
+			local s4 = 0
+			for i = 1, 200 do
+				t.a = (t.b + i) % 1000
+				t.b = (t.c + t.a) % 1000
+				t.c = (t.d + t.b) % 1000
+				t.d = (t.a + t.c) % 1000
+				s4 += t.d
+			end
+			local arr = {}
+			for i = 1, 100 do arr[i] = i end
+			local s5 = 0
+			for i, v in ipairs(arr) do s5 += i + v end
+			local li, ri = 1, 100
+			while arr[li] < 50 do li += 1 end
+			while arr[ri] > 50 do ri -= 1 end
+			g = 0
+			for i = 1, 100 do g = g + i end
+			return s1, s2, s3, s4, s5, li, ri, g
+		]]
+			local r1, r2, r3, r4, r5, r6, r7, r8 = runAtAllOptLevels(loopSrc)
+			sert.eq(r6, 50)
+			sert.eq(r7, 50)
+			sert.eq(r8, 5050)
+			sert.eq(r5, 10100)
+			local bcO2 = assert(Parser.compile(loopSrc, { optimizationLevel = 2 })) :: string
+			local grdFn = assert(VM.loadBytecode(bcO2, { instructionLimit = 100_000 }))
+			local g1, g2, g3, g4, g5, g6, g7, g8 = grdFn()
+			sert.eq(g1, r1)
+			sert.eq(g2, r2)
+			sert.eq(g3, r3)
+			sert.eq(g4, r4)
+			sert.eq(g5, r5)
+			sert.eq(g6, r6)
+			sert.eq(g7, r7)
+			sert.eq(g8, r8)
+
+			-- 2. In-VM error() inside pcall: level 0, level 1, level 2, table error, nil error, host C-frame boundary
+			local pcallSrc = [[
+			local function throwL0() error("raw_err", 0) end
+			local function throwL1() error("line_err") end
+			local function innerL2() error("caller_err", 2) end
+			local function outerL2() return innerL2() end
+			local tblObj = { code = 99 }
+			local function throwTbl() error(tblObj) end
+			local function throwNil() error() end
+
+			local ok0, e0 = pcall(throwL0)
+			local ok1, e1 = pcall(throwL1)
+			local ok2, e2 = pcall(outerL2)
+			local okt, et = pcall(throwTbl)
+			local okn, en = pcall(throwNil)
+			local okSort, eSort = pcall(function()
+				local a = { 3, 1, 2 }
+				table.sort(a, function() error("in_sort", 0) end)
+			end)
+			return ok0, e0, ok1, e1, ok2, e2, okt, et == tblObj, okn, en == nil, okSort, eSort
+		]]
+			local bcPcall = assert(Parser.compile(pcallSrc, { optimizationLevel = 2 })) :: string
+			local fnPcall = assert(VM.loadBytecode(bcPcall, { name = "=pcall_fast" }))
+			local ok0, e0, ok1, e1, ok2, e2, okt, isTbl, okn, isNil, okSort, eSort = fnPcall()
+			sert.eq(ok0, false)
+			sert.eq(e0, "raw_err")
+			sert.eq(ok1, false)
+			sert.eq(string.find(tostring(e1), "pcall_fast:2: line_err", 1, true) ~= nil, true, tostring(e1))
+			sert.eq(ok2, false)
+			sert.eq(string.find(tostring(e2), "pcall_fast:4: caller_err", 1, true) ~= nil, true, tostring(e2))
+			sert.eq(okt, false)
+			sert.eq(isTbl, true)
+			sert.eq(okn, false)
+			sert.eq(isNil, true)
+			sert.eq(okSort, false)
+			sert.eq(eSort, "in_sort")
+
+			-- 3. Stack-trace hygiene: no internal Threaded/ThreadedLower/ThreadedCold/LoopKernels frames leak
+			local traceBc = assert(Parser.compile(
+				[[
+			local function boom() return debug.traceback("mark") end
+			local function mid() return boom() end
+			return mid()
+		]],
+				{ optimizationLevel = 2 }
+			)) :: string
+			local traceStr = assert(VM.loadBytecode(traceBc, { name = "=trace_hygiene" }))()
+			for _, internal in { "Threaded", "ThreadedLower", "ThreadedCold", "LoopKernels", "Dispatch" } do
+				sert.eq(
+					string.find(traceStr, internal, 1, true),
+					nil,
+					"leaked internal frame: " .. internal .. " in " .. traceStr
+				)
+			end
+		end
+	)
+
+	test("exercises all LoopKernels shapes, basic-block fusions, OSR bailouts, and guarded/bytecode parity", function()
+		-- 1. Isolated per-shape functions so whole-proto liveness & Expression-DAG compilation fire cleanly
+		local kernelsSrc = [[
+				local function dagNum(n, init)
+					local s = init
+					for i = 1, n do
+						s += math.floor(math.abs(math.sin(i)) * 100) + math.max(i % 7, 3) + ((i + 1) + 2) * 2 - (i % 5)
+					end
+					return s
+				end
+				local function dagNumNeg(n)
+					local s = 0
+					for i = n, 1, -2 do
+						s += math.abs(i - 5) + math.min(i, 10)
+					end
+					return s
+				end
+				local function dagStr3(n)
+					local acc = 0
+					for i = 1, n do
+						local str = "k_" .. tostring(i) .. "_v"
+						acc += #str + (string.byte(str, 3) or 0) + #string.sub(str, 1, 4)
+					end
+					return acc
+				end
+				local function dagStr2(n)
+					local acc = 0
+					for i = 1, n do
+						local str = "p_" .. tostring(i)
+						acc += string.len(str) + (string.byte(str, 1) or 0)
+					end
+					return acc
+				end
+				local function affineAdd(n, init)
+					local s = init
+					for i = 1, n do s += (i * 3 + 5) % 97 end
+					return s
+				end
+				local function affineSub(n, init)
+					local s = init
+					for i = 1, n do s += (i * 3 - 1) % 97 end
+					return s
+				end
+				local function varargSum(n, ...)
+					local s = 0
+					for i = 1, n do s += select(i, ...) end
+					return s
+				end
+				local function lcgFillAdd(arr, n, seed)
+					local x = seed
+					for i = 1, n do
+						x = (x * 1103515245 + 12345) % 2147483648
+						arr[i] = x
+					end
+					return x
+				end
+				local function lcgFillSub(arr, n, seed)
+					local x = seed
+					for i = 1, n do
+						x = (x * 7 - 3) % 997
+						arr[i] = x
+					end
+					return x
+				end
+				local function dict2(t, n)
+					local s = 0
+					for i = 1, n do
+						t.a = (t.b + i) % 100
+						t.b = (t.a + t.b) % 100
+						s += t.b
+					end
+					return s
+				end
+				local function dict4(t, n)
+					local s = 0
+					for i = 1, n do
+						t.a = (t.b + i) % 1000
+						t.b = (t.c + t.a) % 1000
+						t.c = (t.d + t.b) % 1000
+						t.d = (t.a + t.c) % 1000
+						s += t.d
+					end
+					return s
+				end
+				local function microGeneral(n, init)
+					local s = init
+					local last = 0
+					for i = 1, n do
+						local a = i * 2
+						local b = a / 2 + (a // 2) + (a - 1) + (a % 5)
+						local c = math.abs(b) + math.max(b, i) + math.min(b, 50)
+						local str = "x" .. tostring(i)
+						local str3 = "a" .. tostring(i) .. "b"
+						local sb = (string.byte(str, 1) or 0) + #string.sub(str3, 1, 2) + #str + string.len(str3)
+						last = c + sb
+						s += last
+					end
+					return s, last
+				end
+				local function whileScans(n)
+					local arr = {}
+					for i = 1, n do arr[i] = i end
+					local function runUpval(p)
+						local a, b, c, d = 1, 1, n, n
+						while arr[a] < p do a += 1 end
+						while arr[b] <= p do b += 1 end
+						while arr[c] > p do c -= 1 end
+						while arr[d] >= p do d -= 1 end
+						return a, b, c, d
+					end
+					local a1, b1, c1, d1 = runUpval(25)
+					local p = 25
+					local a2, b2, c2, d2 = 1, 1, n, n
+					while arr[a2] < p do a2 += 1 end
+					while arr[b2] <= p do b2 += 1 end
+					while arr[c2] > p do c2 -= 1 end
+					while arr[d2] >= p do d2 -= 1 end
+					return a1 + b1 + c1 + d1 + a2 + b2 + c2 + d2
+				end
+				local function forInextKernels(arr)
+					local s1, s2 = 0, 0
+					for i, v in ipairs(arr) do s1 += i + v end
+					for _, v in ipairs(arr) do s2 += v end
+					return s1, s2
+				end
+				local MT = {}
+				MT.__index = MT
+				function MT:sum() return self.x + self.y end
+				local LockedMT = { __metatable = "locked", __index = { tag = 7 } }
+				local function makePairTail(x, y)
+					return setmetatable({ x = x, y = y }, MT)
+				end
+				local function makePairNonTail(x, y)
+					local o = setmetatable({ x = x, y = y }, MT)
+					return o:sum() + o.x
+				end
+				local function makeLockedTail(x)
+					return setmetatable({ x = x }, LockedMT)
+				end
+				local function makeSingleTail(x)
+					local t = {}
+					t.x = x
+					return setmetatable(t, MT)
+				end
+				local function makeSingleNonTail(x)
+					local t = {}
+					t.x = x
+					local o = setmetatable(t, MT)
+					o.y = x + 1
+					return o:sum()
+				end
+				local function mkLocal1(x, mt)
+					local o = setmetatable({ x = x }, mt)
+					return o
+				end
+				local function mkLocal2(x, y, mt)
+					local o = setmetatable({ x = x, y = y }, mt)
+					return o
+				end
+				local function mkUpval2Ret(x, y)
+					local o = setmetatable({ x = x, y = y }, MT)
+					return o
+				end
+				local function mkUpval2Locked(x, y)
+					local o = setmetatable({ x = x, y = y }, LockedMT)
+					return o
+				end
+				local function mkUpval2Use(x, y)
+					local o = setmetatable({ x = x, y = y }, MT)
+					return o.x + o.y
+				end
+				local function countUp(n)
+					if n >= 5 then return n end
+					return countUp(n + 1)
+				end
+				local function upvalSwap()
+					local arr = { 10, 20, 30 }
+					local function swap(i, j)
+						local t = arr[i]
+						arr[i] = arr[j]
+						arr[j] = t
+						return arr[i] + arr[j]
+					end
+					return swap(1, 3)
+				end
+				local function va0(...)
+					local n = select("#", ...)
+					if n == 0 then return 0 end
+					return n + (select(1, ...) or 0) + (select(n, ...) or 0)
+				end
+				local function namecallEdges()
+					local mtTbl = {
+						__index = {
+							inherited = 11,
+							add2 = function(s, d) return s.v + d * 2 end,
+							get0 = function(s, opt1, opt2) return s.v + (opt1 or 1) + (opt2 or 2) end,
+						},
+					}
+					local oTbl = setmetatable({ v = 5 }, mtTbl)
+					local obj = setmetatable({ v = 10 }, {
+						__index = function(_, k)
+							if k == "inc" then return function(s, d) return s.v + d end end
+							if k == "getFn0" then return function(s) return s.v + 3 end end
+							if k == "dynVal" then return 13 end
+							return nil
+						end,
+					})
+					local plain = { a = 1 }
+					local sv = "abc"
+					local okMiss = pcall(function() return (obj :: any):missing() end)
+					return oTbl:add2(3)
+						+ oTbl:get0()
+						+ obj:inc(4)
+						+ obj:getFn0()
+						+ #sv:upper()
+						+ oTbl.inherited
+						+ (plain.missing or 0)
+						+ obj.dynVal
+						+ (okMiss and 1 or 0)
+				end
+				local function guardedWhileNonKernel(n, p)
+					local arr = {}
+					for i = 1, n do arr[i] = i end
+					local i, s = 1, 0
+					while arr[i] < p do s += i; i += 1 end
+					while arr[i] <= p + 2 do s += i; i += 1 end
+					while arr[i] > p do s += i; i -= 1 end
+					while arr[i] >= p - 2 do s += i; i -= 1 end
+					local slowT = setmetatable({}, { __index = function(_, k) return k end })
+					local j = 1
+					while slowT[j] < p do s += 1; j += 1 end
+					return s
+				end
+				local function fastcallStrAndVarargs(s, i, j)
+					local r = (string.byte(s, i) or 0)
+						+ (string.byte(s, 99) or 0)
+						+ #string.sub(s, 2)
+						+ #string.sub(s, i)
+						+ #string.sub(s, i, j)
+					local okBadSub = pcall(function() return string.sub({} :: any, i, j) end)
+					local okBadSub2 = pcall(function() return string.sub({} :: any, i) end)
+					local okBadSub2K = pcall(function() return string.sub({} :: any, 2) end)
+					local okBadByte = pcall(function() return string.byte({} :: any, i) end)
+					local function va2(a, b, ...)
+						return (a or 0) + (b or 0) + select("#", ...) + (select(1, ...) or 0)
+					end
+					local function va3(a, b, c, ...)
+						return (a or 0) + (b or 0) + (c or 0) + select("#", ...) + (select(1, ...) or 0)
+					end
+					local function va4(a, b, c, d, ...)
+						return (a or 0) + (b or 0) + (c or 0) + (d or 0) + select("#", ...)
+					end
+					local vSum = va2() + va2(1) + va2(1, 2) + va2(1, 2, 3) + va2(1, 2, 3, 4)
+						+ va3() + va3(1) + va3(1, 2) + va3(1, 2, 3) + va3(1, 2, 3, 4)
+						+ va4() + va4(1, 2, 3, 4)
+					-- Exercise all 6 LOADN_JUMPIFCMP orientations (both taken and fallthrough + slow fallback)
+					local c = 0
+					for k = 1, 6 do
+						if k < 3 then c += 1 end
+						if k <= 3 then c += 1 end
+						if k == 3 then c += 1 end
+						if k ~= 3 then c += 1 end
+						if k > 3 then c += 1 end
+						if k >= 3 then c += 1 end
+					end
+					local box = setmetatable({ v = 3 }, {})
+					if pcall(function() return (box :: any) < 5 end) then c += 1 end
+					if pcall(function() return (box :: any) <= 5 end) then c += 1 end
+					if pcall(function() return (box :: any) > 1 end) then c += 1 end
+					if pcall(function() return (box :: any) >= 1 end) then c += 1 end
+					if (box :: any) == 5 then c += 1 end
+					if (box :: any) ~= 5 then c += 1 end
+					return r + vSum + c + (okBadSub and 1 or 0) + (okBadSub2 and 1 or 0) + (okBadSub2K and 1 or 0) + (okBadByte and 1 or 0)
+				end
+				local function fib(n)
+					if n < 2 then return n end
+					return fib(n - 1) + fib(n - 2)
+				end
+				local function binRet(a, b)
+					local function rAdd(x, y) return x + y end
+					local function rSub(x, y) return x - y end
+					local function rMul(x, y) return x * y end
+					return rAdd(a, b) + rSub(a, b) + rMul(a, b)
+				end
+				local function varargCalls()
+					local function va(a, ...)
+						local n = select("#", ...)
+						return (a or 0) + n + (select(1, ...) or 0)
+					end
+					return va() + va(1) + va(1, 2) + va(1, 2, 3) + va(1, 2, 3, 4) + va(1, 2, 3, 4, 5)
+				end
+				local function repeatCmps(n)
+					local s = 0
+					local i = 0
+					repeat i += 1; s += i until i >= n
+					i = n
+					repeat i -= 1; s += i until i <= 0
+					i = 0
+					repeat i += 1; s += i until i == n
+					i = 0
+					repeat i += 1; s += i until not (i < n)
+					i = n
+					repeat i -= 1; s += i until not (i > 0)
+					i = 0
+					repeat i += 1; s += 1 until i ~= 1
+					return s
+				end
+				local function bailouts()
+					-- Trigger OSR bailouts on non-number / metatable inputs
+					local mtNum = { __add = function(a, b) return (type(a) == "table" and a.v or a) + (type(b) == "table" and b.v or b) end, __mul = function(a, b) return (type(a) == "table" and a.v or a) * b end, __sub = function(a, b) return a - b end }
+					local box = setmetatable({ v = 1 }, mtNum)
+					local b1 = affineAdd(3, box)
+					local b2 = affineSub(3, box)
+					local b3 = dagNum(3, box)
+					local b4 = microGeneral(2, box)
+					local mtArr = setmetatable({}, { __newindex = function(self, k, v) rawset(self, k, v) end })
+					lcgFillAdd(mtArr, 2, 1)
+					local mtDict = setmetatable({ a = 1, b = 2 }, {})
+					local b5 = dict2(mtDict, 2)
+					local mtDict4 = setmetatable({ a = 1, b = 2, c = 3, d = 4 }, {})
+					local b6 = dict4(mtDict4, 2)
+					local b7 = varargSum(2, box, 4)
+					local b8 = forInextKernels({ box, 2 })
+					-- Fastcall fallback on metatable/non-string
+					local okAbs = pcall(function() return math.abs({} :: any) end)
+					local okByte = pcall(function() return string.byte({} :: any, 1) end)
+					local okSub = pcall(function() return string.sub({} :: any, 1, 2) end)
+					-- Affine non-number metamethod fallback
+					local affObj = (box * 3) + 1
+					local affObj2 = (box * 3) - 1
+					return b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + affObj + affObj2 + (okAbs and 1 or 0) + (okByte and 1 or 0) + (okSub and 1 or 0)
+				end
+
+				local a1, a2 = {}, {}
+				local d2 = { a = 1, b = 2 }
+				local d4 = { a = 1, b = 2, c = 3, d = 4 }
+				local seq = {}
+				for i = 1, 20 do seq[i] = i * 2 end
+				local fi1, fi2 = forInextKernels(seq)
+				local mg1, mg2 = microGeneral(20, 0)
+				local p1 = makePairTail(3, 4)
+				local p2 = makeLockedTail(5)
+				local p3 = makeSingleTail(6)
+				p3.y = 7
+				return dagNum(40, 0),
+					dagNumNeg(30),
+					dagStr3(30),
+					dagStr2(30),
+					affineAdd(40, 0),
+					affineSub(40, 0),
+					varargSum(4, 10, 20, 30, 40),
+					lcgFillAdd(a1, 20, 42) + lcgFillSub(a2, 20, 42),
+					dict2(d2, 30) + dict4(d4, 30),
+					mg1 + mg2,
+					whileScans(50),
+					fi1 + fi2,
+					p1:sum()
+						+ makePairNonTail(3, 4)
+						+ p2.tag
+						+ p3:sum()
+						+ makeSingleNonTail(8)
+						+ mkLocal1(2, MT).x
+						+ mkLocal1(2, LockedMT).tag
+						+ mkLocal2(2, 3, MT):sum()
+						+ mkLocal2(2, 3, LockedMT).tag
+						+ mkUpval2Ret(4, 5):sum()
+						+ mkUpval2Locked(4, 5).tag
+						+ mkUpval2Use(4, 5)
+						+ countUp(1)
+						+ upvalSwap()
+						+ va0() + va0(1) + va0(1, 2) + va0(1, 2, 3) + va0(1, 2, 3, 4)
+						+ namecallEdges()
+						+ guardedWhileNonKernel(20, 8)
+						+ fastcallStrAndVarargs("abcdef", 2, 4),
+					fib(8) + binRet(5, 3) + varargCalls() + repeatCmps(15),
+					bailouts()
+			]]
+
+		local bc = assert(Parser.compile(kernelsSrc, { optimizationLevel = 2 })) :: string
+		local resFast = table.pack(assert(VM.loadBytecode(bc, { resourceLimits = false }))())
+		local resGuarded = table.pack(assert(VM.loadBytecode(bc, { instructionLimit = 500_000 }))())
+		local resBytecode = table.pack(assert(VM.loadBytecode(bc, { onBreak = function() end }))())
+		local customEnv = {
+			math = math,
+			string = string,
+			table = table,
+			setmetatable = setmetatable,
+			getmetatable = getmetatable,
+			rawget = rawget,
+			rawset = rawset,
+			type = type,
+			tostring = tostring,
+			pcall = pcall,
+			xpcall = xpcall,
+			error = error,
+			select = select,
+			ipairs = ipairs,
+			pairs = pairs,
+			next = next,
+		}
+		local resGuardedEnv = table.pack(assert(VM.loadBytecode(bc, { env = customEnv, instructionLimit = 500_000 }))())
+		local resBytecodeEnv = table.pack(assert(VM.loadBytecode(bc, { env = customEnv, onBreak = function() end }))())
+		-- Also exercise VOP_NAMECALL_CALL slow path + custom getGlobal + host wrappers
+		local ncSlowBc = assert(Parser.compile(
+			[[
+			local t = ...
+			return t:m(1), ("hi"):upper()
+		]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local ncSlowFn = assert(VM.loadBytecode(ncSlowBc, {
+			env = customEnv,
+			getGlobal = function(k, e)
+				return rawget(e, k)
+			end,
+		}))
+		local ncOk, ncUp = ncSlowFn({
+			m = function(_, x: number)
+				return x + 1
+			end,
+		})
+		sert.eq(ncOk, 2)
+		sert.eq(ncUp, "HI")
+		sert.eq(resFast.n, 15)
+		for i = 1, resFast.n do
+			sert.eq(resGuarded[i], resFast[i], "guarded mismatch at #" .. tostring(i))
+			sert.eq(resGuardedEnv[i], resFast[i], "guarded env mismatch at #" .. tostring(i))
+			sert.eq(resBytecode[i], resFast[i], "bytecode mismatch at #" .. tostring(i))
+			sert.eq(resBytecodeEnv[i], resFast[i], "bytecode env mismatch at #" .. tostring(i))
+		end
+
+		-- 2. Dispatch (bytecode-mode) comprehensive opcode parity + cross-mode threaded -> bytecode call + cloneFunction
+		local dispSrc = [[
+				local mt = {
+					__add = function(a, b) return a.v + b.v end,
+					__sub = function(a, b) return a.v - b.v end,
+					__mul = function(a, b) return a.v * b.v end,
+					__div = function(a, b) return a.v / b.v end,
+					__idiv = function(a, b) return a.v // b.v end,
+					__pow = function(a, b) return a.v ^ b.v end,
+					__unm = function(a) return -a.v end,
+					__len = function(a) return a.v + 1 end,
+					__concat = function(a, b) return tostring(a.v) .. ":" .. tostring(b.v) end,
+					__index = function(self, k) if k == "m" then return function(s, x) return s.v + x end end return rawget(self, k) end,
+					__newindex = function(self, k, v) rawset(self, k, v) end,
+				}
+				local a = setmetatable({ v = 10 }, mt)
+				local b = setmetatable({ v = 3 }, mt)
+				local arith = (a + b) + (a - b) + (a * b) + math.floor(a / b) + (a // b) + (a ^ b) + (-a) + (#a)
+				local cat = a .. b
+				local nm = a:m(5)
+				a.extra = 9
+				local acc = 0
+				local fns = {}
+				for i = 1, 5 do
+					local captured = i
+					fns[i] = function(d) captured += d; return captured end
+				end
+				for _, f in ipairs(fns) do acc += f(2) end
+				local okP, errP = pcall(function() error("boom", 0) end)
+				local okP2 = pcall(error, "boom2", 0)
+				local okX, errX = xpcall(function() error("xboom", 0) end, function(e) return "handled:" .. tostring(e) end)
+				local function gen(n)
+					local k = 0
+					return function() k += 1; if k <= n then return k, k * 2 end return nil end
+				end
+				local gs = 0
+				for k, v in gen(4) do gs += k + v end
+				local logic = (nil or 4) + (true and 3 or 0) + ((not false) and 2 or 0)
+				local nums = (20 / 4) + (20 // 3) + (2 ^ 3) + (-5) + (17 % 5) + (okP2 and 1 or 0)
+				return arith, cat, nm, a.extra, acc, okP, errP, okX, errX, gs, logic, nums
+			]]
+		local dispBc = assert(Parser.compile(dispSrc, { optimizationLevel = 2 })) :: string
+		local dispThreaded = assert(VM.loadBytecode(dispBc))
+		local dispBytecode = assert(VM.loadBytecode(dispBc, { onLine = function() end }))
+		local rT = table.pack(dispThreaded())
+		local rB = table.pack(dispBytecode())
+		sert.eq(rT.n, rB.n)
+		for i = 1, rT.n do
+			sert.eq(rB[i], rT[i], "dispatch parity mismatch at #" .. tostring(i))
+		end
+
+		-- Cross-mode call: threaded caller invokes bytecode-mode callee (direct, pcall success, pcall multiret, pcall error)
+		local throwBc = assert(Parser.compile([[error("bc_err", 0)]], { optimizationLevel = 2 })) :: string
+		local throwBytecode = assert(VM.loadBytecode(throwBc, { onBreak = function() end }))
+		local callerBc = assert(Parser.compile(
+			[[
+				local fn, throwFn = ...
+				local a, b, c = fn()
+				local ok1, p1, p2, p3, p4 = pcall(fn)
+				local ok2, e2 = pcall(throwFn)
+				local function packTail(...) return ... end
+				local ok3, t1, t2 = packTail(pcall(fn))
+				local m1, m2, m3 = packTail(fn())
+				local okX, ex = xpcall(throwFn, function(e) return debug.traceback(tostring(e)) end)
+				return a, b, c, ok1, p1, p2, p3, p4, ok2, e2, ok3, t1, t2, m1, m2, m3, okX, type(ex)
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local callerFn = assert(VM.loadBytecode(callerBc, { instructionLimit = 500_000 }))
+		local ca, cb, cc, ok1, p1, p2, p3, p4, ok2, e2, ok3, t1, t2, m1, m2, m3, okX, exType =
+			callerFn(dispBytecode, throwBytecode)
+		sert.eq(ca, rT[1])
+		sert.eq(cb, rT[2])
+		sert.eq(cc, rT[3])
+		sert.eq(ok1, true)
+		sert.eq(p1, rT[1])
+		sert.eq(p2, rT[2])
+		sert.eq(p3, rT[3])
+		sert.eq(p4, rT[4])
+		sert.eq(ok2, false)
+		sert.eq(e2, "bc_err")
+		sert.eq(ok3, true)
+		sert.eq(t1, rT[1])
+		sert.eq(t2, rT[2])
+		sert.eq(m1, rT[1])
+		sert.eq(m2, rT[2])
+		sert.eq(m3, rT[3])
+		sert.eq(okX, false)
+		sert.eq(exType, "string")
+		-- Direct host xpcall into bytecode-mode closure exercises Dispatch.captureXpcallSnapshot
+		local vmXpcall = VM.createEnvironment().xpcall :: any
+		local hostXpOk, hostXpRes = vmXpcall(throwBytecode, function(e: any)
+			return "host_xp:" .. tostring(e)
+		end)
+		sert.eq(hostXpOk, false)
+		sert.eq(hostXpRes, "host_xp:bc_err")
+
+		-- cloneFunction switching threaded closure with upvals into bytecode mode (onLine)
+		local mkUpvalBc = assert(Parser.compile(
+			[[
+				local imm = 10
+				local mut = 5
+				return function(d)
+					mut += d
+					return imm + mut
+				end
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local upFn = assert(VM.loadBytecode(mkUpvalBc))()
+		local lineHits = 0
+		local clonedBc = assert(VM.cloneFunction(upFn, nil, {
+			onLine = function()
+				lineHits += 1
+			end,
+		}))
+		sert.eq(clonedBc(3), 18)
+		sert.eq(lineHits > 0, true)
+
+		-- 3. Unguarded (resourceLimits = false) VOP_NAMECALL_CALL + VOP_GETTABLEKS fast/slow paths
+		local ncFastBc = assert(Parser.compile(
+			[[
+				local MT = {}
+				MT.__index = MT
+				MT.inherited = 11
+				function MT:get0(a, b) return self.v + (a or 1) + (b or 2) end
+				function MT:add1(x) return self.v + x end
+				function MT:add2(x, y, z) return self.v + x + (y or 0) + (z or 0) end
+				function MT:onlySelf() return self.v end
+				function MT:addObj(v) return setmetatable({ v = self.v + v }, MT) end
+				MT.__add = function(a, b) return setmetatable({ v = a.v + b.v }, MT) end
+				local LockedMT = { __metatable = "locked", __index = { v = 1 } }
+				local function mkDupLocal(x, y, mt) return setmetatable({ v = x, w = y }, mt) end
+				local function mkDupUpval(x) return setmetatable({ v = x }, MT) end
+				local function mkDupLocked(x) return setmetatable({ v = x }, LockedMT) end
+				local function mkSetExpr(x, mt) local t = setmetatable({ v = x + 1 }, mt); return t.v end
+				local function mkSetLocked(x) return setmetatable({ v = x + 1 }, LockedMT) end
+				local obj = setmetatable({ v = 10 }, {
+					__index = function(_, k)
+						if k == "fn0" then return function(s) return s.v + 5 end end
+						if k == "fn3" then return function(s, x, y, z) return s.v + x + y + z end end
+						if k == "dyn" then return 7 end
+						return nil
+					end,
+				})
+				local o = setmetatable({ v = 5 }, MT)
+				local o2 = (o + setmetatable({ v = 2 }, MT)):addObj(3)
+				local o3 = mkDupLocal(4, 6, MT)
+				local o4 = mkDupUpval(3)
+				local o5 = mkDupLocked(2)
+				local o6 = mkSetLocked(2)
+				local okBadMt1 = pcall(function() return mkDupLocal(1, 2, 123 :: any) end)
+				local okBadMt2 = pcall(function() return mkSetExpr(1, 123 :: any) end)
+				local p = { a = 1 }
+				local s = "abc"
+				local a = o.inherited
+				local b = p.missing or 0
+				local c = obj.dyn
+				local r1 = o:get0()
+				local r2 = o:add1(3)
+				local r3 = o:add2(4)
+				local r4 = o:onlySelf(99)
+				local r5 = obj:fn0()
+				local r6 = #s:upper()
+				local r7 = obj:fn3(1, 2, 3)
+				local okM = pcall(function() return (obj :: any):nope() end)
+				local okM3 = pcall(function() return (obj :: any):nope3(1, 2, 3) end)
+				return a + b + c + r1 + r2 + r3 + r4 + r5 + r6 + r7 + o2.v + o3.v + o3.w + o4.v + o5.v + o6.v + mkSetExpr(3, MT) + (okM and 1 or 0) + (okM3 and 1 or 0) + (okBadMt1 and 1 or 0) + (okBadMt2 and 1 or 0)
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local ncFastFn = assert(VM.loadBytecode(ncFastBc, { resourceLimits = false }))
+		local ncGuardedFn = assert(VM.loadBytecode(ncFastBc, { resourceLimits = false, instructionLimit = 10_000 }))
+		local ncFastRes = ncFastFn()
+		sert.eq(ncGuardedFn(), ncFastRes)
+		sert.eq(ncFastRes, 114)
+	end)
+end)
+
+describe("Threaded VM & LoopKernels regression hardening", function()
+	test("cross-mode upvalue boxing isolates bytecode and threaded frames", function()
+		-- 1. Bytecode-mode caller (onLine hook) invokes threaded module closure factory;
+		--    threaded caller invokes returned closure -> returns 42 (never leaks internal upval box).
+		local factoryBc = assert(Parser.compile(
+			[[
+				return function(x)
+					return function()
+						return x
+					end
+				end
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local threadedFactory = assert(VM.loadBytecode(factoryBc))()
+
+		local lineCount = 0
+		local bcCallerBc = assert(Parser.compile(
+			[[
+				return function(factory, v)
+					local inner = factory(v)
+					return inner
+				end
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local bcCaller = assert(VM.loadBytecode(bcCallerBc, {
+			onLine = function()
+				lineCount += 1
+			end,
+		}))()
+
+		local threadedCallerBc = assert(Parser.compile(
+			[[
+				return function(cb)
+					return cb()
+				end
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local threadedCaller = assert(VM.loadBytecode(threadedCallerBc))()
+
+		local producedClosure = bcCaller(threadedFactory, 42)
+		sert.eq(lineCount > 0, true)
+		local val = threadedCaller(producedClosure)
+		sert.eq(type(val), "number")
+		sert.eq(val, 42)
+		sert.eq(producedClosure(), 42)
+
+		-- 2. Threaded-created closure with unboxed immutable upval runs inside Dispatch (onLine hook)
+		--    and spawns nested closures via LCT_UPVAL and DUPCLOSURE without crashing.
+		local nestedSrc = [[
+			local function makeOuter(x)
+				return function(flag)
+					local function byUpval()
+						return x + 1
+					end
+					local function dupZero()
+						return 100
+					end
+					if flag then
+						return byUpval, dupZero
+					end
+					return function()
+						return byUpval() + dupZero()
+					end, dupZero
+				end
+			end
+			return makeOuter(41)
+		]]
+		local nestedBc = assert(Parser.compile(nestedSrc, { optimizationLevel = 2 })) :: string
+		local threadedOuter = assert(VM.loadBytecode(nestedBc))()
+		local hookedHits = 0
+		local dispatchedOuter = assert(VM.cloneFunction(threadedOuter, nil, {
+			onLine = function()
+				hookedHits += 1
+			end,
+		}))
+		local f1, d1 = dispatchedOuter(true)
+		local f2, d2 = dispatchedOuter(false)
+		local f3, d3 = dispatchedOuter(true)
+		sert.eq(hookedHits > 0, true)
+		sert.eq(f1(), 42)
+		sert.eq(d1(), 100)
+		sert.eq(f2(), 142)
+		sert.eq(d2(), 100)
+		sert.eq(f3(), 42)
+		sert.eq(d3(), 100)
+	end)
+
+	test("DUPCLOSURE with nups == 0 respects setfenv on outer function", function()
+		local src = [[
+			local function make()
+				return function()
+					return TAG
+				end
+			end
+			TAG = "orig"
+			local a = make()()
+			setfenv(make, { TAG = "new" })
+			local b = make()()
+			local c = make()()
+			return a, b, c
+		]]
+		for _, useHook in { false, true } do
+			local bc = assert(Parser.compile(src, { optimizationLevel = 2 })) :: string
+			local opts: any = if useHook then { onLine = function() end } else nil
+			local fn = assert(VM.loadBytecode(bc, opts))
+			local a, b, c = fn()
+			sert.eq(a, "orig")
+			sert.eq(b, "new")
+			sert.eq(c, "new")
+		end
+	end)
+
+	test(
+		"policyEpoch deoptimizes after env mutation via GETTABLEKS_CALL, NAMECALL_CALL, FASTCALL, and fused arith",
+		function()
+			-- 1. GETTABLEKS_CALL and NAMECALL_CALL __index mutating env.math before calling warmed target
+			local callMutSrc = [[
+			local function run(mode)
+				local first = math.abs(-5)
+				local obj = setmetatable({}, {
+					__index = function(_, k)
+						if k == "fn" then
+							math = { abs = function() return 999 end }
+							return function() return 1 end
+						elseif k == "meth" then
+							math = { abs = function() return 888 end }
+							return function() return 2 end
+						end
+						return nil
+					end,
+				})
+				local r = if mode == 1 then obj.fn() else obj:meth()
+				return first, r, math.abs(-5)
+			end
+			return run
+		]]
+			local callMutBc = assert(Parser.compile(callMutSrc, { optimizationLevel = 2 })) :: string
+			local run1 = assert(VM.loadBytecode(callMutBc))()
+			local a1, b1, c1 = run1(1)
+			sert.eq(a1, 5)
+			sert.eq(b1, 1)
+			sert.eq(c1, 999)
+
+			local run2 = assert(VM.loadBytecode(callMutBc))()
+			local a2, b2, c2 = run2(2)
+			sert.eq(a2, 5)
+			sert.eq(b2, 2)
+			sert.eq(c2, 888)
+
+			-- 2. FASTCALL env mutation via rawset(env, "math", fake) and setmetatable(env, mt)
+			local rawsetSrc = [[
+			local env = getfenv(1)
+			local a = math.abs(-7)
+			rawset(env, "math", { abs = function() return 777 end })
+			local b = math.abs(-7)
+			return a, b
+		]]
+			local rsA, rsB =
+				assert(VM.loadBytecode(assert(Parser.compile(rawsetSrc, { optimizationLevel = 2 })) :: string))()
+			sert.eq(rsA, 7)
+			sert.eq(rsB, 777)
+
+			local setmtSrc = [[
+			local env = getfenv(1)
+			local a = math.abs(-7)
+			rawset(env, "math", nil)
+			setmetatable(env, {
+				__index = function(_, k)
+					if k == "math" then
+						return { abs = function() return 666 end }
+					end
+					return nil
+				end,
+			})
+			local b = math.abs(-7)
+			return a, b
+		]]
+			local setmtEnv: { [any]: any } = {
+				math = math,
+				rawset = rawset,
+				setmetatable = setmetatable,
+				getfenv = getfenv,
+			}
+			local smA, smB = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(setmtSrc, { optimizationLevel = 2 })) :: string,
+					{ env = setmtEnv, resourceLimits = false }
+				)
+			)()
+			sert.eq(smA, 7)
+			sert.eq(smB, 666)
+
+			-- 3. VOP_ADDK_FORNLOOP, VOP_ADD_FORNLOOP, VOP_ADDK_JUMPBACK, VOP_AFFINE_K (add + sub)
+			local fusedSrc = [[
+			local function makeBox(val, replacement)
+				local mt = {}
+				mt.__add = function(lhs, rhs)
+					math = { abs = function() return replacement end }
+					local lv = if type(lhs) == "table" then lhs.v else lhs
+					local rv = if type(rhs) == "table" then rhs.v else rhs
+					return setmetatable({ v = lv + rv }, mt)
+				end
+				mt.__mul = function(lhs, rhs)
+					math = { abs = function() return replacement end }
+					local lv = if type(lhs) == "table" then lhs.v else lhs
+					local rv = if type(rhs) == "table" then rhs.v else rhs
+					return setmetatable({ v = lv * rv }, mt)
+				end
+				mt.__sub = function(lhs, rhs)
+					local lv = if type(lhs) == "table" then lhs.v else lhs
+					local rv = if type(rhs) == "table" then rhs.v else rhs
+					return setmetatable({ v = lv - rv }, mt)
+				end
+				return setmetatable({ v = val }, mt)
+			end
+			return function(which)
+				local before = math.abs(-3)
+				if which == 1 then
+					-- VOP_ADDK_FORNLOOP
+					local s = makeBox(0, 101)
+					for _ = 1, 2 do
+						s = s + 1
+					end
+					return before, s.v, math.abs(-3)
+				elseif which == 2 then
+					-- VOP_ADD_FORNLOOP
+					local s = makeBox(0, 202)
+					local d = 3
+					for _ = 1, 2 do
+						s = s + d
+					end
+					return before, s.v, math.abs(-3)
+				elseif which == 3 then
+					-- VOP_ADDK_JUMPBACK
+					local s = makeBox(0, 303)
+					local n = 0
+					while n < 2 do
+						n += 1
+						s = s + 1
+					end
+					return before, s.v, math.abs(-3)
+				elseif which == 4 then
+					-- VOP_AFFINE_K (add)
+					local x = makeBox(4, 404)
+					local y = x * 2 + 1
+					return before, y.v, math.abs(-3)
+				else
+					-- VOP_AFFINE_K (sub)
+					local x = makeBox(4, 505)
+					local y = x * 2 - 1
+					return before, y.v, math.abs(-3)
+				end
+			end
+		]]
+			local fusedBc = assert(Parser.compile(fusedSrc, { optimizationLevel = 2 })) :: string
+			local expected = {
+				{ 2, 101 },
+				{ 6, 202 },
+				{ 2, 303 },
+				{ 9, 404 },
+				{ 7, 505 },
+			}
+			for idx, exp in expected do
+				local fn = assert(VM.loadBytecode(fusedBc))()
+				local b0, v0, a0 = fn(idx)
+				sert.eq(b0, 3)
+				sert.eq(v0, exp[1])
+				sert.eq(a0, exp[2])
+			end
+		end
+	)
+
+	test("host-loop kernels preserve live locals and DUPTABLE+SETTABLEKS self-reference", function()
+		-- Shape 7 live local register preservation
+		local shape7Src = [[
+			local t = { a = 1 }
+			local last = 0
+			for i = 1, 10 do
+				last = (t.a + i) % 97
+				t.a = last
+			end
+			return last, t.a
+		]]
+		local s7Bc = assert(Parser.compile(shape7Src, { optimizationLevel = 2 })) :: string
+		local l1, a1 = assert(VM.loadBytecode(s7Bc, { resourceLimits = false }))()
+		sert.eq(l1, 56)
+		sert.eq(a1, 56)
+		local l2, a2 = assert(VM.loadBytecode(s7Bc, { instructionLimit = 5000 }))()
+		sert.eq(l2, 56)
+		sert.eq(a2, 56)
+
+		-- GlobalForn live local register preservation
+		local globSrc = [[
+			G = 0
+			local last = 0
+			for i = 1, 10 do
+				last = G + i
+				G = last
+			end
+			return last, G
+		]]
+		local globBc = assert(Parser.compile(globSrc, { optimizationLevel = 2 })) :: string
+		local gl1, g1 = assert(VM.loadBytecode(globBc, { resourceLimits = false }))()
+		sert.eq(gl1, 55)
+		sert.eq(g1, 55)
+		local gl2, g2 = assert(VM.loadBytecode(globBc, { instructionLimit = 5000 }))()
+		sert.eq(gl2, 55)
+		sert.eq(g2, 55)
+
+		-- DUPTABLE + SETTABLEKS self-reference aliasing
+		local selfRefSrc = [[
+			local t = { a = nil }
+			t.a = t
+			return t.a == t
+		]]
+		local srBc = assert(Parser.compile(selfRefSrc, { optimizationLevel = 2 })) :: string
+		sert.eq(assert(VM.loadBytecode(srBc, { resourceLimits = false }))(), true)
+		sert.eq(assert(VM.loadBytecode(srBc, { instructionLimit = 5000 }))(), true)
+	end)
+
+	test("numeric-for step == 0 enforces instructionLimit and float step matches native Luau", function()
+		local zeroStepBc = assert(Parser.compile(
+			[[
+				local s = 0
+				for i = 5, 1, 0 do
+					s += i
+				end
+				return s
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local zeroFn = assert(VM.loadBytecode(zeroStepBc, { instructionLimit = 200, resourceLimits = false }))
+		local okZero, errZero = pcall(zeroFn)
+		sert.eq(okZero, false)
+		expect(string.find(tostring(errZero), "instruction limit", 1, true) ~= nil, tostring(errZero))
+
+		local floatStepSrc = [[
+			local s = 0
+			for i = 0, 0.6, 0.1 do
+				s += i
+			end
+			return s
+		]]
+		local nativeSum = 0
+		for i = 0, 0.6, 0.1 do
+			nativeSum += i
+		end
+		local floatBc = assert(Parser.compile(floatStepSrc, { optimizationLevel = 2 })) :: string
+		local ticks = 0
+		local resUnguarded = assert(VM.loadBytecode(floatBc, { resourceLimits = false }))()
+		local resInterrupt = assert(VM.loadBytecode(floatBc, {
+			interruptInterval = 8,
+			interrupt = function(): boolean?
+				ticks += 1
+				return nil
+			end,
+			resourceLimits = false,
+		}))()
+		expect(math.abs(resUnguarded - 2.1) < 1e-12, tostring(resUnguarded))
+		expect(math.abs(resInterrupt - 2.1) < 1e-12, tostring(resInterrupt))
+		sert.eq(resUnguarded, nativeSum)
+		sert.eq(resInterrupt, nativeSum)
+		sert.eq(ticks > 0, true)
+	end)
+
+	test(
+		"tryCompileWhileScan preserves Luau NaN comparison semantics across all orientations and upvalue tables",
+		function()
+			-- Separate helper functions so register reuse does not inhibit tryCompileWhileScan.
+			local src = [[
+				local function scanNotLt(a, pivot)
+					local i = 1
+					while not (a[i] < pivot) do
+						i += 1
+					end
+					return i
+				end
+				local function scanNotLe(a, pivot)
+					local j = 1
+					while not (a[j] <= pivot) do
+						j += 1
+					end
+					return j
+				end
+				local function scanLt(a, pivot)
+					local k = 1
+					while a[k] < pivot do
+						k += 1
+					end
+					return k
+				end
+				local function scanNotRhsLe(a, pivot)
+					local m = 1
+					while not (pivot <= a[m]) do
+						m += 1
+					end
+					return m
+				end
+				local function scanNotRhsLt(a, pivot)
+					local n = 1
+					while not (pivot < a[n]) do
+						n += 1
+					end
+					return n
+				end
+				local upArr = { 5, 4, 0 / 0, 1 }
+				local function scanUpNotLt(pivot)
+					local i = 1
+					while not (upArr[i] < pivot) do
+						i += 1
+					end
+					return i
+				end
+				local function scanUpNotLe(pivot)
+					local j = 1
+					while not (upArr[j] <= pivot) do
+						j += 1
+					end
+					return j
+				end
+				local function scanUpNotRhsLe(pivot)
+					local m = 1
+					while not (pivot <= upArr[m]) do
+						m += 1
+					end
+					return m
+				end
+				local function scanUpNotRhsLt(pivot)
+					local n = 1
+					while not (pivot < upArr[n]) do
+						n += 1
+					end
+					return n
+				end
+				local pivot = 3
+				local r1 = scanNotLt({ 5, 4, 0 / 0, 1 }, pivot)
+				local r2 = scanNotLe({ 5, 0 / 0, 2 }, pivot)
+				local r3 = scanLt({ 1, 2, 0 / 0, 4 }, pivot)
+				local r4 = scanNotRhsLe({ 1, 0 / 0, 5 }, pivot)
+				local r5 = scanNotRhsLt({ 1, 0 / 0, 6 }, pivot)
+				local u1 = scanUpNotLt(pivot)
+				local u2 = scanUpNotLe(pivot)
+				local u3 = scanUpNotRhsLe(4)
+				local u4 = scanUpNotRhsLt(4)
+				-- Bailout paths: non-number element triggers exact OSR bailout error
+				local b1 = pcall(scanNotLt, { 5, "bad", 1 }, pivot)
+				local b2 = pcall(scanNotLe, { 5, "bad", 1 }, pivot)
+				local b3 = pcall(scanNotRhsLe, { 1, "bad", 5 }, pivot)
+				local b4 = pcall(scanNotRhsLt, { 1, "bad", 5 }, pivot)
+				-- Entry bailout on non-number pivot
+				local e1 = pcall(scanNotLt, { 5, 1 }, "bad")
+				return r1, r2, r3, r4, r5, u1, u2, u3, u4, b1, b2, b3, b4, e1
+			]]
+			local bc = assert(Parser.compile(src, { optimizationLevel = 2 })) :: string
+			for _, opts in { { resourceLimits = false }, { instructionLimit = 50000 } } :: { any } do
+				local r1, r2, r3, r4, r5, u1, u2, u3, u4, b1, b2, b3, b4, e1 = assert(VM.loadBytecode(bc, opts))()
+				sert.eq(r1, 4)
+				sert.eq(r2, 3)
+				sert.eq(r3, 3)
+				sert.eq(r4, 3)
+				sert.eq(r5, 3)
+				sert.eq(u1, 4)
+				sert.eq(u2, 4)
+				sert.eq(u3, 1)
+				sert.eq(u4, 1)
+				sert.eq(b1, false)
+				sert.eq(b2, false)
+				sert.eq(b3, false)
+				sert.eq(b4, false)
+				sert.eq(e1, false)
+			end
+		end
+	)
+
+	test("guarded host loops expose live env.G and t.a to interrupt and handle mid-loop freeze/setmetatable", function()
+		-- 1. Live env.G and t.a observation inside interrupt callback
+		local env = VM.createEnvironment()
+		local seenG: { number } = {}
+		local seenA: { number } = {}
+		local liveSrc = [[
+			G = 0
+			T = { a = 0 }
+			for i = 1, 200 do
+				G = G + i
+			end
+			for i = 1, 200 do
+				T.a = (T.a + i) % 100000
+			end
+			return G, T.a
+		]]
+		local liveBc = assert(Parser.compile(liveSrc, { optimizationLevel = 2 })) :: string
+		local liveFn = assert(VM.loadBytecode(liveBc, {
+			env = env,
+			interruptInterval = 25,
+			interrupt = function(): boolean?
+				if type(env.G) == "number" and env.G > 0 and env.G < 20100 then
+					table.insert(seenG, env.G)
+				end
+				if
+					type(env.T) == "table"
+					and type((env.T :: any).a) == "number"
+					and (env.T :: any).a > 0
+					and (env.T :: any).a < 20100
+				then
+					table.insert(seenA, (env.T :: any).a)
+				end
+				return nil
+			end,
+			resourceLimits = false,
+		}))
+		local finalG, finalA = liveFn()
+		sert.eq(finalG, 20100)
+		sert.eq(finalA, 20100)
+		sert.eq(#seenG > 0, true)
+		sert.eq(#seenA > 0, true)
+
+		-- 2. Mid-loop table.freeze(t) via interrupt aborts write cleanly
+		local freezeEnv = VM.createEnvironment()
+		local froze = false
+		local freezeSrc = [[
+			T = { a = 0 }
+			for i = 1, 300 do
+				T.a = (T.a + i) % 10000
+			end
+			return T.a
+		]]
+		local freezeBc = assert(Parser.compile(freezeSrc, { optimizationLevel = 2 })) :: string
+		local freezeFn = assert(VM.loadBytecode(freezeBc, {
+			env = freezeEnv,
+			interruptInterval = 20,
+			interrupt = function(): boolean?
+				if not froze and type(freezeEnv.T) == "table" and (freezeEnv.T :: any).a > 0 then
+					froze = true
+					table.freeze(freezeEnv.T)
+				end
+				return nil
+			end,
+			resourceLimits = false,
+		}))
+		local okFreeze, errFreeze = pcall(freezeFn)
+		sert.eq(froze, true)
+		sert.eq(okFreeze, false)
+		expect(string.find(tostring(errFreeze), "readonly", 1, true) ~= nil, tostring(errFreeze))
+
+		-- 3. Mid-loop setmetatable(t, mt) via interrupt triggers __newindex
+		local mtEnv = VM.createEnvironment()
+		local attached = false
+		local newindexHits = 0
+		local mtSrc = [[
+			T = { a = 0 }
+			for i = 1, 200 do
+				T.a = (T.a + i) % 10000
+				if i == 150 then
+					T.extra = 1
+				end
+			end
+			return T.a
+		]]
+		local mtBc = assert(Parser.compile(mtSrc, { optimizationLevel = 2 })) :: string
+		local mtFn = assert(VM.loadBytecode(mtBc, {
+			env = mtEnv,
+			interruptInterval = 20,
+			interrupt = function(): boolean?
+				if not attached and type(mtEnv.T) == "table" and (mtEnv.T :: any).a > 0 then
+					attached = true
+					setmetatable(mtEnv.T, {
+						__newindex = function(tbl, k, v)
+							newindexHits += 1
+							rawset(tbl, k, v)
+						end,
+					})
+				end
+				return nil
+			end,
+			resourceLimits = false,
+		}))
+		local mtRes = mtFn()
+		sert.eq(attached, true)
+		sert.eq(newindexHits, 1)
+		sert.eq(mtRes, 100)
+	end)
+
+	test("unguarded raw host errors report exact line numbers and FORGLOOP inext validates control variable", function()
+		-- 1. math.isnan returns boolean -> s += math.isnan(i) fails on exact line (line 5, not line 1)
+		local isnanSrc = table.concat({
+			"local s = 0",
+			"local _a = 1",
+			"local _b = 2",
+			"for i = 1, 5 do",
+			"	s += math.isnan(i)",
+			"end",
+			"return s",
+		}, "\n")
+		local isnanFn = assert(
+			VM.loadBytecode(
+				assert(Parser.compile(isnanSrc, { optimizationLevel = 2 })) :: string,
+				{ name = "=isnan_line", resourceLimits = false }
+			)
+		)
+		local okIsnan, errIsnan = pcall(isnanFn)
+		sert.eq(okIsnan, false)
+		expect(string.find(tostring(errIsnan), "isnan_line:5:", 1, true) ~= nil, tostring(errIsnan))
+
+		-- 2. math.min(i, "bad") fails on exact line (line 5)
+		local minSrc = table.concat({
+			"local s = 0",
+			"local _a = 1",
+			"local _b = 2",
+			"for i = 1, 5 do",
+			'	s += math.min(i, "bad")',
+			"end",
+			"return s",
+		}, "\n")
+		local minFn = assert(
+			VM.loadBytecode(
+				assert(Parser.compile(minSrc, { optimizationLevel = 2 })) :: string,
+				{ name = "=min_line", resourceLimits = false }
+			)
+		)
+		local okMin, errMin = pcall(minFn)
+		sert.eq(okMin, false)
+		expect(string.find(tostring(errMin), "min_line:5:", 1, true) ~= nil, tostring(errMin))
+
+		-- 3. FORGLOOP inext with non-number control variable
+		local inextSrc = [[
+			local inext = ipairs({})
+			local sum = 0
+			for i, v in inext, { 10, 20 }, "bad" do
+				sum += i + v
+			end
+			return sum
+		]]
+		local inextFn = assert(
+			VM.loadBytecode(
+				assert(Parser.compile(inextSrc, { optimizationLevel = 2 })) :: string,
+				{ name = "=inext_ctrl", resourceLimits = false }
+			)
+		)
+		local okInext, errInext = pcall(inextFn)
+		sert.eq(okInext, false)
+		expect(
+			string.find(tostring(errInext), "invalid argument #2", 1, true) ~= nil
+				and string.find(tostring(errInext), "number expected, got string", 1, true) ~= nil,
+			tostring(errInext)
+		)
+	end)
+
+	test("execBinarySlowOrMm prefers userdata LHS __add over table RHS __add", function()
+		local ud = newproxy(true)
+		local udMt = getmetatable(ud)
+		udMt.__add = function(_a: any, _b: any)
+			return "userdata-won"
+		end
+		local tbl = setmetatable({}, {
+			__add = function(_a: any, _b: any)
+				return "table-won"
+			end,
+		})
+		local src = [[
+			return function(a, b)
+				return a + b
+			end
+		]]
+		local bc = assert(Parser.compile(src, { optimizationLevel = 2 })) :: string
+		local fn = assert(VM.loadBytecode(bc, { resourceLimits = false }))()
+		sert.eq(fn(ud, tbl), "userdata-won")
+		local fnGuarded = assert(VM.loadBytecode(bc, { instructionLimit = 5000 }))()
+		sert.eq(fnGuarded(ud, tbl), "userdata-won")
+	end)
+
+	test(
+		"pooled frame fPc and chargeMemory report exact error lines on next, DUPTABLE, NEWTABLE, NEWCLOSURE",
+		function()
+			-- 1. next invalid key on line 5
+			local nextSrc = table.concat({
+				"local function run(t)",
+				"	local acc = 0",
+				"	local _pad = 1",
+				"	-- line 4",
+				'	for k, v in next, t, "missing_key" do',
+				"		acc += 1",
+				"	end",
+				"	return acc",
+				"end",
+				"return run({ a = 1 })",
+			}, "\n")
+			local nextFn = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(nextSrc, { optimizationLevel = 2 })) :: string,
+					{ name = "=next_line", resourceLimits = false }
+				)
+			)
+			local okNext, errNext = pcall(nextFn)
+			sert.eq(okNext, false)
+			expect(string.find(tostring(errNext), "next_line:5:", 1, true) ~= nil, tostring(errNext))
+
+			-- 2. chargeMemory line accuracy for DUPTABLE, NEWTABLE, NEWCLOSURE via dead coroutine traceback
+			local dupSrc = table.concat({
+				"local keep = {}",
+				"for i = 1, 200 do",
+				"	local _x = i",
+				"	keep[i] = { a = 1, b = 2, c = 3, d = 4 }",
+				"end",
+			}, "\n")
+			local dupCo = coroutine.create(
+				assert(
+					VM.loadBytecode(
+						assert(Parser.compile(dupSrc, { optimizationLevel = 2 })) :: string,
+						{ name = "=dup_mem", resourceLimits = { maxMemoryBytes = 1024 } }
+					)
+				)
+			)
+			local okDup, errDup = coroutine.resume(dupCo)
+			sert.eq(okDup, false)
+			expect(string.find(tostring(errDup), "memory limit exceeded", 1, true) ~= nil, tostring(errDup))
+			local dupTb = VM.traceback(dupCo)
+			expect(string.find(dupTb, "dup_mem:4", 1, true) ~= nil, dupTb)
+
+			local newTblSrc = table.concat({
+				"local keep = {}",
+				"for i = 1, 200 do",
+				"	local _x = i",
+				"	local _y = i + 1",
+				"	keep[i] = { i, i + 1, i + 2, i + 3 }",
+				"end",
+			}, "\n")
+			local ntCo = coroutine.create(
+				assert(
+					VM.loadBytecode(
+						assert(Parser.compile(newTblSrc, { optimizationLevel = 2 })) :: string,
+						{ name = "=nt_mem", resourceLimits = { maxMemoryBytes = 1024 } }
+					)
+				)
+			)
+			local okNt, errNt = coroutine.resume(ntCo)
+			sert.eq(okNt, false)
+			expect(string.find(tostring(errNt), "memory limit exceeded", 1, true) ~= nil, tostring(errNt))
+			local ntTb = VM.traceback(ntCo)
+			expect(string.find(ntTb, "nt_mem:5", 1, true) ~= nil, ntTb)
+
+			local newClSrc = table.concat({
+				"local keep = {}",
+				"for i = 1, 200 do",
+				"	local x = i",
+				"	local _z = i",
+				"	local _w = i",
+				"	keep[i] = function() return x end",
+				"end",
+			}, "\n")
+			local ncCo = coroutine.create(
+				assert(
+					VM.loadBytecode(
+						assert(Parser.compile(newClSrc, { optimizationLevel = 2 })) :: string,
+						{ name = "=nc_mem", resourceLimits = { maxMemoryBytes = 1024 } }
+					)
+				)
+			)
+			local okNc, errNc = coroutine.resume(ncCo)
+			sert.eq(okNc, false)
+			expect(string.find(tostring(errNc), "memory limit exceeded", 1, true) ~= nil, tostring(errNc))
+			local ncTb = VM.traceback(ncCo)
+			expect(string.find(ncTb, "nc_mem:6", 1, true) ~= nil, ncTb)
+		end
+	)
+
+	test(
+		"VOP_POWK k == 0.5 matches upstream Luau sqrt parity on -math.huge and -0.0 in Threaded and Dispatch",
+		function()
+			local powBc = assert(Parser.compile(
+				[[
+				return function(x)
+					return x ^ 0.5
+				end
+			]],
+				{ optimizationLevel = 2 }
+			)) :: string
+			local powFn = assert(VM.loadBytecode(powBc, { resourceLimits = false }))()
+			local powInf = powFn(-math.huge)
+			sert.eq(powInf ~= powInf, true)
+			local powNegZero = powFn(-0.0)
+			sert.eq(powNegZero, 0)
+			sert.eq(1 / powNegZero < 0, true)
+
+			local powDispFn = assert(VM.loadBytecode(powBc, { onLine = function() end, resourceLimits = false }))()
+			local powDispInf = powDispFn(-math.huge)
+			sert.eq(powDispInf ~= powDispInf, true)
+			local powDispNegZero = powDispFn(-0.0)
+			sert.eq(powDispNegZero, 0)
+			sert.eq(1 / powDispNegZero < 0, true)
+		end
+	)
+
+	test("LBF_SELECT_VARARG fractional negative, PureDagForn 2^53, and FORNLOOP_SLOW budget", function()
+		-- 1. LBF_SELECT_VARARG fractional negative index
+		local selBc = assert(Parser.compile(
+			[[
+				local function f(i, ...)
+					return select(i, ...)
+				end
+				return f
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local selFn = assert(VM.loadBytecode(selBc, { resourceLimits = false }))()
+		sert.eq(selFn("#", 10, 20), 2)
+		sert.eq(selFn(1.9, 10, 20), 10)
+		sert.eq(selFn(-1.5, 10, 20), 20)
+		local okSel, errSel = pcall(selFn, -0.5, 10, 20)
+		sert.eq(okSel, false)
+		expect(
+			string.find(tostring(errSel), "argument #1 to 'select' (index out of range)", 1, true) ~= nil,
+			tostring(errSel)
+		)
+
+		-- 2. IEEE-754 bit-exactness in PureDagForn (no float reassociation at 2^52 and 2^53)
+		local dagSrc = [[
+			local function exact52()
+				local s = 0
+				local base = 2 ^ 52
+				for i = base, base, 1 do
+					s += (i + 0.5) + 0.5
+				end
+				return s == base
+			end
+			local function exact53()
+				local s = 0
+				local base = 2 ^ 53
+				for i = base, base, 2 do
+					s = (i + 1) + 1
+				end
+				return s == base
+			end
+			return exact52() and exact53()
+		]]
+		local dagBc = assert(Parser.compile(dagSrc, { optimizationLevel = 2 })) :: string
+		sert.eq(assert(VM.loadBytecode(dagBc, { resourceLimits = false }))(), true)
+		sert.eq(assert(VM.loadBytecode(dagBc, { instructionLimit = 5000 }))(), true)
+
+		-- 3. VOP_FORNLOOP_SLOW preceded by 50 LOADNs does not overcharge prefix under instructionLimit = 500
+		local prefixLines: { string } = { "local acc = 0" }
+		for k = 1, 50 do
+			table.insert(prefixLines, `local v{k} = {k}`)
+		end
+		table.insert(prefixLines, "local step = 0.5")
+		table.insert(prefixLines, "for i = 1, 20, step do")
+		table.insert(prefixLines, "	acc += i")
+		table.insert(prefixLines, "end")
+		table.insert(prefixLines, "return acc + v1 + v50")
+		local slowForSrc = table.concat(prefixLines, "\n")
+		local slowForBc = assert(Parser.compile(slowForSrc, { optimizationLevel = 2 })) :: string
+		local slowForFn = assert(VM.loadBytecode(slowForBc, { instructionLimit = 500, resourceLimits = false }))
+		local okSlowFor, resSlowFor = pcall(slowForFn)
+		sert.eq(okSlowFor, true)
+		local expectedAcc = 0
+		for i = 1, 20, 0.5 do
+			expectedAcc += i
+		end
+		sert.eq(resSlowFor, expectedAcc + 51)
+	end)
+
+	test("VM.classifyError covers parser/compiler limit errors, preloadCoreSubmodules, and LBF_TABLE_CREATE", function()
+		local cases: { { string } } = {
+			{ "Parse cancelled", "cancelled" },
+			{ "Exceeded allowed recursion depth", "syntax" },
+			{ "Reached error limit", "syntax" },
+			{ "Out of local registers", "compile" },
+			{ "Out of upvalue registers", "compile" },
+			{ "Out of registers", "compile" },
+			{ "Exceeded closure limit", "compile" },
+			{ "Exceeded userdata type limit", "compile" },
+		}
+		for _, pair in cases do
+			sert.eq(Parser.VM.classifyError(pair[1]), pair[2])
+			sert.eq(VM.classifyError("chunk:1: " .. pair[1]), pair[2])
+		end
+
+		-- Threaded.preloadCoreSubmodules helper works cleanly
+		local Threaded = require("../src/VM/Threaded")
+		Threaded.preloadCoreSubmodules()
+
+		-- LBF_TABLE_CREATE fastcall inside a loop + negative/oversize/maxTableSize fallback
+		local tcSrc = [[
+			return function(n, reps)
+				local last = nil
+				for _ = 1, reps do
+					last = table.create(n)
+				end
+				return last
+			end
+		]]
+		local tcBc = assert(Parser.compile(tcSrc, { optimizationLevel = 2 })) :: string
+		local tcFn = assert(VM.loadBytecode(tcBc, { resourceLimits = false }))()
+		local t4 = tcFn(4, 10)
+		sert.eq(type(t4), "table")
+		sert.eq(#t4, 0)
+		-- Fractional negative (-0.5) hits > -1 fastpath -> empty table
+		local tFrac = tcFn(-0.5, 2)
+		sert.eq(type(tFrac), "table")
+		-- Large (> 65536) hits fallback cleanly
+		local tBig = tcFn(70000, 1)
+		sert.eq(type(tBig), "table")
+		-- Negative <= -1 hits fallback error
+		local okNeg = pcall(tcFn, -5, 1)
+		sert.eq(okNeg, false)
+		-- Respects maxTableSize when resourceLimits.maxTableSize is set (without maxMemoryBytes)
+		local tcLimFn = assert(VM.loadBytecode(tcBc, { resourceLimits = { maxTableSize = 2 } }))()
+		sert.eq(type(tcLimFn(2, 2)), "table")
+		local okOver, errOver = pcall(tcLimFn, 4, 1)
+		sert.eq(okOver, false)
+		expect(string.find(tostring(errOver), "table size limit exceeded", 1, true) ~= nil, tostring(errOver))
+	end)
+
+	test("multi-arity calls, LoopKernels ipairs/global/DAG tiers, FASTCALL2K, and bytecode Dispatch paths", function()
+		-- 1. Non-inlinable arity 3 & 4 calls via both VOP_CALL and VOP_GETTABLEKS_CALL (prefixOp ~= nil)
+		--    into 1..5 param functions + 1..4 varargs + guarded NAMECALL_CALL
+		local aritySrc = [[
+			local fns: { [any]: any } = {
+				p1 = function(a) return a or 0 end,
+				p2 = function(a, b) return (a or 0) + (b or 0) end,
+				p3 = function(a, b, c) return (a or 0) + (b or 0) + (c or 0) end,
+				p4 = function(a, b, c, d) return (a or 0) + (b or 0) + (c or 0) + (d or 0) end,
+				p5 = function(a, b, c, d, e) return (a or 0) + (b or 0) + (c or 0) + (d or 0) + (e or 0) end,
+				v0 = function(...) return select("#", ...) end,
+				v1 = function(a, ...) return (a or 0) + select("#", ...) end,
+				v2 = function(a, b, ...) return (a or 0) + (b or 0) + select("#", ...) end,
+				v3 = function(a, b, c, ...) return (a or 0) + (b or 0) + (c or 0) + select("#", ...) end,
+			}
+			local MT = {}
+			MT.__index = MT
+			function MT:m1() return self.v end
+			function MT:m2(a) return self.v + (a or 0) end
+			function MT:m3(a, b) return self.v + (a or 0) + (b or 0) end
+			local obj = setmetatable({ v = 10 }, MT)
+			local sum = 0
+			for _ = 1, 2 do
+				local p1, p2, p3, p4, p5, v0, v1, v2, v3 = fns.p1, fns.p2, fns.p3, fns.p4, fns.p5, fns.v0, fns.v1, fns.v2, fns.v3
+				sum += p1(1, 2, 3) + p2(1, 2, 3) + p3(1, 2, 3) + p4(1, 2, 3) + p5(1, 2, 3)
+				sum += p1(1, 2, 3, 4) + p2(1, 2, 3, 4) + p3(1, 2, 3, 4) + p4(1, 2, 3, 4) + p5(1, 2, 3, 4)
+				sum += v0(1, 2, 3, 4) + v0(1, 2, 3) + v0(1, 2) + v0(1)
+				sum += v1(1, 2, 3, 4) + v1(1, 2, 3) + v2(1, 2, 3, 4) + v3(1, 2, 3, 4)
+				-- Also exercise VOP_GETTABLEKS_CALL (prefixOp ~= nil -> pushFastArgsAndSwitch)
+				sum += fns.p1(1, 2, 3) + fns.p2(1, 2, 3) + fns.p3(1, 2, 3) + fns.p4(1, 2, 3) + fns.p5(1, 2, 3)
+				sum += fns.p1(1, 2, 3, 4) + fns.p2(1, 2, 3, 4) + fns.p3(1, 2, 3, 4) + fns.p4(1, 2, 3, 4) + fns.p5(1, 2, 3, 4)
+				sum += fns.v0(1, 2, 3, 4) + fns.v0(1, 2, 3) + fns.v0(1, 2) + fns.v0(1)
+				sum += fns.v1(1, 2, 3, 4) + fns.v1(1, 2, 3) + fns.v2(1, 2, 3, 4) + fns.v3(1, 2, 3, 4)
+				sum += obj:m1() + obj:m2() + obj:m3() + obj:m1(5) + obj:m2(5) + obj:m3(5)
+			end
+			return sum
+		]]
+		local arityBc = assert(Parser.compile(aritySrc, { optimizationLevel = 2 })) :: string
+		local ar1 = assert(VM.loadBytecode(arityBc, { resourceLimits = false }))()
+		local ar2 = assert(VM.loadBytecode(arityBc, { instructionLimit = 50000 }))()
+		sert.eq(ar1, ar2)
+
+		-- 2. LoopKernels: exported non-inlinable functions so computeOutsideReads allows every host-loop kernel
+		local kernelsSrc = [[
+			return {
+				sumIpairsIV = function(t, init)
+					local s = init
+					for i, v in ipairs(t) do
+						s += i + v
+					end
+					return s
+				end,
+				sumIpairsV = function(t, init)
+					local s = init
+					for i, v in ipairs(t) do
+						s += v
+					end
+					return s
+				end,
+				sumIpairsI = function(t, init)
+					local s = init
+					for i, v in ipairs(t) do
+						s += i
+					end
+					return s
+				end,
+				runGlobalForn = function(n)
+					for i = 1, n do
+						G = G + i
+					end
+					return G
+				end,
+				dagSum2 = function(n)
+					local s = 0
+					for i = 1, n do
+						s += (i + 1) + (i + 2)
+					end
+					return s
+				end,
+				dagSum3 = function(n)
+					local s = 0
+					for i = 1, n do
+						s += (i + 1) + ((i + 2) + 3)
+					end
+					return s
+				end,
+			}
+		]]
+		local kernelsBc = assert(Parser.compile(kernelsSrc, { optimizationLevel = 2 })) :: string
+		local addMt = {
+			__add = function(a: any, b: any)
+				return (if type(a) == "table" then a.v else a) + (if type(b) == "table" then b.v else b)
+			end,
+		}
+		local tNum = { 10, 20, 30, 40 }
+		local tBail = { 10, setmetatable({ v = 20 }, addMt), 30 }
+		for _, opts in { { resourceLimits = false }, { instructionLimit = 50000 } } :: { any } do
+			local env = VM.createEnvironment()
+			local loadOpts = table.clone(opts)
+			loadOpts.env = env
+			local ks = assert(VM.loadBytecode(kernelsBc, loadOpts))()
+			sert.eq(ks.sumIpairsIV(tNum, 0), 110)
+			sert.eq(ks.sumIpairsV(tNum, 0), 100)
+			sert.eq(ks.sumIpairsI(tNum, 0), 10)
+			sert.eq(ks.sumIpairsIV(tBail, 0), 66)
+			sert.eq(ks.sumIpairsV(tBail, 0), 60)
+			sert.eq(ks.sumIpairsIV(tNum, setmetatable({ v = 0 }, addMt)), 110)
+			sert.eq(ks.sumIpairsV(tNum, setmetatable({ v = 0 }, addMt)), 100)
+			env.G = 0
+			sert.eq(ks.runGlobalForn(20), 210)
+			env.G = setmetatable({ v = 0 }, addMt)
+			sert.eq(ks.runGlobalForn(5), 15)
+			sert.eq(ks.dagSum2(10), 140)
+			sert.eq(ks.dagSum3(10), 170)
+		end
+
+		-- 3. VOP_FASTCALL2K (math.min/math.max/bit32.band with constant 2nd arg) + non-number fallback
+		local fc2kSrc = [[
+			local function f(x)
+				return math.min(x, 10) + math.max(x, 0) + bit32.band(x, 255)
+			end
+			local a = f(7)
+			local ok = pcall(function() return f("bad" :: any) end)
+			return a, ok
+		]]
+		local fc2kBc = assert(Parser.compile(fc2kSrc, { optimizationLevel = 2 })) :: string
+		local fcA, fcOk = assert(VM.loadBytecode(fc2kBc, { resourceLimits = false }))()
+		sert.eq(fcA, 21)
+		sert.eq(fcOk, false)
+
+		-- 4. ThreadedCold SETLIST slow path (metatable __newindex) & FORGPREP_INEXT/NEXT slow path (__iter)
+		local coldSlowSrc = [[
+			local function mkList(...)
+				return { ... }
+			end
+			local a, b, c = 1, 2, 3
+			local t = { a, b, c }
+			local s = 0
+			local iterObj = setmetatable({ 10, 20, 30 }, {
+				__iter = function(self)
+					local i = 0
+					return function()
+						i += 1
+						local v = self[i]
+						if v ~= nil then
+							return i, v
+						end
+						return nil
+					end
+				end,
+			})
+			for i, v in iterObj do
+				s += i + v
+			end
+			local okBadIter = pcall(function()
+				for _ in (123 :: any) do
+				end
+			end)
+			return #mkList(1, 2, 3), t[1] + t[2] + t[3], s, okBadIter
+		]]
+		local coldSlowBc = assert(Parser.compile(coldSlowSrc, { optimizationLevel = 2 })) :: string
+		for _, opts in
+			{
+				{ resourceLimits = false },
+				{ instructionLimit = 50000, resourceLimits = { maxMemoryBytes = 1024 * 64 } },
+			} :: { any }
+		do
+			local lLen, tSum, iSum, okBad = assert(VM.loadBytecode(coldSlowBc, opts))()
+			sert.eq(lLen, 3)
+			sert.eq(tSum, 6)
+			sert.eq(iSum, 66)
+			sert.eq(okBad, false)
+		end
+
+		-- 5. Bytecode Dispatch paths (DUPCLOSURE cache with LCT_VAL/LCT_UPVAL/LCT_REF & -0.0/+0.0,
+		--    NAMECALL_CALL, GETTABLEKS_CALL, GETGLOBAL/SETGLOBAL slow paths, pcall/error)
+		local covSrc = [[
+			local function makeDupVal(tag)
+				local function inner() return tag end
+				return inner
+			end
+			local function makeDupUpval(tag)
+				local function mid()
+					local function inner() return tag end
+					return inner
+				end
+				return mid()
+			end
+			local function makeDupRef(tag)
+				local function inner(d) tag += d return tag end
+				return inner
+			end
+			local c1 = makeDupVal(7)
+			local c2 = makeDupVal(7)
+			local c3 = makeDupVal(0.0)
+			local c4 = makeDupVal(-0.0)
+			local u1 = makeDupUpval(9)
+			local u2 = makeDupUpval(9)
+			local rRef1 = makeDupRef(1)
+			local rRef2 = makeDupRef(1)
+			local ok1, e1 = pcall(function() error("boom") end)
+			local ok2, e2 = pcall(function() error(12345) end)
+			local ok3, e3 = pcall(function() error("raw", 0) end)
+			local ok4, e4 = pcall(function() error({ code = 9 }) end)
+			local MT = { __index = { add = function(self, x) return self.v + x end } }
+			local o = setmetatable({ v = 10 }, MT)
+			local r = o:add(5)
+			local dyn = setmetatable({ v = 3 }, {
+				__index = function(_, k)
+					if k == "mul" then return function(s, x) return s.v * x end end
+					if k == "val" then return 11 end
+					return nil
+				end,
+			})
+			local rDyn = dyn:mul(4)
+			local okMiss = pcall(function() return (dyn :: any):missingMethod() end)
+			local t = { fn = function(x) return x * 2 end }
+			local r2 = t.fn(6)
+			local r3 = dyn.val
+			G_DISP = 5
+			local gVal = G_DISP + CUSTOM_G
+			return c1() + c2() + (1 / c3() > 0 and 1 or 0) + (1 / c4() < 0 and 1 or 0) + u1() + u2() + rRef1(2) + rRef2(3) + r + rDyn + r2 + r3 + gVal,
+				ok1, e1, ok2, e2, ok3, e3, ok4, e4.code, okMiss
+		]]
+		local covBc = assert(Parser.compile(covSrc, { optimizationLevel = 2 })) :: string
+		local dispGlobals: { [string]: any } = { CUSTOM_G = 13 }
+		local covFn = assert(VM.loadBytecode(covBc, {
+			name = "=cov_disp",
+			onLine = function() end,
+			getGlobal = function(k, env)
+				if dispGlobals[k] ~= nil then
+					return dispGlobals[k]
+				end
+				return env[k]
+			end,
+			setGlobal = function(k, v, env)
+				dispGlobals[k] = v
+				env[k] = v
+			end,
+			resourceLimits = { maxMemoryBytes = 1024 * 64 },
+		}))
+		local tot, ok1, e1, ok2, e2, ok3, e3, ok4, code4, okMiss = covFn()
+		sert.eq(tot, 14 + 1 + 1 + 18 + 3 + 4 + 15 + 12 + 12 + 11 + 18)
+		sert.eq(ok1, false)
+		expect(string.find(tostring(e1), "boom", 1, true) ~= nil, tostring(e1))
+		sert.eq(ok2, false)
+		expect(string.find(tostring(e2), "12345", 1, true) ~= nil, tostring(e2))
+		sert.eq(ok3, false)
+		sert.eq(e3, "raw")
+		sert.eq(ok4, false)
+		sert.eq(code4, 9)
+		sert.eq(okMiss, false)
+
+		-- Bytecode-mode error string exceeding maxStringLength
+		local longErrBc = assert(
+			Parser.compile('return pcall(function() error(string.rep("x", 30)) end)', { optimizationLevel = 2 })
+		) :: string
+		local longErrFn = assert(VM.loadBytecode(longErrBc, {
+			name = "=cov_strlim",
+			onLine = function() end,
+			resourceLimits = { maxStringLength = 16 },
+		}))
+		local okLong, errLong = longErrFn()
+		sert.eq(okLong, false)
+		expect(string.find(tostring(errLong), "string length limit exceeded", 1, true) ~= nil, tostring(errLong))
+	end)
+
+	test("VM Dispatch, LoopKernels DAG/fusion, and ThreadedCold/Lower edge-path coverage", function()
+		-- 1. LoopKernels PureDagForn (fc1(fc1), fc1(inner*k), fc2(af, kb), fc2(af, bf), linear sums at -O1),
+		--    MOP_AFFINE_K inside specialized forn, SUBK/ADDK + CALL fusion, and ADDK_FORNLOOP inside outsideReads
+		local dagSrc = [[
+			return {
+				fc1Chain = function(n)
+					local s = 0
+					for i = 1, n do
+						s += math.floor(math.sqrt(i))
+					end
+					return s
+				end,
+				fc1Scaled = function(n)
+					local s = 0
+					for i = 1, n do
+						s += math.floor((i + 1) * 0.5)
+					end
+					return s
+				end,
+				fc2K = function(n)
+					local s = 0
+					for i = 1, n do
+						s += math.min(i + 1, 5)
+					end
+					return s
+				end,
+				fc2Var = function(n)
+					local s = 0
+					for i = 1, n do
+						s += math.min(i + 1, i * 2)
+					end
+					return s
+				end,
+				lin2 = function(n)
+					local s = 0
+					for i = 1, n do
+						local a = i + 1
+						local b = i + 2
+						s += a + b
+					end
+					return s
+				end,
+				lin3 = function(n)
+					local s = 0
+					for i = 1, n do
+						local a = i + 1
+						local b = i + 2
+						local c = b + 3
+						s += a + c
+					end
+					return s
+				end,
+				specAffine = function(t, n)
+					for i = 1, n do
+						t.a = (t.a * 3 + 1) % 97
+					end
+					return t.a
+				end,
+				specAffineSub = function(t, n)
+					for i = 1, n do
+						t.a = (t.a * 3 - 1) % 97
+					end
+					return t.a
+				end,
+				subkCall = function(n)
+					local function down(x)
+						if x <= 0 then
+							return 0
+						end
+						return down(x - 1) + 1
+					end
+					return down(n)
+				end,
+				addkCall = function(n)
+					local function up(x)
+						if x >= 5 then
+							return x
+						end
+						return up(x + 1)
+					end
+					return up(n)
+				end,
+				twoLoops = function(n)
+					local s = 0
+					for _ = 1, n do
+						s += 1
+					end
+					for i = 1, n do
+						s += i
+					end
+					return s
+				end,
+				affineNum = function(x)
+					return x * 2 - 1, x * 2 + 1
+				end,
+			}
+		]]
+		for _, opt in { 1, 2 } do
+			local dagBc = assert(Parser.compile(dagSrc, { optimizationLevel = opt })) :: string
+			for _, opts in { { resourceLimits = false }, { instructionLimit = 50000 } } :: { any } do
+				local ks = assert(VM.loadBytecode(dagBc, opts))()
+				sert.eq(ks.fc1Chain(9), 1 + 1 + 1 + 2 + 2 + 2 + 2 + 2 + 3)
+				sert.eq(ks.fc1Scaled(4), 1 + 1 + 2 + 2)
+				sert.eq(ks.fc2K(6), 2 + 3 + 4 + 5 + 5 + 5)
+				sert.eq(ks.fc2Var(4), 2 + 3 + 4 + 5)
+				sert.eq(ks.lin2(5), 45)
+				sert.eq(ks.lin3(5), 60)
+				sert.eq(type(ks.specAffine({ a = 1 }, 5)), "number")
+				sert.eq(type(ks.specAffineSub({ a = 2 }, 5)), "number")
+				sert.eq(ks.subkCall(4), 4)
+				sert.eq(ks.addkCall(1), 5)
+				sert.eq(ks.twoLoops(5), 20)
+				local aSub, aAdd = ks.affineNum(5)
+				sert.eq(aSub, 9)
+				sert.eq(aAdd, 11)
+			end
+		end
+
+		-- 2. ThreadedLower backward JUMPIF / JUMPIFNOT / JUMP under instructionLimit,
+		--    single-return pcall/normal result-count padding (cn == 0, 1, 2, >2, <0),
+		--    ThreadedCold SETLIST slow path & FORGPREP_INEXT slow path
+		local flowSrc = [[
+			local function one()
+				return 42
+			end
+			local function multiPcallRet()
+				local ok1 = pcall(one)
+				local ok2, v2, v3 = pcall(one)
+				pcall(one)
+				local a, b, c = one()
+				local function tailPcall()
+					return pcall(one)
+				end
+				local function tailOne()
+					return one()
+				end
+				local tok, tv = tailPcall()
+				local tv2 = tailOne()
+				return ok1, ok2, v2, v3, a, b, c, tok, tv, tv2
+			end
+			local function loops()
+				local n = 0
+				repeat
+					n += 1
+				until n >= 10
+				local m = 0
+				repeat
+					m += 1
+				until not (m < 10)
+				local k = 0
+				while true do
+					k += 1
+					if k >= 10 then
+						break
+					end
+				end
+				return n, m, k
+			end
+			local function customIpairs()
+				local orig = ipairs
+				local okBad = pcall(function()
+					ipairs = function() return 123, {}, 0 end
+					for i, v in ipairs({}) do
+					end
+				end)
+				ipairs = orig
+				return okBad
+			end
+			return multiPcallRet, loops, customIpairs
+		]]
+		local flowBc = assert(Parser.compile(flowSrc, { optimizationLevel = 2 })) :: string
+		local mpr, lps, cip = assert(VM.loadBytecode(flowBc, { instructionLimit = 50000, resourceLimits = false }))()
+		local ok1, ok2, v2, v3, a, b, c, tok, tv, tv2 = mpr()
+		sert.eq(ok1, true)
+		sert.eq(ok2, true)
+		sert.eq(v2, 42)
+		sert.eq(v3, nil)
+		sert.eq(a, 42)
+		sert.eq(b, nil)
+		sert.eq(c, nil)
+		sert.eq(tok, true)
+		sert.eq(tv, 42)
+		sert.eq(tv2, 42)
+		local n, m, k = lps()
+		sert.eq(n, 10)
+		sert.eq(m, 10)
+		sert.eq(k, 10)
+		sert.eq(cip(), false)
+
+		-- 3. Bytecode Dispatch DUPCLOSURE with upvalues (LCT_UPVAL), SETLIST maxTableSize,
+		--    unguarded NAMECALL_CALL missing method, call stack overflow, nested xpcall snapshot, and throwEntryError
+		local dispDupSrc = [[
+			local X = 10
+			local Y = 0.0
+			local function mkUp()
+				return function() return X + Y end
+			end
+			local f1 = mkUp()
+			local f2 = mkUp()
+			local function innerXp()
+				return xpcall(function()
+					error("inner-xp")
+				end, function(e)
+					return "handled:" .. tostring(e)
+				end)
+			end
+			local xok, xres = xpcall(function()
+				local okI, rI = innerXp()
+				error("outer:" .. tostring(okI) .. ":" .. tostring(rI))
+			end, function(e)
+				return "outer-handled:" .. tostring(e)
+			end)
+			local tMissing = {}
+			local okMiss = pcall(function()
+				return (tMissing :: any):noSuchMethod()
+			end)
+			return f1() + f2(), xok, xres, okMiss
+		]]
+		local dispDupBc = assert(Parser.compile(dispDupSrc, { optimizationLevel = 2 })) :: string
+		local dispDupFn = assert(VM.loadBytecode(dispDupBc, {
+			name = "=disp_dup",
+			onLine = function() end,
+			resourceLimits = false,
+		}))
+		local dSum, xok, xres, okMiss = dispDupFn()
+		sert.eq(dSum, 20)
+		sert.eq(xok, false)
+		expect(string.find(tostring(xres), "outer-handled:", 1, true) ~= nil, tostring(xres))
+		sert.eq(okMiss, false)
+
+		-- Bytecode Dispatch SETLIST exceeding maxTableSize
+		local setlistBc = assert(
+			Parser.compile("local a, b, c, d = 1, 2, 3, 4; return { a, b, c, d }", { optimizationLevel = 2 })
+		) :: string
+		local setlistFn = assert(VM.loadBytecode(setlistBc, {
+			name = "=disp_setlist",
+			onLine = function() end,
+			resourceLimits = { maxTableSize = 2 },
+		}))
+		local okSl, errSl = pcall(setlistFn)
+		sert.eq(okSl, false)
+		expect(string.find(tostring(errSl), "table size limit exceeded", 1, true) ~= nil, tostring(errSl))
+
+		-- Bytecode Dispatch call stack overflow + throwEntryError on already-aborted context
+		local recBc = assert(
+			Parser.compile("local function r(n) return r(n + 1) end; return r", { optimizationLevel = 2 })
+		) :: string
+		local recFn = assert(VM.loadBytecode(recBc, {
+			name = "=disp_rec",
+			onLine = function() end,
+			callLimit = 20,
+			resourceLimits = false,
+		}))()
+		local okRec, errRec = pcall(recFn, 1)
+		sert.eq(okRec, false)
+		expect(string.find(tostring(errRec), "stack overflow", 1, true) ~= nil, tostring(errRec))
+
+		-- Already-aborted bytecode closure triggers throwEntryError on re-invocation
+		local abortBc =
+			assert(Parser.compile("return function() local s = 0 for i = 1, 1000 do s += i end return s end", {
+				optimizationLevel = 2,
+			})) :: string
+		local abortFn = assert(VM.loadBytecode(abortBc, {
+			name = "=disp_abort",
+			onLine = function() end,
+			instructionLimit = 20,
+			resourceLimits = false,
+		}))()
+		local okAb1 = pcall(abortFn)
+		local okAb2, errAb2 = pcall(abortFn)
+		sert.eq(okAb1, false)
+		sert.eq(okAb2, false)
+		expect(string.find(tostring(errAb2), "instruction limit", 1, true) ~= nil, tostring(errAb2))
+	end)
+
+	test("Bytecode Dispatch (onBreak, hasLineHook=false) & LoopKernels multi-accumulator micro-op coverage", function()
+		-- 1. Bytecode Dispatch with onBreak (hasLineHook == false) covers fused loops, LOADN_JUMPIFCMP,
+		--    AFFINE_K, ADDK_JUMPBACK, NAMECALL_CALL, GETTABLEKS_CALL, pcall inside xpcall, cross-context __add
+		local dispSrc = [[
+			local function fusedLoops(n, d)
+				local s1 = 0
+				for _ = 1, n do
+					s1 = s1 + 1
+				end
+				local s2 = 0
+				for _ = 1, n do
+					s2 = s2 + d
+				end
+				local s3 = 0
+				local i = 0
+				while i < n do
+					i = i + 1
+					s3 = s3 + 1
+				end
+				local a1 = n * 3 + 2
+				local a2 = n * 3 - 2
+				local cmp = 0
+				if n < 5 then cmp += 1 end
+				if n <= 5 then cmp += 2 end
+				if n > 3 then cmp += 4 end
+				if n >= 5 then cmp += 8 end
+				if n == 5 then cmp += 16 end
+				if n ~= 4 then cmp += 32 end
+				local t = { f = function(x) return x + 1 end }
+				local mt = { __index = { m = function(self, x) return self.v + x end } }
+				local o = setmetatable({ v = 10 }, mt)
+				local xok, xres = xpcall(function()
+					local pok, pv = pcall(function() return 7 end)
+					return pok and pv or 0
+				end, function(e) return e end)
+				local missing = {}
+				local okMiss = pcall(function() return (missing :: any):nope() end)
+				local okBadCall = pcall(function() return (missing :: any).nope() end)
+				return s1 + s2 + s3 + a1 + a2 + cmp + t.f(2) + o:m(3) + (xok and xres or 0), okMiss, okBadCall
+			end
+			return fusedLoops
+		]]
+		local dispBc = assert(Parser.compile(dispSrc, { optimizationLevel = 2 })) :: string
+		for _, opts in
+			{
+				{ name = "=disp_brk_u", onBreak = function() end, resourceLimits = false },
+				{ name = "=disp_brk_g", onBreak = function() end, instructionLimit = 50000, resourceLimits = false },
+			} :: { any }
+		do
+			local fn = assert(VM.loadBytecode(dispBc, opts))()
+			local res, okMiss, okBadCall = fn(5, 2)
+			sert.eq(res, 5 + 10 + 5 + 17 + 13 + 62 + 3 + 13 + 7)
+			sert.eq(okMiss, false)
+			sert.eq(okBadCall, false)
+		end
+
+		-- Cross-context needsHostWrappers taint propagation + cross-context __add inside Dispatch (onBreak)
+		local helperBc = assert(Parser.compile(
+			[[
+				local mt = {
+					__add = function(a, b)
+						return setmetatable({ v = a.v + b.v }, getmetatable(a))
+					end,
+				}
+				return function(x)
+					return setmetatable({ v = x }, mt)
+				end, function()
+					return box
+				end
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local mkBox, getRawBox = assert(VM.loadBytecode(helperBc, {
+			env = { box = { r = rawset }, setmetatable = setmetatable, getmetatable = getmetatable },
+			onBreak = function() end,
+			resourceLimits = false,
+		}))()
+		local callerBc = assert(Parser.compile(
+			[[
+				return function(mk, getB)
+					local a = mk(10)
+					local b = mk(32)
+					local c = a + b
+					local t = getB()
+					return c.v, t.r
+				end
+			]],
+			{ optimizationLevel = 2 }
+		)) :: string
+		local callerFn = assert(VM.loadBytecode(callerBc, {
+			onBreak = function() end,
+			resourceLimits = false,
+		}))()
+		local sumV, wrappedR = callerFn(mkBox, getRawBox)
+		sert.eq(sumV, 42)
+		expect(wrappedR ~= rawset, "Dispatch return must propagate needsHostWrappers taint")
+
+		-- 2. LoopKernels multi-accumulator micro-op loop + bailout paths (MOP_FC1/FC2/SUBK/MUL/MOD/CONCAT/LEN/STRBYTE/AFFINE)
+		local mopSrc = [[
+			return {
+				arithMop = function(n, init1, init2)
+					local a, b = init1, init2
+					for i = 1, n do
+						local t = i * 2 + 1
+						local u = i * 3 - 1
+						local m = math.min(t, u)
+						local f = math.abs(i - 2)
+						a = a + (m % 7) + f
+						b = b + (t - u) * 2
+					end
+					return a, b
+				end,
+				strMop = function(n, prefix)
+					local lenSum, byteSum = 0, 0
+					for i = 1, n do
+						local s1 = tostring(i)
+						local s2 = prefix .. s1
+						local s3 = prefix .. ":" .. s1
+						lenSum += #s2 + #s3
+						byteSum += string.byte(s2) + string.byte(s3, 2)
+					end
+					return lenSum, byteSum
+				end,
+			}
+		]]
+		local mopBc = assert(Parser.compile(mopSrc, { optimizationLevel = 2 })) :: string
+		local addMt = {
+			__add = function(x: any, y: any)
+				return (if type(x) == "table" then x.v else x) + (if type(y) == "table" then y.v else y)
+			end,
+		}
+		for _, opts in { { resourceLimits = false }, { instructionLimit = 50000 } } :: { any } do
+			local ms = assert(VM.loadBytecode(mopBc, opts))()
+			local a1, b1 = ms.arithMop(6, 0, 0)
+			sert.eq(type(a1), "number")
+			sert.eq(type(b1), "number")
+			-- Trigger bailout on non-number accumulator in micro-op loop
+			local a2, b2 = ms.arithMop(3, setmetatable({ v = 0 }, addMt), 0)
+			sert.eq(type(a2), "number")
+			sert.eq(type(b2), "number")
+			local l1, by1 = ms.strMop(5, "ab")
+			sert.eq(l1 > 0, true)
+			sert.eq(by1 > 0, true)
+			-- Trigger bailout on non-string prefix in strMop
+			local okBadStr = pcall(ms.strMop, 2, {})
+			sert.eq(okBadStr, false)
+		end
+	end)
+
+	test(
+		"Bytecode Dispatch & Threaded secondary paths: cloneFunction boxed->unboxed, pcall policyEpoch, backward boolean jumps, inext wrapper",
+		function()
+			-- 1. cloneFunction from bytecode-mode closure (boxed upval) into threaded mode (unboxed immutable upval)
+			local bcClSrc = [[
+			local function mk(x)
+				return function() return x + 1 end
+			end
+			return mk(41)
+		]]
+			local bcClFn = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(bcClSrc, { optimizationLevel = 2 })) :: string,
+					{ onBreak = function() end, resourceLimits = false }
+				)
+			)()
+			local clonedThreaded = assert(VM.cloneFunction(bcClFn, nil, { resourceLimits = false }))
+			sert.eq(clonedThreaded(), 42)
+
+			-- 2. Threaded pcall catching error AFTER inner function mutated env (policyEpoch bump during pcall unwind)
+			local pcallEpochSrc = [[
+			local before = math.abs(-4)
+			local ok, err = pcall(function()
+				math = { abs = function() return 321 end }
+				error("after-mut")
+			end)
+			return before, ok, err, math.abs(-4)
+		]]
+			local peFn = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(pcallEpochSrc, { optimizationLevel = 2 })) :: string,
+					{ resourceLimits = false }
+				)
+			)
+			local peBefore, peOk, peErr, peAfter = peFn()
+			sert.eq(peBefore, 4)
+			sert.eq(peOk, false)
+			expect(string.find(tostring(peErr), "after-mut", 1, true) ~= nil, tostring(peErr))
+			sert.eq(peAfter, 321)
+
+			-- 3. Guarded backward JUMPIF / JUMPIFNOT on boolean locals + backward JUMP
+			local boolLoopSrc = [[
+			local n = 0
+			local function step()
+				n += 1
+				return n >= 5
+			end
+			local done = false
+			repeat
+				done = step()
+			until done
+			local m = 0
+			local function keepGoing()
+				m += 1
+				return m < 5
+			end
+			local keep = true
+			repeat
+				keep = keepGoing()
+			until not keep
+			return n, m
+		]]
+			local blFn = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(boolLoopSrc, { optimizationLevel = 2 })) :: string,
+					{ instructionLimit = 5000, resourceLimits = false }
+				)
+			)
+			local bn, bm = blFn()
+			sert.eq(bn, 5)
+			sert.eq(bm, 5)
+
+			-- 4. Dispatch (onBreak) DUPCLOSURE with LCT_UPVAL, non-fused VOP_NAMECALL, SETLIST existing keys limit,
+			--    forward needsHostWrappers taint (tainted caller -> clean callee), vararg callLimit, Fastcalls.inext
+			local dispExtraSrc = [[
+			local function helper() return 10 end
+			local function mkDup()
+				return function() return helper() + 1 end
+			end
+			local f1 = mkDup()
+			local f2 = mkDup()
+			local MT = { __index = { add3 = function(self, a, b, c) return self.v + a + b + c end } }
+			local o = setmetatable({ v = 5 }, MT)
+			local rNc = o:add3(1, 2, 3)
+			local tIp = { function() return 1 end, { x = 2 } }
+			local cnt = 0
+			for i, v in ipairs(tIp) do
+				cnt += i
+			end
+			return f1() + f2() + rNc + cnt
+		]]
+			local dispExtraBc = assert(Parser.compile(dispExtraSrc, { optimizationLevel = 2 })) :: string
+			local dispExtraFn = assert(VM.loadBytecode(dispExtraBc, {
+				name = "=disp_extra",
+				onBreak = function() end,
+				resourceLimits = { maxTableSize = 64 },
+			}))
+			sert.eq(dispExtraFn(), 11 + 11 + 11 + 3)
+
+			-- Dispatch SETLIST with existing hash keys exceeding maxTableSize
+			local slHashBc = assert(
+				Parser.compile(
+					"local a, b, c = 10, 20, 30; return { x = 1, y = 2, a, b, c }",
+					{ optimizationLevel = 2 }
+				)
+			) :: string
+			local slHashFn = assert(VM.loadBytecode(slHashBc, {
+				name = "=disp_sl_hash",
+				onBreak = function() end,
+				resourceLimits = { maxTableSize = 3 },
+			}))
+			local okSlH, errSlH = pcall(slHashFn)
+			sert.eq(okSlH, false)
+			expect(string.find(tostring(errSlH), "table size limit exceeded", 1, true) ~= nil, tostring(errSlH))
+
+			-- Dispatch forward taint (tainted bytecode caller -> clean bytecode callee) & already-aborted callee
+			local cleanCalleeBc =
+				assert(Parser.compile("return function(x) return x + 1 end", { optimizationLevel = 2 })) :: string
+			local cleanCallee = assert(VM.loadBytecode(cleanCalleeBc, {
+				onBreak = function() end,
+				resourceLimits = false,
+			}))()
+			local taintedCallerBc =
+				assert(Parser.compile("return function(cb, x) return cb(x) end", { optimizationLevel = 2 })) :: string
+			local taintedCaller = assert(VM.loadBytecode(taintedCallerBc, {
+				env = { raw = rawset },
+				onBreak = function() end,
+				resourceLimits = false,
+			}))()
+			sert.eq(taintedCaller(cleanCallee, 41), 42)
+
+			-- Dispatch vararg callLimit overflow
+			local vaRecBc = assert(
+				Parser.compile("local function r(...) return r(...) end; return r", { optimizationLevel = 2 })
+			) :: string
+			local vaRecFn = assert(VM.loadBytecode(vaRecBc, {
+				onBreak = function() end,
+				callLimit = 12,
+				resourceLimits = false,
+			}))()
+			local okVaRec, errVaRec = pcall(vaRecFn, 1, 2)
+			sert.eq(okVaRec, false)
+			expect(string.find(tostring(errVaRec), "call stack overflow", 1, true) ~= nil, tostring(errVaRec))
+
+			-- Dispatch nested xpcall snapshot capture via host vmXpcall -> bytecode caller -> bytecode callee error
+			local vmXp = VM.createEnvironment().xpcall :: any
+			local nestedErrBc = assert(Parser.compile(
+				[[
+				local function inner()
+					error("deep-bc-err")
+				end
+				return function()
+					return inner()
+				end
+			]],
+				{ optimizationLevel = 2 }
+			)) :: string
+			local nestedErrFn = assert(VM.loadBytecode(nestedErrBc, {
+				name = "=disp_xp_nest",
+				onBreak = function() end,
+				resourceLimits = false,
+			}))()
+			local xOk, xMsg = vmXp(nestedErrFn, function(e: any)
+				return "caught:" .. tostring(e)
+			end)
+			sert.eq(xOk, false)
+			expect(string.find(tostring(xMsg), "deep-bc-err", 1, true) ~= nil, tostring(xMsg))
+
+			-- Fastcalls.inext direct invocation (covers Fastcalls.luau inext helper)
+			local Fastcalls = require("../src/VM/Fastcalls")
+			local k1, v1 = Fastcalls.inext({
+				10,
+				{ a = 1 },
+				function()
+					return 2
+				end,
+			}, 0)
+			sert.eq(k1, 1)
+			sert.eq(v1, 10)
+			local k2, v2 = Fastcalls.inext({ 10, { a = 1 } }, 1)
+			sert.eq(k2, 2)
+			sert.eq(type(v2), "table")
+			local kEnd, vEnd = Fastcalls.inext({ 10 }, 1)
+			sert.eq(kEnd, nil)
+			sert.eq(vEnd, nil)
+
+			-- 5. Dispatch (onBreak) open upvalues sharing & partial close + DUPCLOSURE LCT_VAL & LCT_UPVAL cache hits
+			local dispUvSrc = [[
+			local function testOpenUv()
+				local outer = 10
+				local fOuter = function() return outer end
+				local innerRes = 0
+				do
+					local inner = 20
+					local g1 = function() inner += 1 return inner end
+					local g2 = function() return inner end
+					innerRes = g1() + g2()
+				end
+				outer += 5
+				return fOuter() + innerRes
+			end
+			local function helper() return 7 end
+			local dup1 = {}
+			for i = 1, 2 do
+				local function g() return helper() end
+				dup1[i] = g
+			end
+			local function outerDup()
+				local dup2 = {}
+				for i = 1, 2 do
+					local function g() return helper() end
+					dup2[i] = g
+				end
+				return dup2[1]() + dup2[2]()
+			end
+			return testOpenUv() + dup1[1]() + dup1[2]() + outerDup()
+		]]
+			local dispUvFn = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(dispUvSrc, { optimizationLevel = 2 })) :: string,
+					{ name = "=disp_uv", onBreak = function() end, resourceLimits = false }
+				)
+			)
+			sert.eq(dispUvFn(), (15 + 21 + 21) + 14 + 14)
+
+			-- 6. ThreadedCold & ThreadedLower policyEpoch recompilation via metamethods on LENGTH, CONCAT,
+			--    GETTABLE, SETTABLE, GETTABLEKS, SETTABLEKS, NAMECALL, GETGLOBAL, SETGLOBAL
+			local mmEpochSrc = [[
+			local function run(which)
+				local before = math.abs(-5)
+				local mt = {
+					__len = function()
+						math = { abs = function() return 101 end }
+						return 9
+					end,
+					__concat = function()
+						math = { abs = function() return 102 end }
+						return "cat"
+					end,
+					__index = function(_, k)
+						if k == "m" then
+							math = { abs = function() return 103 end }
+							return function(_, a, b) return a + b end
+						end
+						math = { abs = function() return 104 end }
+						return 77
+					end,
+					__newindex = function()
+						math = { abs = function() return 105 end }
+					end,
+				}
+				local obj = setmetatable({}, mt)
+				local k = "dyn"
+				if which == 1 then
+					local _ = #obj
+				elseif which == 2 then
+					local _ = obj .. "x"
+				elseif which == 3 then
+					local _ = obj[k]
+				elseif which == 4 then
+					obj[k] = 1
+				elseif which == 5 then
+					local _ = obj.prop
+				elseif which == 6 then
+					obj.prop = 1
+				else
+					local _ = obj:m(1, 2)
+				end
+				return before, math.abs(-5)
+			end
+			return run
+		]]
+			local mmEpochBc = assert(Parser.compile(mmEpochSrc, { optimizationLevel = 2 })) :: string
+			local expMm = { 101, 102, 104, 105, 104, 105, 103 }
+			for which, expVal in expMm do
+				local runMm = assert(VM.loadBytecode(mmEpochBc, { instructionLimit = 50000, resourceLimits = false }))()
+				local bVal, aVal = runMm(which)
+				sert.eq(bVal, 5)
+				sert.eq(aVal, expVal)
+			end
+
+			-- Unprotected env GETGLOBAL nil fast path, GETGLOBAL __index and SETGLOBAL __newindex policyEpoch deopt
+			local envNilSrc = "return MISSING_GLOBAL_XYZ"
+			local envNilRes = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(envNilSrc, { optimizationLevel = 2 })) :: string,
+					{ env = {}, resourceLimits = false }
+				)
+			)()
+			sert.eq(envNilRes, nil)
+
+			local envMmSrc = [[
+			setmetatable(getfenv(1), {
+				__index = function(_, k)
+					if k == "TRIGGER_GET" then
+						math = { abs = function() return 201 end }
+						return 1
+					end
+					return nil
+				end,
+				__newindex = function(t, k, v)
+					if k == "TRIGGER_SET" then
+						math = { abs = function() return 202 end }
+					else
+						rawset(t, k, v)
+					end
+				end,
+			})
+			local a = math.abs(-4)
+			local _g = TRIGGER_GET
+			local b = math.abs(-4)
+			TRIGGER_SET = 1
+			local c = math.abs(-4)
+			return a, b, c
+		]]
+			local envMm: { [any]: any } = {
+				math = math,
+				rawset = rawset,
+				setmetatable = setmetatable,
+				getfenv = getfenv,
+			}
+			local eA, eB, eC = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(envMmSrc, { optimizationLevel = 2 })) :: string,
+					{ env = envMm, instructionLimit = 50000, resourceLimits = false }
+				)
+			)()
+			sert.eq(eA, 4)
+			sert.eq(eB, 201)
+			sert.eq(eC, 202)
+
+			-- 7. Compiler disabledBuiltins option + guarded backward JUMP via continue
+			local disBc = assert(Parser.compile(
+				[[
+				local i, s = 0, 0
+				while i < 8 do
+					i += 1
+					if i == 3 then
+						continue
+					end
+					s += math.abs(-i)
+				end
+				return s
+			]],
+				{ optimizationLevel = 2, disabledBuiltins = { "math.abs" } }
+			)) :: string
+			local disFn = assert(VM.loadBytecode(disBc, { instructionLimit = 5000, resourceLimits = false }))
+			sert.eq(disFn(), 36 - 3)
+
+			-- 8. Bytecode Dispatch (onBreak) full opcode workout: GETTABLE/GETTABLEN slow/nil, SUB/MUL/MOD/DIV/IDIV/POW
+			--    metamethods, comparison metamethods, FORNLOOP_SLOW, varargs memory charge, zero-iter LoopKernels
+			local dispOpsSrc = [[
+				local mt = {}
+				mt.__sub = function(a, b) return setmetatable({ v = a.v - b.v }, mt) end
+				mt.__mul = function(a, b) return setmetatable({ v = a.v * b.v }, mt) end
+				mt.__mod = function(a, b) return setmetatable({ v = a.v % b.v }, mt) end
+				mt.__div = function(a, b) return setmetatable({ v = a.v / b.v }, mt) end
+				mt.__idiv = function(a, b) return setmetatable({ v = a.v // b.v }, mt) end
+				mt.__pow = function(a, b) return setmetatable({ v = a.v ^ b.v }, mt) end
+				mt.__lt = function(a, b) return a.v < b.v end
+				mt.__le = function(a, b) return a.v <= b.v end
+				mt.__eq = function(a, b) return a.v == b.v end
+				local a = setmetatable({ v = 10 }, mt)
+				local b = setmetatable({ v = 3 }, mt)
+				local s1 = (a - b).v + (a * b).v + (a % b).v + (a // b).v + (b ^ setmetatable({ v = 2 }, mt)).v
+				local s2 = (a / setmetatable({ v = 2 }, mt)).v
+				local c = 0
+				if b < a then c += 1 end
+				if b <= a then c += 2 end
+				if a == setmetatable({ v = 10 }, mt) then c += 4 end
+				if a ~= b then c += 8 end
+				if not (a <= b) then c += 16 end
+				if not (a < b) then c += 32 end
+				local plain = { 10 }
+				local kMiss = 2
+				local nil1 = plain[kMiss]
+				local nil2 = plain[2]
+				local idxT = setmetatable({}, { __index = function(_, k) return k * 2 end })
+				local g1 = idxT[kMiss] + idxT[3]
+				local fsum = 0
+				for x = 0, 0.4, 0.1 do
+					fsum += x
+				end
+				local function vaTake(x, ...)
+					return x + select("#", ...)
+				end
+				local vRes = vaTake(1, 2, 3, 4, 5)
+				local scanT = { "a", "b" }
+				local scanIdx = 1
+				while scanT[scanIdx] < "b" do
+					scanIdx += 1
+				end
+				return s1 + s2 + c + g1 + vRes + scanIdx, nil1, nil2, fsum
+			]]
+			local dispOpsBc = assert(Parser.compile(dispOpsSrc, { optimizationLevel = 2 })) :: string
+			local dispOpsFn = assert(VM.loadBytecode(dispOpsBc, {
+				name = "=disp_ops",
+				onBreak = function() end,
+				instructionLimit = 50000,
+				resourceLimits = { maxMemoryBytes = 1024 * 64 },
+			}))
+			local dRes, n1, n2, fsum = dispOpsFn()
+			sert.eq(type(dRes), "number")
+			sert.eq(n1, nil)
+			sert.eq(n2, nil)
+			expect(math.abs(fsum - 1.0) < 1e-12, tostring(fsum))
+
+			-- Zero-iteration & tight-threshold LoopKernels (calcFornIters 0, computeSafeChunk min chunk = 1)
+			local zeroIterBc = assert(Parser.compile(
+				[[
+					return {
+						emptyPos = function(lo, hi)
+							local s = 0
+							for i = lo, hi, 1 do
+								s += i * 2 + 1
+							end
+							return s
+						end,
+						emptyNeg = function(lo, hi)
+							local s = 0
+							for i = lo, hi, -1 do
+								s += i * 2 + 1
+							end
+							return s
+						end,
+						tight = function(n)
+							local s = 0
+							for i = 1, n do
+								s += (i * 3 - 1) % 97
+							end
+							return s
+						end,
+					}
+				]],
+				{ optimizationLevel = 2 }
+			)) :: string
+			local zi = assert(VM.loadBytecode(zeroIterBc, { instructionLimit = 50, resourceLimits = false }))()
+			sert.eq(zi.emptyPos(10, 5), 0)
+			sert.eq(zi.emptyNeg(5, 10), 0)
+			local okTight = pcall(zi.tight, 1000)
+			sert.eq(okTight, false)
+
+			-- 9. Dispatch (onBreak) DUPCLOSURE nups > 0 cache hit/miss (LCT_VAL with non-inlined table/zero, LCT_UPVAL)
+			local dupNupsSrc = [[
+				local BOX = { v = 7 }
+				local dup1 = {}
+				for i = 1, 2 do
+					local function g() return BOX.v end
+					dup1[i] = g
+				end
+				local function outerDup()
+					local dup2 = {}
+					for i = 1, 2 do
+						local function g() return BOX.v end
+						dup2[i] = g
+					end
+					return dup2[1]() + dup2[2]()
+				end
+				return dup1[1]() + dup1[2]() + outerDup()
+			]]
+			local dupNupsFn = assert(
+				VM.loadBytecode(
+					assert(Parser.compile(dupNupsSrc, { optimizationLevel = 2 })) :: string,
+					{ name = "=disp_dup_nups", onBreak = function() end, resourceLimits = false }
+				)
+			)
+			sert.eq(dupNupsFn(), 28)
+
+			-- 10. ThreadedLower VOP_GETTABLEKS_CALL fused arity-3 & arity-4 dispatch across np=1..5 and nva=1..4
+			local function encABC(op: number, a: number, b: number, c: number): number
+				return bit32.bor(
+					bit32.band(op, 0xff),
+					bit32.lshift(bit32.band(a, 0xff), 8),
+					bit32.lshift(bit32.band(b, 0xff), 16),
+					bit32.lshift(bit32.band(c, 0xff), 24)
+				)
+			end
+			local function encAD(op: number, a: number, d: number): number
+				return bit32.bor(
+					bit32.band(op, 0xff),
+					bit32.lshift(bit32.band(a, 0xff), 8),
+					bit32.lshift(bit32.band(d, 0xffff), 16)
+				)
+			end
+			local function mkCalleeProto(id: number, np: number, isVararg: boolean): any
+				return {
+					id = id,
+					maxstacksize = math.max(np + 2, 6),
+					numparams = np,
+					nups = 0,
+					isvararg = isVararg,
+					flags = 0,
+					code = {
+						encAD(Opcodes.LOP_LOADN, 0, id + 1),
+						encABC(Opcodes.LOP_RETURN, 0, 2, 0),
+					},
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+				}
+			end
+			local calleeSpecs = {
+				{ 1, false },
+				{ 2, false },
+				{ 3, false },
+				{ 4, false },
+				{ 5, false },
+				{ 0, true },
+				{ 1, true },
+				{ 2, true },
+				{ 3, true },
+			}
+			local protosList: { any } = {}
+			local mainP: { number } = {}
+			for idx, spec in calleeSpecs do
+				table.insert(protosList, mkCalleeProto(idx - 1, spec[1] :: number, spec[2] :: boolean))
+				table.insert(mainP, idx - 1)
+			end
+			-- Caller proto: receives (tbl) in R0, populates R2..R5 = 1..4, executes GETTABLEKS R1 R0 'f' + CALL R1 4 2 (3 args)
+			-- and GETTABLEKS R1 R0 'f' + CALL R1 5 2 (4 args) -> fuses into VOP_GETTABLEKS_CALL with callArgs=3,4!
+			local callerId = #protosList
+			table.insert(protosList, {
+				id = callerId,
+				maxstacksize = 8,
+				numparams = 1,
+				nups = 0,
+				isvararg = false,
+				flags = 0,
+				code = {
+					encAD(Opcodes.LOP_LOADN, 2, 10),
+					encAD(Opcodes.LOP_LOADN, 3, 20),
+					encAD(Opcodes.LOP_LOADN, 4, 30),
+					encAD(Opcodes.LOP_LOADN, 5, 40),
+					encABC(Opcodes.LOP_GETTABLEKS, 1, 0, 0),
+					0,
+					encABC(Opcodes.LOP_CALL, 1, 4, 2), -- callArgs = 3, nresults = 1
+					encABC(Opcodes.LOP_MOVE, 6, 1, 0),
+					encAD(Opcodes.LOP_LOADN, 2, 10),
+					encAD(Opcodes.LOP_LOADN, 3, 20),
+					encAD(Opcodes.LOP_LOADN, 4, 30),
+					encAD(Opcodes.LOP_LOADN, 5, 40),
+					encABC(Opcodes.LOP_GETTABLEKS, 1, 0, 0),
+					0,
+					encABC(Opcodes.LOP_CALL, 1, 5, 2), -- callArgs = 4, nresults = 1
+					encABC(Opcodes.LOP_ADD, 6, 6, 1),
+					encABC(Opcodes.LOP_RETURN, 6, 2, 0),
+				},
+				kTypes = { Tags.LBC_CONSTANT_STRING },
+				kValues = { "f" },
+				p = {},
+				linedefined = 1,
+			})
+			table.insert(mainP, callerId)
+			-- Main proto returns (caller, c0, c1, ..., c8)
+			local mainCode: { number } = {}
+			table.insert(mainCode, encAD(Opcodes.LOP_NEWCLOSURE, 0, callerId))
+			for idx = 1, #calleeSpecs do
+				table.insert(mainCode, encAD(Opcodes.LOP_NEWCLOSURE, idx, idx - 1))
+			end
+			table.insert(mainCode, encABC(Opcodes.LOP_RETURN, 0, #calleeSpecs + 2, 0))
+			local mainId = #protosList
+			table.insert(protosList, {
+				id = mainId,
+				maxstacksize = #calleeSpecs + 4,
+				numparams = 0,
+				nups = 0,
+				isvararg = false,
+				flags = 0,
+				code = mainCode,
+				kTypes = {},
+				kValues = {},
+				p = mainP,
+				linedefined = 1,
+			})
+			local arityMod: any = {
+				version = Tags.LBC_VERSION_TARGET,
+				typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+				strings = { "f" },
+				mainid = mainId,
+				protos = protosList,
+			}
+			for _, opts in { { resourceLimits = false }, { instructionLimit = 50000 } } :: { any } do
+				local loaded = assert(VM.loadProto(arityMod, opts))
+				local packed = table.pack(loaded())
+				local caller = packed[1]
+				local holder = { f = nil :: any }
+				for idx = 1, #calleeSpecs do
+					holder.f = packed[idx + 1]
+					-- Call twice so callee tproto is warm and hits pushFastArgsAndSwitch directly
+					sert.eq(caller(holder), idx * 2)
+					sert.eq(caller(holder), idx * 2)
+				end
+			end
+
+			-- 11. PureDagForn linear index sum flattening at -O1 ((i+1)+(i+2) and (i+1)+((i+2)+3))
+			local linDagSrc = [[
+				return {
+					sum2 = function(n)
+						local s = 0
+						for i = 1, n do
+							s += (i + 1) + (i + 2)
+						end
+						return s
+					end,
+					sum3 = function(n)
+						local s = 0
+						for i = 1, n do
+							s += (i + 1) + ((i + 2) + 3)
+						end
+						return s
+					end,
+				}
+			]]
+			local linDagBc = assert(Parser.compile(linDagSrc, { optimizationLevel = 1 })) :: string
+			local linDag = assert(VM.loadBytecode(linDagBc, { resourceLimits = false }))()
+			sert.eq(linDag.sum2(5), 45)
+			sert.eq(linDag.sum3(5), 60)
+		end
+	)
+
+	test("coverageLevel=1 mid-run Dispatch transition and Dispatch pcall recovery after Threaded.getGuarded", function()
+		-- 1. coverageLevel = 1 starts in Threaded, flips ctx.coverage mid-run, then invokes threaded-created child closures
+		local cov1Src = [[
+			local function add(a, b)
+				return a + b
+			end
+			local function run(n)
+				local s = 0
+				for i = 1, n do
+					s += add(i, 1)
+				end
+				return s
+			end
+			return run(5)
+		]]
+		local cov1Bc = assert(Parser.compile(cov1Src, { optimizationLevel = 2, coverageLevel = 1 })) :: string
+		local cov1Fn = assert(VM.loadBytecode(cov1Bc, { resourceLimits = false }))
+		sert.eq(cov1Fn(), 20)
+		local covData = VM.getCoverage(cov1Fn)
+		sert.ok(covData ~= nil and #covData > 0)
+
+		-- 2. Dispatch pcall error recovery after Threaded.getGuarded initialized DispatchGuarded
+		local Threaded = require("../src/VM/Threaded")
+		Threaded.getGuarded()
+		local dispPcallSrc = [[
+			local function boom()
+				local x: any = 1
+				return x + {}
+			end
+			local ok, err = pcall(boom)
+			return ok, tostring(err)
+		]]
+		local dispPcallBc = assert(Parser.compile(dispPcallSrc, { optimizationLevel = 2 })) :: string
+		local dispPcallFn = assert(VM.loadBytecode(dispPcallBc, { onLine = function() end, resourceLimits = false }))
+		local okDp, errDp = dispPcallFn()
+		sert.eq(okDp, false)
+		expect(string.find(errDp, "arithmetic", 1, true) ~= nil, errDp)
 	end)
 end)
 

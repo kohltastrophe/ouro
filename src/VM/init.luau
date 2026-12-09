@@ -1,7 +1,7 @@
 --!strict
 --[[
 Pure-Luau Luau 0.749 register VM with isolated environments, execution budgets, and debug hooks (`Ouro.VM`).
-Pairs dual `@native` unguarded and guarded dispatch loops with static bytecode verification.
+Executes verified bytecode on a block-threaded closure engine with a general host-loop compiler. Falls back lazily to bytecode dispatch only when line, breakpoint, or coverage hooks are active.
 
 ```luau
 local Ouro = require("./ouro")
@@ -18,10 +18,14 @@ assert(fn() == 42)
 -- Upstream Luau is MIT licensed. See ../../LICENSE.md and ../../UPSTREAM.json.
 local BytecodeCodec = require("./BytecodeCodec")
 local BytecodeDefs = require("./BytecodeDefs")
-local Dispatch = require("@self/Dispatch")
 local RuntimeEnv = require("@self/RuntimeEnv")
+local Threaded = require("@self/Threaded")
 local Types = require("./Types")
 local Verifier = require("@self/Verifier")
+
+local function getDispatchMod(): any
+	return Threaded.getDispatch()
+end
 
 --- @ignore
 type Proto = Types.Proto
@@ -236,7 +240,11 @@ local function loadProtoInternal(
 	templates[mainIdx] = mainTmpl :: ProtoTemplate
 	ctx.predecoded[mainIdx] =
 		Verifier.instantiatePredecoded(mainTmpl :: ProtoTemplate, mainProto, env, ctx.safeRootsMask)
-	return Dispatch.instantiateClosure(ctx, mainProto, Dispatch.EMPTY_UPVALS, env), nil
+	if Threaded.shouldUseBytecode(ctx) then
+		local disp = getDispatchMod()
+		return disp.instantiateClosure(ctx, mainProto, disp.EMPTY_UPVALS, env), nil
+	end
+	return Threaded.instantiateClosure(ctx, mainProto, Threaded.EMPTY_UPVALS, env), nil
 end
 
 local function pcallLoadProto(
@@ -445,6 +453,7 @@ local EXACT_ERROR_KINDS: { [string]: Types.ErrorKind } = table.freeze({
 	["pattern length limit exceeded"] = "pattern",
 	["pattern too complex"] = "pattern",
 	["parse cancelled"] = "cancelled",
+	["Parse cancelled"] = "cancelled",
 }) :: any
 local SYNTAX_PREFIXES: { string } = table.freeze({
 	"Expected ",
@@ -456,8 +465,10 @@ local SYNTAX_PREFIXES: { string } = table.freeze({
 local SYNTAX_MARKERS: { string } = table.freeze({
 	"SyntaxError",
 	"Exceeded maximum recursion",
+	"Exceeded allowed recursion depth",
 	"Exceeded allowed type length",
 	"Exceeded maximum error",
+	"Reached error limit",
 })
 local COMPILE_MARKERS: { string } = table.freeze({
 	"Exceeded function instruction limit",
@@ -467,6 +478,11 @@ local COMPILE_MARKERS: { string } = table.freeze({
 	"Exceeded upvalue limit",
 	"Exceeded constant limit",
 	"Exceeded function count",
+	"Out of local registers",
+	"Out of upvalue registers",
+	"Out of registers",
+	"Exceeded closure limit",
+	"Exceeded userdata type limit",
 	"empty bytecode",
 	"trailing data in bytecode",
 	"invalid bytecode",
@@ -565,6 +581,7 @@ return table.freeze({
 	DEFAULT_RESOURCE_LIMITS = RuntimeEnv.DEFAULT_RESOURCE_LIMITS,
 	--[[
 	Executes source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+	Throws a caller-framed error if `chunk`, `options`, or host option values are invalid; guest compile and runtime errors return `(false, err)`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
@@ -572,7 +589,8 @@ return table.freeze({
 		return getSandboxMod().run(chunk, options, ...)
 	end,
 	--[[
-	Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+	Evaluates a Luau source expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+	Accepts Luau source text only (not binary bytecode); throws a caller-framed error if `expression` is not a string or host options are invalid.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
@@ -589,6 +607,7 @@ return table.freeze({
 	end,
 	--[[
 	Compiles or deserializes a Luau chunk (source, binary bytecode, `ProtoModule`, or `ParseResult`) into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
+	Throws a caller-framed error if `chunk`, `options`, or `mode` combinations are invalid.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 	]]
@@ -652,7 +671,7 @@ return table.freeze({
 	]]
 	traceback = RuntimeEnv.vmTraceback,
 	--[[
-	Returns per-proto line execution counts for VM closures compiled with `coverageLevel` `1` or `2`, or `nil` when coverage is disabled.
+	Returns per-proto line execution counts for a VM closure (empty array when compiled with `coverageLevel` `0`), or `nil` for non-VM functions.
 
 	```luau
 	local Ouro = require("./ouro")
@@ -667,11 +686,16 @@ return table.freeze({
 	]]
 	getCoverage = RuntimeEnv.vmGetCoverage,
 	--[[
-	Clones a VM closure sharing upvalue references with optional new environment and `LoadOptions` overrides.
+	Clones a VM closure sharing upvalue references with optional new environment and `LoadOptions` overrides, returning `nil` for non-VM functions.
+	Throws a caller-framed error if `newEnv` or `loadOpts` is invalid. When both `newEnv` and `loadOpts.env` are supplied, `newEnv` takes precedence; when `loadOpts.resourceLimits` is omitted, limits from the original context and target environment are tightened element-wise (`math.min`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
 	]]
-	cloneFunction = Dispatch.cloneFunction,
+	cloneFunction = Threaded.cloneFunction :: (
+		fn: (...any) -> ...any,
+		newEnv: { [any]: any }?,
+		loadOpts: LoadOptions?
+	) -> ((...any) -> ...any)?,
 	--[[
 	Inspects captured upvalues (`1`-based) on a VM closure, returning `nil` for non-VM functions.
 
@@ -679,13 +703,13 @@ return table.freeze({
 	]]
 	getUpvalues = RuntimeEnv.vmGetUpvalues,
 	--[[
-	Mutates an open or closed upvalue slot (`1`-based) on a VM closure, returning `true` on success.
+	Mutates an open or closed upvalue slot (`1`-based) on a VM closure, returning `true` on success or `false` for non-VM functions or out-of-range `index`.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/cookbook/debugging-and-coverage#inspecting-upvalues-guest-stack-traces)
 	]]
 	setUpvalue = RuntimeEnv.vmSetUpvalue,
 	--[[
-	Resets the instruction counter, memory counter, and lazy `timeout` timer for the module context owning `fn`.
+	Resets the instruction counter, memory counter, and lazy `timeout` timer for the module context owning `fn`, returning `true` for a VM closure or `false` for non-VM functions.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
 	]]

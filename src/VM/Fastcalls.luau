@@ -167,11 +167,23 @@ local function makeBufVec(isWrite: boolean, lanes: number): FastcallHandler
 end
 
 local FASTCALL_HANDLERS: { [number]: FastcallHandler } = table.create(140) :: { [number]: FastcallHandler }
-local function regLib(prefix: string, lib: { [string]: any }, words: string, wrap: (any) -> FastcallHandler)
+local PURE_UNARY_NUM_FNS: { [number]: (number) -> any } = {}
+local PURE_BINARY_NUM_FNS: { [number]: (number, number) -> any } = {}
+local function regLib(
+	prefix: string,
+	lib: { [string]: any },
+	words: string,
+	wrap: (any) -> FastcallHandler,
+	pureDst: { [number]: any }?
+)
 	for name in string.gmatch(words, "%S+") do
 		local fn = lib[string.lower(name)]
 		if fn ~= nil then
-			FASTCALL_HANDLERS[Builtins[prefix .. name]] = wrap(fn)
+			local id = Builtins[prefix .. name]
+			FASTCALL_HANDLERS[id] = wrap(fn)
+			if pureDst ~= nil then
+				pureDst[id] = fn
+			end
 		end
 	end
 end
@@ -184,14 +196,17 @@ local num1, num2 = makeKindWrap("number"), makeKindWrap("number", true)
 regLib(
 	"LBF_MATH_",
 	mathExt,
-	"ABS ACOS ASIN ATAN CEIL COS COSH DEG EXP FLOOR LOG10 RAD ROUND SIGN SIN SINH SQRT TAN TANH ISNAN ISINF ISFINITE",
-	num1
+	"ABS ACOS ASIN ATAN CEIL COS COSH DEG EXP FLOOR LOG10 RAD ROUND SIGN SIN SINH SQRT TAN TANH",
+	num1,
+	PURE_UNARY_NUM_FNS
 )
-regLib("LBF_BIT32_", bit32 :: any, "BNOT COUNTLZ COUNTRZ BYTESWAP", num1)
-regLib("LBF_MATH_", mathExt, "ATAN2 FMOD POW LDEXP", num2)
-regLib("LBF_BIT32_", bit32 :: any, "LSHIFT RSHIFT ARSHIFT LROTATE RROTATE", num2)
-regLib("LBF_MATH_", mathExt, "MIN MAX", makeTriNum)
-regLib("LBF_BIT32_", bit32 :: any, "BAND BXOR BOR BTEST", makeTriNum)
+regLib("LBF_MATH_", mathExt, "ISNAN ISINF ISFINITE", num1)
+regLib("LBF_BIT32_", bit32 :: any, "BNOT COUNTLZ COUNTRZ BYTESWAP", num1, PURE_UNARY_NUM_FNS)
+regLib("LBF_MATH_", mathExt, "ATAN2 FMOD POW LDEXP", num2, PURE_BINARY_NUM_FNS)
+regLib("LBF_BIT32_", bit32 :: any, "LSHIFT RSHIFT ARSHIFT LROTATE RROTATE", num2, PURE_BINARY_NUM_FNS)
+regLib("LBF_MATH_", mathExt, "MIN MAX", makeTriNum, PURE_BINARY_NUM_FNS)
+regLib("LBF_BIT32_", bit32 :: any, "BAND BXOR BOR", makeTriNum, PURE_BINARY_NUM_FNS)
+regLib("LBF_BIT32_", bit32 :: any, "BTEST", makeTriNum)
 
 if vecLib then
 	regLib("LBF_VECTOR_", vecLib, "MAGNITUDE NORMALIZE FLOOR CEIL ABS SIGN", makeKindWrap("vector"))
@@ -628,6 +643,8 @@ end)
 
 return table.freeze({
 	FASTCALL_HANDLERS = FASTCALL_HANDLERS,
+	PURE_UNARY_NUM_FNS = table.freeze(PURE_UNARY_NUM_FNS),
+	PURE_BINARY_NUM_FNS = table.freeze(PURE_BINARY_NUM_FNS),
 	execFastcallOp = execFastcallOp,
 	hostInext = hostInext,
 	inext = inext,

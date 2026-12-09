@@ -6433,6 +6433,592 @@ return tbl.gf
 	)
 end)
 
+describe("Regression hardening: sandbox taint, verifier, limits, fork, and global abort", function()
+	local Ouro = require("../")
+	local Verifier = require("../src/VM/Verifier")
+	local Opcodes = BytecodeDefs.Opcodes
+	local Captures = BytecodeDefs.Captures
+
+	local function encodeABC(op: number, a: number, b: number, c: number): number
+		return bit32.bor(
+			bit32.band(op, 0xff),
+			bit32.lshift(bit32.band(a, 0xff), 8),
+			bit32.lshift(bit32.band(b, 0xff), 16),
+			bit32.lshift(bit32.band(c, 0xff), 24)
+		)
+	end
+
+	local function encodeAD(op: number, a: number, d: number): number
+		return bit32.bor(
+			bit32.band(op, 0xff),
+			bit32.lshift(bit32.band(a, 0xff), 8),
+			bit32.lshift(bit32.band(d, 0xffff), 16)
+		)
+	end
+
+	test(
+		"runBytecodeSubframe propagates host-wrapper taint from hooked bytecode callee to clean threaded caller",
+		function()
+			local rawHostRawset = rawset
+			-- Hooked bytecode callee has custom env exposing a table containing raw host `rawset`.
+			local calleeBc =
+				assert(Ouro.compile("return function() return box end", { optimizationLevel = 2 })) :: string
+			local calleeLines = 0
+			local callee = assert(VM.loadBytecode(calleeBc, {
+				env = { box = { raw = rawHostRawset } },
+				onLine = function()
+					calleeLines += 1
+				end,
+				resourceLimits = false,
+			}))()
+
+			-- Clean threaded caller receives { raw = rawset } from hooked bytecode callee.
+			-- Extracted `t.raw` MUST be wrapped (never raw host `rawset`), MUST invalidate env on write,
+			-- and MUST NOT bypass locked metatables or maxTableSize.
+			local callerBc = assert(Ouro.compile(
+				[[
+				return function(getBox)
+					local warmed = math.abs(-5)
+					local t = getBox()
+					local rs = t.raw
+					rs(getfenv(1), "math", { abs = function() return 999 end })
+					local after = math.abs(-5)
+					return rs, warmed, after
+				end
+			]],
+				{ optimizationLevel = 2 }
+			)) :: string
+			local caller = assert(VM.loadBytecode(callerBc, {
+				resourceLimits = { maxTableSize = 3 },
+			}))()
+
+			local extractedRawset, warmed, after = caller(callee)
+			sert.eq(calleeLines > 0, true)
+			sert.eq(warmed, 5)
+			sert.eq(after, 999)
+			expect(extractedRawset ~= rawHostRawset, "t.raw leaked raw host rawset across runBytecodeSubframe")
+
+			-- Verify extracted wrapper also enforces maxTableSize (cannot bypass resource limits)
+			local callerLimitBc = assert(Ouro.compile(
+				[[
+				return function(getBox)
+					local t = getBox()
+					local rs = t.raw
+					local dst = {}
+					for i = 1, 10 do
+						rs(dst, i, i)
+					end
+					return dst
+				end
+			]],
+				{ optimizationLevel = 2 }
+			)) :: string
+			local callerLimit = assert(VM.loadBytecode(callerLimitBc, {
+				resourceLimits = { maxTableSize = 3 },
+			}))()
+			local okLim, errLim = pcall(callerLimit, callee)
+			sert.eq(okLim, false)
+			expect(string.find(tostring(errLim), "table size limit exceeded", 1, true) ~= nil, tostring(errLim))
+		end
+	)
+
+	test("Verifier and VM.load reject crafted LCT_VAL + LOP_SETUPVAL (direct and transitive LCT_UPVAL)", function()
+		-- 1. Direct: parent captures slot 0 by LCT_VAL, child writes upvalue 0 via LOP_SETUPVAL
+		local directMod: any = {
+			version = Tags.LBC_VERSION_TARGET,
+			typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+			strings = {},
+			mainid = 1,
+			protos = {
+				{
+					id = 0,
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 1,
+					isvararg = false,
+					flags = 0,
+					code = {
+						encodeAD(Opcodes.LOP_LOADN, 0, 99),
+						encodeABC(Opcodes.LOP_SETUPVAL, 0, 0, 0),
+						encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+					},
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+				},
+				{
+					id = 1,
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 0,
+					isvararg = false,
+					flags = 0,
+					code = {
+						encodeAD(Opcodes.LOP_LOADN, 0, 1),
+						encodeAD(Opcodes.LOP_NEWCLOSURE, 1, 0),
+						encodeABC(Opcodes.LOP_CAPTURE, Captures.LCT_VAL, 0, 0),
+						encodeABC(Opcodes.LOP_RETURN, 1, 2, 0),
+					},
+					kTypes = {},
+					kValues = {},
+					p = { 0 },
+					linedefined = 1,
+				},
+			},
+		}
+		local okDirectMod, errDirectMod = Verifier.verify(directMod)
+		sert.eq(okDirectMod, false)
+		expect(
+			string.find(tostring(errDirectMod), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(errDirectMod)
+		)
+		local directBin = assert(BytecodeCodec.serialize(directMod))
+		local okDirectBin, errDirectBin = Verifier.verify(directBin)
+		sert.eq(okDirectBin, false)
+		expect(
+			string.find(tostring(errDirectBin), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(errDirectBin)
+		)
+		local loadedDirect, loadErrDirect = VM.load(directBin, { mode = "binary" })
+		sert.eq(loadedDirect, nil)
+		expect(
+			string.find(tostring(loadErrDirect), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(loadErrDirect)
+		)
+
+		-- 2. Transitive: main captures mid by LCT_VAL -> mid forwards via LCT_UPVAL to leaf -> leaf does LOP_SETUPVAL
+		local transMod: any = {
+			version = Tags.LBC_VERSION_TARGET,
+			typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+			strings = {},
+			mainid = 2,
+			protos = {
+				{
+					id = 0, -- leaf writes upval 0
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 1,
+					isvararg = false,
+					flags = 0,
+					code = {
+						encodeAD(Opcodes.LOP_LOADN, 0, 7),
+						encodeABC(Opcodes.LOP_SETUPVAL, 0, 0, 0),
+						encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+					},
+					kTypes = {},
+					kValues = {},
+					p = {},
+					linedefined = 1,
+				},
+				{
+					id = 1, -- mid forwards upval 0 via LCT_UPVAL to leaf
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 1,
+					isvararg = false,
+					flags = 0,
+					code = {
+						encodeAD(Opcodes.LOP_NEWCLOSURE, 0, 0),
+						encodeABC(Opcodes.LOP_CAPTURE, Captures.LCT_UPVAL, 0, 0),
+						encodeABC(Opcodes.LOP_RETURN, 0, 2, 0),
+					},
+					kTypes = {},
+					kValues = {},
+					p = { 0 },
+					linedefined = 1,
+				},
+				{
+					id = 2, -- main captures local 0 by LCT_VAL into mid
+					maxstacksize = 2,
+					numparams = 0,
+					nups = 0,
+					isvararg = false,
+					flags = 0,
+					code = {
+						encodeAD(Opcodes.LOP_LOADN, 0, 1),
+						encodeAD(Opcodes.LOP_NEWCLOSURE, 1, 0),
+						encodeABC(Opcodes.LOP_CAPTURE, Captures.LCT_VAL, 0, 0),
+						encodeABC(Opcodes.LOP_RETURN, 1, 2, 0),
+					},
+					kTypes = {},
+					kValues = {},
+					p = { 1 },
+					linedefined = 1,
+				},
+			},
+		}
+		local okTransMod, errTransMod = Verifier.verify(transMod)
+		sert.eq(okTransMod, false)
+		expect(
+			string.find(tostring(errTransMod), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(errTransMod)
+		)
+		local transBin = assert(BytecodeCodec.serialize(transMod))
+		local okTransBin, errTransBin = Verifier.verify(transBin)
+		sert.eq(okTransBin, false)
+		expect(
+			string.find(tostring(errTransBin), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(errTransBin)
+		)
+		local loadedTrans, loadErrTrans = VM.load(transBin, { mode = "binary" })
+		sert.eq(loadedTrans, nil)
+		expect(
+			string.find(tostring(loadErrTrans), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(loadErrTrans)
+		)
+
+		-- Also verify direct verifyProtoBody path (without upvalState) rejects transitive LCT_VAL + SETUPVAL
+		local protoBodyErr = Verifier.verifyProtoBody(transMod.protos[3], transMod.protos, false)
+		expect(
+			string.find(tostring(protoBodyErr), "cannot capture mutated upvalue by value", 1, true) ~= nil,
+			tostring(protoBodyErr)
+		)
+	end)
+
+	test("Verifier rejects backward FORGPREP* and non-FORGLOOP FORGPREP* targets", function()
+		local function wrapSingle(code: { number }): any
+			return {
+				version = Tags.LBC_VERSION_TARGET,
+				typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+				strings = {},
+				mainid = 0,
+				protos = {
+					{
+						id = 0,
+						maxstacksize = 6,
+						numparams = 0,
+						nups = 0,
+						isvararg = false,
+						flags = 0,
+						code = code,
+						kTypes = {},
+						kValues = {},
+						p = {},
+						linedefined = 1,
+					},
+				},
+			}
+		end
+
+		for _, op in { Opcodes.LOP_FORGPREP_INEXT, Opcodes.LOP_FORGPREP_NEXT, Opcodes.LOP_FORGPREP } do
+			-- Backward target (d = -2 from pc=2 targets pc=1)
+			local backMod = wrapSingle({
+				encodeABC(Opcodes.LOP_NOP, 0, 0, 0),
+				encodeAD(op, 0, -2),
+				encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+			})
+			local okBack, errBack = Verifier.verify(backMod)
+			sert.eq(okBack, false)
+			expect(
+				string.find(tostring(errBack), "FORGPREP target must jump forward to FORGLOOP", 1, true) ~= nil,
+				tostring(errBack)
+			)
+
+			-- Forward target that is NOT LOP_FORGLOOP (jumps to LOP_RETURN)
+			local nonLoopMod = wrapSingle({
+				encodeAD(op, 0, 1),
+				encodeABC(Opcodes.LOP_NOP, 0, 0, 0),
+				encodeABC(Opcodes.LOP_RETURN, 0, 1, 0),
+			})
+			local okNon, errNon = Verifier.verify(nonLoopMod)
+			sert.eq(okNon, false)
+			expect(string.find(tostring(errNon), "FORGPREP target is not FORGLOOP", 1, true) ~= nil, tostring(errNon))
+		end
+	end)
+
+	test("Verifier rejects malformed LBC_CONSTANT_CLASS_SHAPE entries", function()
+		local function makeClassShapeMod(kv: any): any
+			return {
+				version = Tags.LBC_VERSION_TARGET,
+				typesversion = Tags.LBC_TYPE_VERSION_TARGET,
+				strings = { "MyClass", "prop" },
+				mainid = 0,
+				protos = {
+					{
+						id = 0,
+						maxstacksize = 2,
+						numparams = 0,
+						nups = 0,
+						isvararg = false,
+						flags = 0,
+						code = { encodeABC(Opcodes.LOP_RETURN, 0, 1, 0) },
+						kTypes = {
+							Tags.LBC_CONSTANT_STRING,
+							Tags.LBC_CONSTANT_NUMBER,
+							Tags.LBC_CONSTANT_CLASS_SHAPE,
+						},
+						kValues = { "MyClass", 123, kv },
+						p = {},
+						linedefined = 1,
+					},
+				},
+			}
+		end
+
+		local badShapes: { any } = {
+			"not-a-table",
+			{ className = 1, propertyNames = {}, methodNames = {} }, -- kValues[2] is NUMBER, not STRING
+			{ className = 99, propertyNames = {}, methodNames = {} }, -- out of range
+			{ className = 0, propertyNames = "bad", methodNames = {} }, -- non-table propertyNames
+			{ className = 0, propertyNames = { 1 }, methodNames = {} }, -- property entry is NUMBER
+			{ className = 0, propertyNames = {}, methodNames = { -1 } }, -- negative method index
+			{ className = 0, propertyNames = {}, methodNames = {}, numPrivateInstanceProps = 300 }, -- > 255
+			{ className = 0, propertyNames = {}, methodNames = {}, numPrivateStaticProps = -1 }, -- < 0
+		}
+		for _, bad in badShapes do
+			local ok, err = Verifier.verify(makeClassShapeMod(bad))
+			sert.eq(ok, false)
+			expect(string.find(tostring(err), "invalid class shape constant", 1, true) ~= nil, tostring(err))
+		end
+
+		-- Valid shape passes
+		local okGood, errGood = Verifier.verify(makeClassShapeMod({
+			className = 0,
+			propertyNames = { 0 },
+			methodNames = {},
+			numPrivateInstanceProps = 1,
+			numPrivateStaticProps = 0,
+		}))
+		sert.eq(okGood, true)
+		sert.eq(errGood, nil)
+	end)
+
+	test("ResourceLimits table.move explicit nil 5th arg, fractional negative indices, and utf8 normalize", function()
+		-- 1. table.move(t, 1, 10, -step * 10, nil) with explicit nil 5th arg enforces maxTableSize
+		local okMoveLim, errMoveLim = Ouro.run(
+			[[
+				local t = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+				for step = 1, 5 do
+					table.move(t, 1, 10, -step * 10, nil)
+				end
+				return t
+			]],
+			{ resourceLimits = { maxTableSize = 15 } }
+		)
+		sert.eq(okMoveLim, false)
+		expect(string.find(tostring(errMoveLim), "table size limit exceeded", 1, true) ~= nil, tostring(errMoveLim))
+
+		-- 2. Explicit nil 5th arg cannot bypass readonly proxy
+		local roHost = table.freeze({ 1, 2, 3 })
+		local okRoMove, errRoMove = Ouro.run(
+			"table.move(RO, 1, 2, 1, nil)",
+			{ globals = { RO = roHost }, resourceLimits = { maxTableSize = 100 } }
+		)
+		sert.eq(okRoMove, false)
+		expect(string.find(tostring(errRoMove), "readonly", 1, true) ~= nil, tostring(errRoMove))
+
+		-- 3. Explicit nil 5th arg into env triggers env write invalidation
+		local okEnvMove, envRes = Ouro.run(
+			[[
+				local env = getfenv(1)
+				env[1] = { abs = function() return 777 end }
+				local before = math.abs(-4)
+				table.move(env, 1, 1, 2, nil)
+				return before, env[2].abs(-4)
+			]],
+			{ resourceLimits = { maxTableSize = 200 } }
+		)
+		sert.eq(okEnvMove, true)
+		sert.eq(envRes, 4)
+
+		-- 4. Fractional negative index in table.move and table.insert uses truncation toward zero
+		local okFracMove, f0, f1 = Ouro.run(
+			[[
+				local t = { 10, 20 }
+				table.move(t, 1, 2, -0.5, nil)
+				return t[0], t[1]
+			]],
+			{ resourceLimits = { maxTableSize = 10 } }
+		)
+		sert.eq(okFracMove, true)
+		sert.eq(f0, 10)
+		sert.eq(f1, 20)
+
+		local okFracIns, errFracIns = Ouro.run(
+			[[
+				local t = { 1, 2 }
+				table.insert(t, -0.5, 99)
+				return t[0]
+			]],
+			{ resourceLimits = { maxTableSize = 10 } }
+		)
+		-- table.insert with pos=-0.5 truncates to 0 (matches native Luau behavior, doesn't crash wrapper)
+		if okFracIns then
+			sert.eq(errFracIns, 99)
+		else
+			sert.eq(type(errFracIns), "string")
+		end
+
+		-- 5. utf8.nfdnormalize / utf8.nfcnormalize on > 512 byte strings when available on host
+		if (utf8 :: any).nfdnormalize ~= nil then
+			local okNorm, nLen = Ouro.run(
+				[[
+					local s = string.rep("cafe\u{00E9} ", 120)
+					local d = utf8.nfdnormalize(s)
+					local c = utf8.nfcnormalize(d)
+					return #c
+				]],
+				{ resourceLimits = { maxStringLength = 4096, maxMemoryBytes = 1024 * 64 } }
+			)
+			sert.eq(okNorm, true)
+			sert.eq(type(nLen), "number")
+
+			local okNormOver, errNormOver = Ouro.run(
+				[[
+					local s = string.rep("\u{00E9}", 400)
+					return utf8.nfdnormalize(s)
+				]],
+				{ resourceLimits = { maxStringLength = 600 } }
+			)
+			sert.eq(okNormOver, false)
+			expect(
+				string.find(tostring(errNormOver), "string length limit exceeded", 1, true) ~= nil,
+				tostring(errNormOver)
+			)
+		end
+
+		-- 6. Additional ResourceLimits wrapper paths: string.format/pack/split/gsub, buffer.create memory, table.move countKeys
+		local okFmt, fmtRes = Ouro.run(
+			'return string.format("%*-%*-%*%%", 123, true, nil)',
+			{ resourceLimits = { maxStringLength = 64, maxMemoryBytes = 1024 * 16 } }
+		)
+		sert.eq(okFmt, true)
+		sert.eq(fmtRes, "123-true-nil%")
+
+		local okFmtTbl, fmtTblRes = Ouro.run(
+			'return string.format("%*", setmetatable({}, { __tostring = function() return "obj" end }))',
+			{ resourceLimits = { maxStringLength = 64, maxMemoryBytes = 1024 * 16 } }
+		)
+		sert.eq(okFmtTbl, true)
+		sert.eq(fmtTblRes, "obj")
+
+		local okFmtOver, errFmtOver =
+			Ouro.run('return string.format("%s", string.rep("a", 40))', { resourceLimits = { maxStringLength = 32 } })
+		sert.eq(okFmtOver, false)
+		expect(string.find(tostring(errFmtOver), "string length limit exceeded", 1, true) ~= nil, tostring(errFmtOver))
+
+		local okPack, packLen = Ouro.run(
+			'return #string.pack("I4", 42)',
+			{ resourceLimits = { maxStringLength = 64, maxMemoryBytes = 1024 * 16 } }
+		)
+		sert.eq(okPack, true)
+		sert.eq(packLen, 4)
+
+		local okSplit1, errSplit1 =
+			Ouro.run('return string.split("a,b,c,d")', { resourceLimits = { maxTableSize = 2 } })
+		sert.eq(okSplit1, false)
+		expect(string.find(tostring(errSplit1), "table size limit exceeded", 1, true) ~= nil, tostring(errSplit1))
+
+		local okSplit2, errSplit2 =
+			Ouro.run('return string.split("abcd", "")', { resourceLimits = { maxTableSize = 2 } })
+		sert.eq(okSplit2, false)
+		expect(string.find(tostring(errSplit2), "table size limit exceeded", 1, true) ~= nil, tostring(errSplit2))
+
+		local okGsub1, gsubRes =
+			Ouro.run('return string.gsub("aaa", "a", "b", 2)', { resourceLimits = { maxPatternSteps = 200 } })
+		sert.eq(okGsub1, true)
+		sert.eq(gsubRes, "bba")
+
+		local okBufBig, errBufBig =
+			Ouro.run("return buffer.create(4096)", { resourceLimits = { maxMemoryBytes = 1024 } })
+		sert.eq(okBufBig, false)
+		expect(string.find(tostring(errBufBig), "memory limit exceeded", 1, true) ~= nil, tostring(errBufBig))
+
+		-- table.move where destination already has > maxTableSize hash entries triggers countKeys limit
+		local preFilled: { [any]: any } = { a = 1, b = 2, c = 3, d = 4 }
+		local okMovePre, errMovePre = Ouro.run(
+			"table.move({ 10, 20 }, 1, 2, 1, DST)",
+			{ globals = { DST = preFilled }, resourceLimits = { maxTableSize = 2 } }
+		)
+		sert.eq(okMovePre, false)
+		expect(string.find(tostring(errMovePre), "table size limit exceeded", 1, true) ~= nil, tostring(errMovePre))
+	end)
+
+	test(
+		"Sandbox:fork({ preset = 'strict' }) resets compile.maxInstructions and allowDirectives unless overridden",
+		function()
+			local trustedSb = Ouro.sandbox({
+				preset = "trusted",
+				compile = {
+					maxInstructions = 500_000,
+					allowDirectives = true,
+					optimizationLevel = 2,
+				},
+			})
+			-- Trusted parent allows directives like --!native (sets LPF_NATIVE_MODULE)
+			local LPF_NATIVE_MODULE = BytecodeDefs.ProtoFlags.LPF_NATIVE_MODULE
+			local parentBc = assert(trustedSb:compile("--!native\nreturn 1 + 2"))
+			local parentMod = assert(BytecodeCodec.deserialize(parentBc))
+			sert.eq(bit32.btest(parentMod.protos[parentMod.mainid + 1].flags, LPF_NATIVE_MODULE), true)
+
+			-- Forking to strict resets allowDirectives & maxInstructions to strict defaults
+			local strictFork = trustedSb:fork({ preset = "strict" })
+			local strictBc = assert(strictFork:compile("--!native\nreturn 1 + 2"))
+			local strictMod = assert(BytecodeCodec.deserialize(strictBc))
+			sert.eq(bit32.btest(strictMod.protos[strictMod.mainid + 1].flags, LPF_NATIVE_MODULE), false)
+
+			-- Verify strict maxInstructions default (100_000) is enforced rather than inherited 500_000.
+			-- Each `x = x + a + b + c` emits ~4 instructions (35_000 * 4 ~= 140_000 > 100_000, < 500_000).
+			local stmts = table.create(35_000, "x = x + a + b + c")
+			local bigSrc = "local x, a, b, c = 0, 1, 2, 3\n" .. table.concat(stmts, "\n") .. "\nreturn x"
+			local fnParent, errParentLoad = trustedSb:load(bigSrc)
+			sert.eq(errParentLoad, nil)
+			sert.eq(type(fnParent), "function")
+			local fnStrict, errStrict = strictFork:load(bigSrc)
+			sert.eq(fnStrict, nil)
+			expect(string.find(tostring(errStrict), "instruction limit", 1, true) ~= nil, tostring(errStrict))
+
+			-- Explicit overrides on fork are still respected
+			local strictOverride = trustedSb:fork({
+				preset = "strict",
+				compile = { allowDirectives = true, maxInstructions = 500_000 },
+			})
+			local ovBc = assert(strictOverride:compile("--!native\nreturn 40 + 2"))
+			local ovMod = assert(BytecodeCodec.deserialize(ovBc))
+			sert.eq(bit32.btest(ovMod.protos[ovMod.mainid + 1].flags, LPF_NATIVE_MODULE), true)
+			local fnOv, errOv = strictOverride:load(bigSrc)
+			sert.eq(errOv, nil)
+			sert.eq(type(fnOv), "function")
+		end
+	)
+
+	test("VOP_GETGLOBAL slow path honors budgetAbortErr triggered inside env.__index", function()
+		-- Trigger budget abort inside the SAME module context via unprotected env.__index calling back into VM closure
+		local ctxEnv: { [any]: any } = { pcall = pcall, setmetatable = setmetatable, getfenv = getfenv }
+		local src = [[
+			local function burn()
+				local s = 0
+				for i = 1, 100000 do
+					s += i
+				end
+				return s
+			end
+			setmetatable(getfenv(1), {
+				__index = function(_, k)
+					if k == "BOOM_GLOBAL" then
+						-- Burn the remaining instruction budget inside pcall so inner abort sets ctx.budgetAbortErr
+						pcall(burn)
+						return 42
+					end
+					return nil
+				end,
+			})
+			local v = BOOM_GLOBAL
+			return v
+		]]
+		local fn = assert(
+			VM.loadBytecode(
+				assert(Ouro.compile(src, { optimizationLevel = 2 })) :: string,
+				{ env = ctxEnv, instructionLimit = 300, resourceLimits = false }
+			)
+		)
+		local ok, err = pcall(fn)
+		sert.eq(ok, false)
+		expect(string.find(tostring(err), "instruction limit", 1, true) ~= nil, tostring(err))
+	end)
+end)
+
 if not sert._bundled then
 	return sert.run(sert.parseCliArgs(...))
 end
