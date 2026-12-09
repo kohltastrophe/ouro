@@ -2,8 +2,8 @@
 """Run sequential Ouro comparative benchmarks and regenerate comparison SVG charts.
 
 Works standalone (measuring Ouro only), with explicit competitor paths, or with
-`--fetch-deps` to cache the pinned Finu, Fiu, and LuauCeption artifacts automatically.
-Stages temporary `@ouro`, `@finu`, `@fiu`, and `@lc` aliases in a temp directory so the
+`--fetch-deps` to cache the pinned Finu and LuauCeption artifacts automatically.
+Stages temporary `@ouro`, `@finu`, and `@lc` aliases in a temp directory so the
 repository `.luaurc` remains untouched, and runs every measurement sequentially to
 avoid CPU/cache contention.
 """
@@ -32,7 +32,6 @@ DEFAULT_OUT = BENCH_DIR / "results.json"
 DEFAULT_DEPS_CACHE = Path(tempfile.gettempdir()) / "ouro-bench-deps"
 
 PINNED_FIN_SHA = "7ff8432c8f797947a3494d503ff17c098f4bbb0f"
-PINNED_FIU_SHA = "fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b"
 PINNED_LC_VERSION = "0.654"
 
 
@@ -75,22 +74,14 @@ def _download_file(url: str, dest: Path) -> None:
     tmp.replace(dest)
 
 
-def fetch_pinned_deps(cache_dir: Path = DEFAULT_DEPS_CACHE) -> tuple[Path, Path, Path]:
-    """Download and cache pinned Finu, Fiu, and LuauCeption sources into `cache_dir`."""
+def fetch_pinned_deps(cache_dir: Path = DEFAULT_DEPS_CACHE) -> tuple[Path, Path]:
+    """Download and cache pinned Finu and LuauCeption sources into `cache_dir`."""
     finu_dest = cache_dir / "fin" / "Finu" / "Source.luau"
     if not finu_dest.is_file():
         print(f"[deps] fetching Finu ({PINNED_FIN_SHA[:7]})...")
         _download_file(
             f"https://raw.githubusercontent.com/SovereignSatellite/Fin/{PINNED_FIN_SHA}/Finu/Source.luau",
             finu_dest,
-        )
-
-    fiu_dest = cache_dir / "fiu" / "Source.lua"
-    if not fiu_dest.is_file():
-        print(f"[deps] fetching Fiu ({PINNED_FIU_SHA[:7]})...")
-        _download_file(
-            f"https://raw.githubusercontent.com/rce-incorporated/Fiu/{PINNED_FIU_SHA}/Source.lua",
-            fiu_dest,
         )
 
     lc_dir = cache_dir / "luauception"
@@ -106,7 +97,7 @@ def fetch_pinned_deps(cache_dir: Path = DEFAULT_DEPS_CACHE) -> tuple[Path, Path,
                     dest,
                 )
 
-    return finu_dest, fiu_dest, lc_dir
+    return finu_dest, lc_dir
 
 
 def _run_luau(script: Path, flags: list[str], extra_args: list[str] | None = None, cwd: Path = ROOT) -> str:
@@ -138,7 +129,7 @@ def _probe_cold_require(stage_dir: Path, flags: list[str], expr: str, samples: i
 
 
 def _measure_cold_requires(
-    stage_dir: Path, flags: list[str], has_fiu: bool, has_lc: bool, has_finu: bool = False
+    stage_dir: Path, flags: list[str], has_finu: bool = False, has_lc: bool = False
 ) -> dict[str, Any]:
     ouro_root = _probe_cold_require(stage_dir, flags, 'local _ = require("@ouro")')
 
@@ -176,8 +167,6 @@ print(string.format("%.6f %.6f %.6f %.6f", rootMs, vmMs, parseMs, compMs))
     }
     if has_finu:
         res["finu_ms"] = round(_probe_cold_require(stage_dir, flags, 'local _ = require("@finu")'), 3)
-    if has_fiu:
-        res["fiu_ms"] = round(_probe_cold_require(stage_dir, flags, 'local _ = require("@fiu")'), 3)
     if has_lc:
         res["luauception_full_ms"] = round(_probe_cold_require(stage_dir, flags, 'local _ = require("@lc/Full")'), 3)
         res["luauception_compiler_ms"] = round(
@@ -188,7 +177,7 @@ print(string.format("%.6f %.6f %.6f %.6f", rootMs, vmMs, parseMs, compMs))
 
 
 def _footprint(
-    fiu_path: Path | None, lc_dir: Path | None, finu_path: Path | None = None
+    finu_path: Path | None = None, lc_dir: Path | None = None
 ) -> dict[str, Any]:
     src_files = sorted((ROOT / "src").rglob("*.luau"))
     src_bytes = sum(p.stat().st_size for p in src_files)
@@ -200,8 +189,6 @@ def _footprint(
     }
     if finu_path is not None and finu_path.is_file():
         fp["finu"] = {"files": 1, "bytes": finu_path.stat().st_size}
-    if fiu_path is not None and fiu_path.is_file():
-        fp["fiu"] = {"files": 1, "bytes": fiu_path.stat().st_size}
     if lc_dir is not None and lc_dir.is_dir():
         full = lc_dir / "Full.luau"
         comp = lc_dir / "Compiler.luau"
@@ -215,20 +202,8 @@ def _footprint(
 
 
 def _resolve_inputs(
-    fiu_path: Path | None, lc_dir: Path | None, finu_path: Path | None = None
-) -> tuple[Path | None, Path | None, Path | None]:
-    fiu_file: Path | None = None
-    if fiu_path is not None:
-        if not fiu_path.exists():
-            raise FileNotFoundError(f"Fiu source not found: {fiu_path}")
-        if fiu_path.is_dir():
-            fiu_file = fiu_path / "Source.lua"
-            if not fiu_file.is_file():
-                fiu_file = fiu_path / "Source.luau"
-        else:
-            fiu_file = fiu_path
-        if not fiu_file.is_file():
-            raise FileNotFoundError(f"Fiu source file not found: {fiu_file}")
+    finu_path: Path | None = None, lc_dir: Path | None = None
+) -> tuple[Path | None, Path | None]:
     finu_file: Path | None = None
     if finu_path is not None:
         if not finu_path.exists():
@@ -243,20 +218,18 @@ def _resolve_inputs(
             raise FileNotFoundError(f"Finu source file not found: {finu_file}")
     if lc_dir is not None and not lc_dir.is_dir():
         raise FileNotFoundError(f"LuauCeption directory not found: {lc_dir}")
-    return fiu_file, lc_dir, finu_file
+    return finu_file, lc_dir
 
 
 @contextmanager
 def _staged_workspace(
-    fiu_file: Path | None, lc_dir: Path | None, finu_file: Path | None = None
+    finu_file: Path | None = None, lc_dir: Path | None = None
 ) -> Iterator[tuple[Path, Path]]:
     with tempfile.TemporaryDirectory(prefix="ouro-bench-") as tmp:
         stage = Path(tmp)
         aliases: dict[str, str] = {"ouro": str(ROOT)}
         if finu_file is not None:
             aliases["finu"] = str(finu_file)
-        if fiu_file is not None:
-            aliases["fiu"] = str(fiu_file)
         if lc_dir is not None:
             aliases["lc"] = str(lc_dir)
 
@@ -267,13 +240,11 @@ def _staged_workspace(
 
 
 def _check_competitors(
-    payload: dict[str, Any], expect_fiu: bool, expect_lc: bool, expect_finu: bool = False
+    payload: dict[str, Any], expect_finu: bool = False, expect_lc: bool = False
 ) -> None:
     comps = payload.get("competitors") or {}
     if expect_finu and not comps.get("finu"):
         raise RuntimeError("Finu was requested (--finu) but failed to load in Luau")
-    if expect_fiu and not comps.get("fiu"):
-        raise RuntimeError("Fiu was requested (--fiu) but failed to load in Luau")
     if expect_lc and not comps.get("luauception"):
         raise RuntimeError("LuauCeption was requested (--luauception) but failed to load in Luau")
 
@@ -326,9 +297,9 @@ def format_comparison(baseline: dict[str, Any], current: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip()
 
 
-def verify_suite(fiu_path: Path | None, lc_dir: Path | None, finu_path: Path | None = None) -> None:
-    fiu_file, lc_resolved, finu_file = _resolve_inputs(fiu_path, lc_dir, finu_path)
-    with _staged_workspace(fiu_file, lc_resolved, finu_file) as (stage, staged_run):
+def verify_suite(finu_path: Path | None = None, lc_dir: Path | None = None) -> None:
+    finu_file, lc_resolved = _resolve_inputs(finu_path, lc_dir)
+    with _staged_workspace(finu_file, lc_resolved) as (stage, staged_run):
         for mode_key, flags in (
             ("codegen", ["--codegen", "-O2"]),
             ("interp", ["-O2"]),
@@ -338,21 +309,19 @@ def verify_suite(fiu_path: Path | None, lc_dir: Path | None, finu_path: Path | N
             payload = json.loads(raw.strip().splitlines()[-1])
             if payload.get("status") != "ok":
                 raise RuntimeError(f"verification failed for {mode_key}: {payload}")
-            _check_competitors(payload, fiu_file is not None, lc_resolved is not None, finu_file is not None)
+            _check_competitors(payload, expect_finu=finu_file is not None, expect_lc=lc_resolved is not None)
             print(f"[verify] {mode_key} ok: {json.dumps(payload['checked'])}")
 
 
 def run_suite(
-    fiu_path: Path | None,
-    lc_dir: Path | None,
-    fiu_ref: str = PINNED_FIU_SHA[:7],
-    lc_version: str = PINNED_LC_VERSION,
     finu_path: Path | None = None,
+    lc_dir: Path | None = None,
     finu_ref: str = PINNED_FIN_SHA[:7],
+    lc_version: str = PINNED_LC_VERSION,
 ) -> dict[str, Any]:
-    fiu_file, lc_resolved, finu_file = _resolve_inputs(fiu_path, lc_dir, finu_path)
+    finu_file, lc_resolved = _resolve_inputs(finu_path, lc_dir)
 
-    with _staged_workspace(fiu_file, lc_resolved, finu_file) as (stage, staged_run):
+    with _staged_workspace(finu_file, lc_resolved) as (stage, staged_run):
         modes: dict[str, Any] = {}
         for mode_key, flags in (
             ("codegen", ["--codegen", "-O2"]),
@@ -362,13 +331,12 @@ def run_suite(
             cold = _measure_cold_requires(
                 stage,
                 flags,
-                has_fiu=fiu_file is not None,
-                has_lc=lc_resolved is not None,
                 has_finu=finu_file is not None,
+                has_lc=lc_resolved is not None,
             )
             raw = _run_luau(staged_run, flags, ["--json"])
             suite_data = json.loads(raw.strip().splitlines()[-1])
-            _check_competitors(suite_data, fiu_file is not None, lc_resolved is not None, finu_file is not None)
+            _check_competitors(suite_data, expect_finu=finu_file is not None, expect_lc=lc_resolved is not None)
             suite_data["cold_require"] = cold
             modes[mode_key] = suite_data
 
@@ -378,13 +346,11 @@ def run_suite(
             "luau_version": _luau_version(),
             "ouro_version": _ouro_version(),
             "finu_ref": finu_ref,
-            "fiu_label": "fast",
-            "fiu_ref": fiu_ref,
             "luauception_version": lc_version,
             "cpu": _read_cpu_model(),
             "os": f"{platform.system()} {platform.machine()}",
             "instruction_limit_guarded": 50_000_000,
-            "footprint": _footprint(fiu_file, lc_resolved, finu_file),
+            "footprint": _footprint(finu_file, lc_resolved),
         },
         "modes": modes,
     }
@@ -393,17 +359,15 @@ def run_suite(
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--finu", type=Path, help="Path to Finu Source.luau, Finu directory, or Fin repo root")
-    ap.add_argument("--fiu", type=Path, help="Path to Fiu Source.lua/luau (or directory containing it)")
     ap.add_argument("--luauception", type=Path, help="Path to extracted LuauCeption directory (Full.luau, Compiler.luau, VM.luau)")
     ap.add_argument(
         "--fetch-deps",
         nargs="?",
         const=DEFAULT_DEPS_CACHE,
         type=Path,
-        help=f"Download and cache pinned Finu, Fiu, and LuauCeption sources (default: {DEFAULT_DEPS_CACHE})",
+        help=f"Download and cache pinned Finu and LuauCeption sources (default: {DEFAULT_DEPS_CACHE})",
     )
     ap.add_argument("--finu-ref", default=PINNED_FIN_SHA[:7], help="Pinned Fin commit/ref label for metadata")
-    ap.add_argument("--fiu-ref", default=PINNED_FIU_SHA[:7], help="Pinned Fiu commit/ref label for metadata")
     ap.add_argument("--lc-version", default=PINNED_LC_VERSION, help="Pinned LuauCeption version for metadata")
     ap.add_argument("--verify", action="store_true", help="Verify parity and correctness without running timings")
     ap.add_argument("--compare", type=Path, help="Compare output against a baseline results.json file")
@@ -421,24 +385,21 @@ def main() -> None:
         print(format_comparison(baseline, current))
         return
 
-    finu_path, fiu_path, lc_path = args.finu, args.fiu, args.luauception
+    finu_path, lc_path = args.finu, args.luauception
     if args.fetch_deps is not None:
-        fetched_finu, fetched_fiu, fetched_lc = fetch_pinned_deps(args.fetch_deps)
+        fetched_finu, fetched_lc = fetch_pinned_deps(args.fetch_deps)
         finu_path = finu_path or fetched_finu
-        fiu_path = fiu_path or fetched_fiu
         lc_path = lc_path or fetched_lc
 
     if args.verify:
-        verify_suite(fiu_path, lc_path, finu_path=finu_path)
+        verify_suite(finu_path, lc_path)
         return
 
     results = run_suite(
-        fiu_path,
+        finu_path,
         lc_path,
-        fiu_ref=args.fiu_ref,
-        lc_version=args.lc_version,
-        finu_path=finu_path,
         finu_ref=args.finu_ref,
+        lc_version=args.lc_version,
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")

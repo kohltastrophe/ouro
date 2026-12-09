@@ -29,13 +29,11 @@ def _sample_results() -> dict:
             "luau_version": "0.749",
             "ouro_version": "0.1.1",
             "finu_ref": "7ff8432",
-            "fiu_label": "fast",
             "luauception_version": "0.654",
             "cpu": "AMD Ryzen 7 5800X 8-Core Processor",
             "footprint": {
                 "ouro": {"files": 38, "bytes": 920000},
                 "finu": {"files": 1, "bytes": 153919},
-                "fiu": {"files": 2, "bytes": 46000},
                 "luauception": {"full_bytes": 5670000},
             },
         },
@@ -47,7 +45,6 @@ def _sample_results() -> dict:
                         "ouro": {"status": "ok", "p50Ms": 1.0},
                         "ouro_guarded": {"status": "ok", "p50Ms": 1.3},
                         "finu": {"status": "ok", "p50Ms": 1.9},
-                        "fiu_fast": {"status": "ok", "p50Ms": 2.8},
                         "luauception": {"status": "ok", "p50Ms": 40.0},
                     },
                     {
@@ -55,7 +52,6 @@ def _sample_results() -> dict:
                         "ouro": {"status": "ok", "p50Ms": 4.0},
                         "ouro_guarded": {"status": "ok", "p50Ms": 4.5},
                         "finu": {"status": "ok", "p50Ms": 5.2},
-                        "fiu_fast": {"status": "ok", "p50Ms": 6.0},
                         "luauception": {"status": "error"},
                     },
                 ],
@@ -70,14 +66,12 @@ def _sample_results() -> dict:
                     "name": "cold-load-run",
                     "ouro": {"status": "ok", "p50Ms": 0.04},
                     "finu": {"status": "ok", "p50Ms": 0.09},
-                    "fiu_fast": {"status": "ok", "p50Ms": 0.12},
                     "luauception": {"status": "ok", "p50Ms": 4.0},
                 },
                 "cold_require": {
                     "ouro_root_ms": 0.4,
                     "ouro_vm_ms": 18.0,
                     "finu_ms": 2.1,
-                    "fiu_ms": 1.2,
                     "luauception_full_ms": 400.0,
                     "luauception_vm_ms": 180.0,
                 },
@@ -89,7 +83,6 @@ def _sample_results() -> dict:
                         "ouro": {"status": "ok", "p50Ms": 2.0},
                         "ouro_guarded": {"status": "ok", "p50Ms": 2.6},
                         "finu": {"status": "ok", "p50Ms": 1.0},
-                        "fiu_fast": {"status": "ok", "p50Ms": 5.0},
                         "luauception": {"status": "ok", "p50Ms": 40.0},
                     },
                 ],
@@ -162,7 +155,9 @@ class BenchmarkChartTests(unittest.TestCase):
             small_root = ET.fromstring(small_svg)
             self.assertTrue(full_root.tag.endswith("svg"))
             self.assertTrue(small_root.tag.endswith("svg"))
-            self.assertIn("Ouro vs Finu vs Fiu vs LuauCeption", small_svg)
+            self.assertIn("Ouro vs Finu vs LuauCeption", small_svg)
+            self.assertNotIn("Fiu", small_svg)
+            self.assertNotIn("Fiu", full_svg)
             self.assertIn("2/2 fastest", small_svg)
             self.assertIn("Finu VM (150 KiB)", full_svg)
             self.assertIn("Finu runs v9 bytecode lowered from Ouro O2", full_svg)
@@ -170,7 +165,7 @@ class BenchmarkChartTests(unittest.TestCase):
             self.assertIn("cold-require (vm)", full_svg)
             self.assertIn("@media (prefers-color-scheme:dark)", full_svg)
             self.assertIn("DNF (error)", full_svg)
-            for hex_fill in ("#B13065", "#A25100", "#008016", "#007CA6", "#6851C3"):
+            for hex_fill in ("#B13065", "#A25100", "#008016", "#6851C3"):
                 self.assertIn(f'fill="{hex_fill}"', small_svg)
             self.assertNotIn("#8F6000", small_svg)
             if opaque:
@@ -232,16 +227,13 @@ class BenchmarkChartTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = pathlib.Path(tmp)
             with mock.patch.object(bench, "_download_file", side_effect=fake_download):
-                finu_path, fiu_path, lc_dir = bench.fetch_pinned_deps(cache_dir)
+                finu_path, lc_dir = bench.fetch_pinned_deps(cache_dir)
 
             self.assertEqual(finu_path, cache_dir / "fin" / "Finu" / "Source.luau")
-            self.assertEqual(fiu_path, cache_dir / "fiu" / "Source.lua")
             self.assertEqual(lc_dir, cache_dir / "luauception")
-            self.assertEqual(bench.PINNED_FIU_SHA, "fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b")
 
             expected_urls = [
                 f"https://raw.githubusercontent.com/SovereignSatellite/Fin/{bench.PINNED_FIN_SHA}/Finu/Source.luau",
-                "https://raw.githubusercontent.com/rce-incorporated/Fiu/fa1983d39f11f2b650b871d7a2d4e3b4c3e4ef2b/Source.lua",
                 f"https://github.com/RadiatedExodus/LuauCeption/releases/download/{bench.PINNED_LC_VERSION}/Luau.LuauCeption.Full.{bench.PINNED_LC_VERSION}.luau",
                 f"https://github.com/RadiatedExodus/LuauCeption/releases/download/{bench.PINNED_LC_VERSION}/Luau.LuauCeption.Compiler.{bench.PINNED_LC_VERSION}.luau",
                 f"https://github.com/RadiatedExodus/LuauCeption/releases/download/{bench.PINNED_LC_VERSION}/Luau.LuauCeption.VM.{bench.PINNED_LC_VERSION}.luau",

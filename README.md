@@ -116,12 +116,12 @@ assert(#listing > 0)
 </picture>
 
 <a href="https://ouro.kohl.gg/guide/benchmarks">
-  <img src="https://raw.githubusercontent.com/kohltastrophe/ouro/assets/chart-small.svg" width="100%" alt="Ouro vs Finu vs Fiu vs LuauCeption geometric-mean benchmark comparison">
+  <img src="https://raw.githubusercontent.com/kohltastrophe/ouro/assets/chart-small.svg" width="100%" alt="Ouro vs Finu vs LuauCeption geometric-mean benchmark comparison">
 </a>
 
 <div align="left">
 
-Ouro executes bytecode on a block-threaded closure VM with a general host-loop compiler and lazy submodule loading. Root `require` loads types and a thin facade, deferring `Parser`, `Compiler`, `Bytecode`, and `VM` until accessed, while `VM` keeps lowering, loop compilation, and debug/coverage bytecode fallback lazy. The `benchmark` job in `.github/workflows/ci.yml` verifies host parity across every workload before timing `--codegen -O2`, `-O2` interpreter execution, O2 compilation, and cold startup against `Finu`, `Fiu`, and `LuauCeption`. See [Benchmarks](https://ouro.kohl.gg/guide/benchmarks) for full charts and methodology.
+Ouro executes bytecode on a block-threaded closure VM with a general host-loop compiler and lazy submodule loading. Root `require` loads types and a thin facade, deferring `Parser`, `Compiler`, `Bytecode`, and `VM` until accessed, while `VM` keeps lowering, loop compilation, and debug/coverage bytecode fallback lazy. The `benchmark` job in `.github/workflows/ci.yml` verifies host parity across every workload before timing `--codegen -O2`, `-O2` interpreter execution, O2 compilation, and cold startup against `Finu` and `LuauCeption`. See [Benchmarks](https://ouro.kohl.gg/guide/benchmarks) for full charts and methodology.
 
 </div>
 

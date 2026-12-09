@@ -20,7 +20,7 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [Parsing, Linting & Rewriting](.luaudocs/guide/cookbook/parsing-and-rewriting.md): Walk flat AST arenas, slice node text, format caret diagnostics, and rewrite Luau source without losing formatting or comments.
 - [Debugging, Tracing & Coverage](.luaudocs/guide/cookbook/debugging-and-coverage.md): Trace calls and lines, intercept global reads and writes, inspect upvalues, and collect per-line execution coverage.
 - [Choosing an Entrypoint](.luaudocs/guide/cookbook/choosing-an-entrypoint.md): Pick the right Ouro API for your workload and compare trade-offs against Roblox loadstring, Finu, Fiu, and LuauCeption.
-- [Benchmarks](.luaudocs/guide/benchmarks.md): Comparing Ouro against Finu, Fiu, and LuauCeption across VM execution, O2 compilation, cold startup, and code size.
+- [Benchmarks](.luaudocs/guide/benchmarks.md): Comparing Ouro against Finu and LuauCeption across VM execution, O2 compilation, cold startup, and code size.
 - [Contributing](.luaudocs/guide/development/contributing.md): Set up Rokit, sert, the C++ conformance oracle, benchmarks, and LuauDocs to develop Ouro.
 - [Implementation Contracts](.luaudocs/guide/development/contracts.md): Internal module invariants across the lexer, arena, parser, bytecode compiler, codec, and register VM.
 - [Conformance Oracle](.luaudocs/guide/development/oracle.md): Build and run the pinned C++ parser, compiler, bytecode, and VM conformance oracle and fuzzers.

@@ -1,6 +1,6 @@
 --!optimize 2
 -- Portable comparative benchmark suite for Ouro (pipeline, O2 compilation, cold startup,
--- and 13 warm VM workloads across Host Luau, Ouro unbounded, Ouro guarded, and optional Finu / Fiu / LuauCeption).
+-- and 13 warm VM workloads across Host Luau, Ouro unbounded, Ouro guarded, and optional Finu / LuauCeption).
 -- Run directly with `luau --codegen -O2 docs/benchmarks/run.luau` for human tables,
 -- or pass `--json` (used by `docs/benchmarks/bench.py`) for structured JSON output.
 
@@ -33,7 +33,6 @@ if not DefsOk then
 end
 
 local okLc, LC: any = tryRequire("@lc/Full")
-local okFiu, Fiu: any = tryRequire("@fiu")
 local okFinu, Finu: any = tryRequire("@finu")
 
 local cliArgs = { ... }
@@ -333,26 +332,6 @@ local function makeStdEnv(): { [string]: any }
 	}
 end
 
-local function makeFiuSettings(fast: boolean, staticEnv: { [any]: any }?)
-	local s = Fiu.luau_newsettings()
-	if Vector3 then
-		s.vectorCtor = Vector3.new
-		s.vectorSize = 3
-	elseif vector and vector.create then
-		s.vectorCtor = vector.create
-		s.vectorSize = 3
-	end
-	if fast then
-		s.errorHandling = false
-		s.reuseClosures = true
-		if staticEnv ~= nil then
-			s.useImportConstants = true
-			s.staticEnvironment = staticEnv
-		end
-	end
-	return s
-end
-
 local LOP_NOP = BytecodeDefs.Opcodes.LOP_NOP
 local LOP_CALL = BytecodeDefs.Opcodes.LOP_CALL
 local LOP_CALLFB = BytecodeDefs.Opcodes.LOP_CALLFB
@@ -486,14 +465,6 @@ if verifyMode then
 		assert(guardFn() == expected, w.name .. " Ouro guarded mismatch")
 
 		local isSafe = w.name ~= "globals-20k"
-		if okFiu then
-			local fiuDefFn = Fiu.luau_load(bc, makeStdEnv(), makeFiuSettings(false, nil))()
-			assert(fiuDefFn() == expected, w.name .. " Fiu default mismatch")
-			local fiuFastEnv = makeStdEnv()
-			local fiuFastFn = Fiu.luau_load(bc, fiuFastEnv, makeFiuSettings(true, if isSafe then fiuFastEnv else nil))()
-			assert(fiuFastFn() == expected, w.name .. " Fiu fast mismatch")
-		end
-
 		if okFinu then
 			local finuBuf = toFinuBuffer(bc)
 			local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
@@ -547,14 +518,6 @@ if verifyMode then
 	local verifyFork = verifySb:fork()
 	local okForkBin, forkBinVal = verifyFork:run(coldBuf)
 	assert(okForkBin and forkBinVal == 500500, "cold sandbox:fork():run(buf) mismatch")
-	if okFiu then
-		assert(
-			Fiu.luau_load(coldBc, makeStdEnv(), makeFiuSettings(false, nil))() == 500500,
-			"cold Fiu default mismatch"
-		)
-		local env = makeStdEnv()
-		assert(Fiu.luau_load(coldBc, env, makeFiuSettings(true, env))() == 500500, "cold Fiu fast mismatch")
-	end
 	if okFinu then
 		local coldV9Buf = toFinuBuffer(coldBc)
 		assert(Finu.translate(Finu.deserialize(coldV9Buf), makeStdEnv())() == 500500, "cold Finu mismatch")
@@ -567,7 +530,7 @@ if verifyMode then
 	if jsonMode then
 		print(encodeJson({
 			status = "ok",
-			competitors = { fiu = okFiu, finu = okFinu, luauception = okLc },
+			competitors = { finu = okFinu, luauception = okLc },
 			checked = {
 				compile = #compileCases,
 				deserialize = 1,
@@ -629,22 +592,6 @@ for _, w in vmWorkloads do
 	}
 
 	local isSafe = w.name ~= "globals-20k"
-	if okFiu then
-		local fiuDefFn = Fiu.luau_load(bc, makeStdEnv(), makeFiuSettings(false, nil))()
-		assert(fiuDefFn() == expected, w.name .. " Fiu default mismatch")
-		local fiuFastEnv = makeStdEnv()
-		local fiuFastFn = Fiu.luau_load(bc, fiuFastEnv, makeFiuSettings(true, if isSafe then fiuFastEnv else nil))()
-		assert(fiuFastFn() == expected, w.name .. " Fiu fast mismatch")
-		local fiuDefP50, fiuDefMin = bench(w.iters, 1, function()
-			fiuDefFn()
-		end)
-		local fiuFastP50, fiuFastMin = bench(w.iters, 1, function()
-			fiuFastFn()
-		end)
-		row.fiu_default = { status = "ok", p50Ms = fiuDefP50, minMs = fiuDefMin }
-		row.fiu_fast = { status = "ok", p50Ms = fiuFastP50, minMs = fiuFastMin }
-	end
-
 	if okFinu then
 		local finuBuf = toFinuBuffer(bc)
 		local okRun, finuP50OrErr, finuMin = pcall(function(): (number, number)
@@ -715,20 +662,6 @@ local coldResults: { [string]: any } = {
 	desc = "fresh env + 1k loop",
 	ouro = { status = "ok", p50Ms = coldOuroP50, minMs = coldOuroMin },
 }
-if okFiu then
-	local coldFiuDefOpts = makeFiuSettings(false, nil)
-	local coldFiuDefP50, coldFiuDefMin = bench(9, 2, function()
-		local fn = Fiu.luau_load(coldBc, makeStdEnv(), coldFiuDefOpts)
-		assert(fn() == 500500, "cold Fiu default mismatch")
-	end)
-	local coldFiuFastP50, coldFiuFastMin = bench(9, 2, function()
-		local env = makeStdEnv()
-		local fn = Fiu.luau_load(coldBc, env, makeFiuSettings(true, env))
-		assert(fn() == 500500, "cold Fiu fast mismatch")
-	end)
-	coldResults.fiu_default = { status = "ok", p50Ms = coldFiuDefP50, minMs = coldFiuDefMin }
-	coldResults.fiu_fast = { status = "ok", p50Ms = coldFiuFastP50, minMs = coldFiuFastMin }
-end
 if okFinu then
 	local coldV9Buf = toFinuBuffer(coldBc)
 	local coldFinuP50, coldFinuMin = bench(9, 2, function()
@@ -778,7 +711,7 @@ local sandboxColdResults = {
 
 if jsonMode then
 	print(encodeJson({
-		competitors = { fiu = okFiu, finu = okFinu, luauception = okLc },
+		competitors = { finu = okFinu, luauception = okLc },
 		compile = compileResults,
 		deserialize = deserializeResults,
 		vm = vmResults,
@@ -832,9 +765,6 @@ else
 				line ..= " | Finu   ERROR"
 			end
 		end
-		if r.fiu_fast then
-			line ..= string.format(" | FiuFast %7.3f", r.fiu_fast.p50Ms)
-		end
 		if r.luauception then
 			if r.luauception.status == "ok" then
 				line ..= string.format(" | LC %8.3f", r.luauception.p50Ms)
@@ -849,9 +779,6 @@ else
 	local coldLine = string.format("Ouro %6.3f ms", coldResults.ouro.p50Ms)
 	if coldResults.finu then
 		coldLine ..= string.format(" | Finu %6.3f ms", coldResults.finu.p50Ms)
-	end
-	if coldResults.fiu_fast then
-		coldLine ..= string.format(" | FiuFast %6.3f ms", coldResults.fiu_fast.p50Ms)
 	end
 	if coldResults.luauception then
 		coldLine ..= string.format(" | LC %6.3f ms", coldResults.luauception.p50Ms)

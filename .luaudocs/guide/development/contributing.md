@@ -90,12 +90,12 @@ Validate Studio grammar profile flags locally with `tests/studio/profile.luau`.
 
 ## Benchmarks
 
-Verify parity or run the comparative suite locally (`--finu`, `--fiu`, and `--luauception` are optional):
+Verify parity or run the comparative suite locally (`--finu` and `--luauception` are optional):
 
 ```sh
 python3 docs/benchmarks/bench.py --verify
 luau --codegen -O2 docs/benchmarks/run.luau
-python3 docs/benchmarks/bench.py --finu /path/to/Fin/Finu/Source.luau --fiu /path/to/Fiu/Source.lua --luauception /path/to/luauception
+python3 docs/benchmarks/bench.py --finu /path/to/Fin/Finu/Source.luau --luauception /path/to/luauception
 python3 docs/benchmarks/chart.py
 ```
 

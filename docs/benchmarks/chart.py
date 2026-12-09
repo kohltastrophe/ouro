@@ -45,7 +45,7 @@ SECTION_HEAD = 30
 HERO_BAR_H = 23
 HERO_GAP = 7
 
-PARTICIPANT_ORDER = ("ouro", "ouro_guarded", "finu", "fiu_fast", "luauception")
+PARTICIPANT_ORDER = ("ouro", "ouro_guarded", "finu", "luauception")
 COMPILE_ORDER = ("ouro", "luauception")
 
 
@@ -129,7 +129,6 @@ PARTICIPANT_COLORS: dict[str, str] = {
     "ouro": _BASE_PALETTE[0],          # #B13065 crimson-magenta
     "ouro_guarded": _BASE_PALETTE[2],  # #008016 emerald
     "finu": _BASE_PALETTE[1],          # #A25100 amber
-    "fiu_fast": _BASE_PALETTE[3],      # #007CA6 cerulean
     "luauception": _BASE_PALETTE[4],   # #6851C3 violet
 }
 
@@ -146,7 +145,6 @@ def participant_colors(keys: Sequence[str]) -> dict[str, str]:
 def build_participants(meta: dict[str, Any]) -> dict[str, ParticipantMeta]:
     ouro_ver = str(meta.get("ouro_version") or "0.2.0")
     finu_ref = str(meta.get("finu_ref") or "7ff8432")
-    fiu_label = str(meta.get("fiu_label") or "fast")
     lc_ver = str(meta.get("luauception_version") or "0.654")
     return {
         "ouro": ParticipantMeta(
@@ -172,14 +170,6 @@ def build_participants(meta: dict[str, Any]) -> dict[str, ParticipantMeta]:
             repo_name="Finu",
             tag=finu_ref,
             url="https://github.com/SovereignSatellite/Fin",
-        ),
-        "fiu_fast": ParticipantMeta(
-            key="fiu_fast",
-            short_name="Fiu",
-            scope="rce-incorporated/",
-            repo_name="Fiu",
-            tag=fiu_label,
-            url="https://github.com/rce-incorporated/Fiu",
         ),
         "luauception": ParticipantMeta(
             key="luauception",
@@ -595,12 +585,11 @@ def _render_footer(
     fp = meta.get("footprint", {})
     ouro_fp = fp.get("ouro", {})
     finu_fp = fp.get("finu", {})
-    fiu_fp = fp.get("fiu", {})
     lc_fp = fp.get("luauception", {})
 
     lines = [
         "Normalized per row to fastest (1.0×, lower is faster); median p50 of 7 warmed runs (5 for fib-24 and 250 KiB). Piecewise x-axis: expanded 0–3×, compressed 3–10×+.",
-        "Faded bars exceed 10× (true multiple labeled). Ouro (guarded) sets instructionLimit = 50M; Fiu sets errorHandling=false, reuseClosures, useImportConstants.",
+        "Faded bars exceed 10× (true multiple labeled). Ouro (guarded) sets instructionLimit = 50M.",
     ]
 
     disclosures: list[str] = []
@@ -614,8 +603,6 @@ def _render_footer(
         fp_parts.append(f"Ouro {ouro_fp['files']} files ({fmt_size_bytes(ouro_fp['bytes'])})")
         if finu_fp:
             fp_parts.append(f"Finu VM ({fmt_size_bytes(finu_fp['bytes'])})")
-        if fiu_fp:
-            fp_parts.append(f"Fiu VM ({fmt_size_bytes(fiu_fp['bytes'])})")
         if lc_fp.get("full_bytes"):
             fp_parts.append(f"LuauCeption Full ({fmt_size_bytes(lc_fp['full_bytes'])})")
 
@@ -637,7 +624,7 @@ def _footer_height(present_vm: Sequence[str], vm_dnf: dict[str, int], include_fo
     has_disclosures = ("finu" in present_vm) or ("luauception" in present_vm and vm_dnf.get("luauception", 0) > 0)
     fp = meta.get("footprint", {})
     has_multi_fp = include_footprint and bool(fp.get("ouro")) and any(
-        fp.get(k) for k in ("finu", "fiu", "luauception")
+        fp.get(k) for k in ("finu", "luauception")
     )
     line_count = 2 + (1 if has_disclosures else 0) + (1 if has_multi_fp else (0 if has_disclosures else 1))
     return 24 + line_count * 14
@@ -682,11 +669,10 @@ def render_mode_svgs(
         if parts:
             vm_notes[k] = ", ".join(parts)
 
-    vm_only = [participants[k].short_name for k in ("finu", "fiu_fast") if k in present_vm]
-    comp_notes = {"ouro": f"VM-only {' & '.join(vm_only)} not included"} if vm_only else {}
+    comp_notes = {"ouro": "VM-only Finu not included"} if "finu" in present_vm else {}
 
     title_parts = ["Ouro"]
-    for key, label in (("finu", "Finu"), ("fiu_fast", "Fiu"), ("luauception", "LuauCeption")):
+    for key, label in (("finu", "Finu"), ("luauception", "LuauCeption")):
         if key in present_vm:
             title_parts.append(label)
     chart_title = " vs ".join(title_parts) if len(title_parts) > 1 else "Ouro Benchmark Suite"
@@ -786,7 +772,7 @@ def render_mode_svgs(
         "Cold startup",
         "fresh env load + 1k loop, root require, and eager VM require (p50 ms)",
     )
-    cold_keys = [k for k in ("ouro", "finu", "fiu_fast", "luauception") if k in present_vm]
+    cold_keys = [k for k in ("ouro", "finu", "luauception") if k in present_vm]
     fy = _render_group(full, layout, fy, cold_row, cold_keys, colors, participants, extra_label="load + run")
 
     cold_req = mode_data.get("cold_require")
@@ -797,8 +783,6 @@ def render_mode_svgs(
         }
         if cold_req.get("finu_ms") is not None:
             req_root_row["finu"] = {"status": "ok", "p50Ms": float(cold_req["finu_ms"])}
-        if cold_req.get("fiu_ms") is not None:
-            req_root_row["fiu_fast"] = {"status": "ok", "p50Ms": float(cold_req["fiu_ms"])}
         if cold_req.get("luauception_full_ms") is not None:
             req_root_row["luauception"] = {"status": "ok", "p50Ms": float(cold_req["luauception_full_ms"])}
         fy = _render_group(full, layout, fy, req_root_row, cold_keys, colors, participants, extra_label="lazy shell")
@@ -811,8 +795,6 @@ def render_mode_svgs(
             }
             if cold_req.get("finu_ms") is not None:
                 req_vm_row["finu"] = {"status": "ok", "p50Ms": float(cold_req["finu_ms"])}
-            if cold_req.get("fiu_ms") is not None:
-                req_vm_row["fiu_fast"] = {"status": "ok", "p50Ms": float(cold_req["fiu_ms"])}
             lc_vm = cold_req.get("luauception_vm_ms") or cold_req.get("luauception_full_ms")
             if lc_vm is not None:
                 req_vm_row["luauception"] = {"status": "ok", "p50Ms": float(lc_vm)}
