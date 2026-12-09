@@ -541,7 +541,7 @@ Package semantic version string.
 
 [Open Documentation](https://ouro.kohl.gg/guide/introduction/getting-started)
 ]]
-package.version = "0.1.2"
+package.version = "0.2.0"
 --[[
 Pinned upstream Luau release version (`"0.749"`).
 
