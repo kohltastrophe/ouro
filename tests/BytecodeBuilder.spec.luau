@@ -3148,6 +3148,70 @@ return Point
 			end, "disassemble dumpFlags must be an integer")
 		end
 	end)
+
+	test("Ouro.Bytecode.getStringHash and getImportId validate arguments with caller-framed errors", function()
+		local Ouro = require("../")
+		local function expectCallerFramed(fn: () -> (), expectedSub: string)
+			local ok, err = pcall(fn)
+			sert.eq(ok, false)
+			local msg = tostring(err)
+			expect(string.find(msg, expectedSub, 1, true) ~= nil, msg)
+			expect(
+				string.find(msg, "BytecodeBuilder.luau", 1, true) == nil,
+				"leaked internal BytecodeBuilder frame: " .. msg
+			)
+			expect(
+				string.find(msg, "BytecodeBuilder.spec.luau", 1, true) ~= nil,
+				"expected caller frame in BytecodeBuilder.spec.luau: " .. msg
+			)
+		end
+
+		expectCallerFramed(function()
+			Ouro.Bytecode.getStringHash(123 :: any)
+		end, "bad argument #1 to 'getStringHash' (string expected, got number)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getStringHash(nil :: any)
+		end, "bad argument #1 to 'getStringHash' (string expected, got nil)")
+
+		-- Non-number / non-integer / out-of-range (< 0, > 1023) / id2 without id1
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId("0" :: any)
+		end, "bad argument #1 to 'getImportId' (number expected, got string)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(1.5)
+		end, "bad argument #1 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(-1)
+		end, "bad argument #1 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(1024)
+		end, "bad argument #1 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(0 / 0)
+		end, "bad argument #1 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(0, -1)
+		end, "bad argument #2 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(0, 1024)
+		end, "bad argument #2 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(0, 1.25)
+		end, "bad argument #2 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(0, 1, 1024)
+		end, "bad argument #3 to 'getImportId' (import id out of range 0..1023)")
+		expectCallerFramed(function()
+			Ouro.Bytecode.getImportId(0, nil, 5)
+		end, "bad argument #2 to 'getImportId' (cannot specify id2 without id1)")
+
+		-- Exercise stringHashCache eviction threshold (8192 entries) and determinism
+		local h0 = Ouro.Bytecode.getStringHash("evict_probe_0")
+		for i = 1, 8200 do
+			Ouro.Bytecode.getStringHash("evict_k_" .. tostring(i))
+		end
+		sert.eq(Ouro.Bytecode.getStringHash("evict_probe_0"), h0)
+	end)
 end)
 
 if not sert._bundled then

@@ -3,8 +3,11 @@
 -- Luau 0.749 BytecodeBuilder port.
 -- Upstream Luau is MIT licensed. See ../LICENSE.md and ../UPSTREAM.json.
 local BC = require("./BytecodeCodec")
+local CallerError = require("./CallerError")
 local D = require("./BytecodeDefs")
 local Types = require("./Types")
+
+CallerError.registerSource()
 local cachedDis: any = nil
 local function getDis(): any
 	cachedDis = cachedDis or require("./BytecodeDisassembler")
@@ -1083,7 +1086,26 @@ function M.getBytecode(self: Self): string
 	assert(self.finalized and self.serializeBytes and #self.bytecode > 0, "bytecode is not finalized")
 	return self.bytecode
 end
+local function checkImportSlot(v: unknown, argIdx: number): number
+	if type(v) ~= "number" then
+		CallerError.throw(
+			"bad argument #" .. tostring(argIdx) .. " to 'getImportId' (number expected, got " .. type(v) .. ")",
+			2
+		)
+	end
+	local n = v :: number
+	if n < 0 or n > 1023 or n ~= math.floor(n) then
+		CallerError.throw(
+			"bad argument #" .. tostring(argIdx) .. " to 'getImportId' (import id out of range 0..1023)",
+			2
+		)
+	end
+	return n
+end
 function M.getStringHash(str: string): number
+	if type(str) ~= "string" then
+		CallerError.throw("bad argument #1 to 'getStringHash' (string expected, got " .. type(str) .. ")", 2)
+	end
 	local cached = stringHashCache[str]
 	if cached ~= nil then
 		return cached
@@ -1102,9 +1124,19 @@ function M.getStringHash(str: string): number
 	return h
 end
 function M.getImportId(id0: number, id1: number?, id2: number?): number
-	local c, b1, b2 = if id1 == nil then 1 elseif id2 == nil then 2 else 3, id1 or 0, id2 or 0
-	assert(bit32.band(bit32.bor(id0, b1, b2), bit32.bnot(1023)) == 0, "import id out of range")
-	return bit32.bor(bit32.lshift(c, 30), bit32.lshift(id0, 20), bit32.lshift(b1, 10), b2)
+	local b0 = checkImportSlot(id0, 1)
+	if id1 == nil then
+		if id2 ~= nil then
+			CallerError.throw("bad argument #2 to 'getImportId' (cannot specify id2 without id1)", 2)
+		end
+		return bit32.bor(bit32.lshift(1, 30), bit32.lshift(b0, 20))
+	end
+	local b1 = checkImportSlot(id1, 2)
+	if id2 == nil then
+		return bit32.bor(bit32.lshift(2, 30), bit32.lshift(b0, 20), bit32.lshift(b1, 10))
+	end
+	local b2 = checkImportSlot(id2, 3)
+	return bit32.bor(bit32.lshift(3, 30), bit32.lshift(b0, 20), bit32.lshift(b1, 10), b2)
 end
 function M.setDumpFlags(self: Self, flags: number)
 	self.dumpFlags = flags

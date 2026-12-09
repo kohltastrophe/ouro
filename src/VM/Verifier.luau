@@ -64,6 +64,10 @@ local OP_VERIFY_META, OP_REG_MASK, OP_NZ_MODE, SCALAR_TAG_BUF =
 local INLINE_FC1_ARR: { boolean }, INLINE_FC2_ARR: { boolean } = table.create(256, false), table.create(256, false)
 local VOP_WRITE_KIND: { [number]: number } = {}
 local LOP_FORNLOOP, LOP_LOADB_OP, LOP_JUMPX_OP = Opcodes.LOP_FORNLOOP, Opcodes.LOP_LOADB, Opcodes.LOP_JUMPX
+local LOP_FORGPREP, LOP_FORGPREP_INEXT, LOP_FORGPREP_NEXT, LOP_FORGLOOP =
+	Opcodes.LOP_FORGPREP, Opcodes.LOP_FORGPREP_INEXT, Opcodes.LOP_FORGPREP_NEXT, Opcodes.LOP_FORGLOOP
+local LOP_SETUPVAL, LOP_NEWCLOSURE, LOP_DUPCLOSURE =
+	Opcodes.LOP_SETUPVAL, Opcodes.LOP_NEWCLOSURE, Opcodes.LOP_DUPCLOSURE
 
 do
 	local opTbl, bTbl = (Opcodes :: unknown) :: { [string]: number }, (Builtins :: unknown) :: { [string]: number }
@@ -489,7 +493,27 @@ local function verifyProtoConstantsAndChildren(proto: Proto, protos: { Proto }):
 					end
 				end
 			end
-		elseif kt ~= LBC_CONSTANT_CLASS_SHAPE then
+		elseif kt == LBC_CONSTANT_CLASS_SHAPE then
+			if
+				not isPlainTable(kv)
+				or not isPlainTable(kv.propertyNames)
+				or not isPlainTable(kv.methodNames)
+				or not isIntRange(kv.className, 0, sizek - 1)
+				or kTypes[(kv.className :: number) + 1] ~= LBC_CONSTANT_STRING
+				or (kv.numPrivateInstanceProps ~= nil and not isIntRange(kv.numPrivateInstanceProps, 0, 255))
+				or (kv.numPrivateStaticProps ~= nil and not isIntRange(kv.numPrivateStaticProps, 0, 255))
+			then
+				return "invalid class shape constant"
+			end
+			for _, list in { kv.propertyNames, kv.methodNames } do
+				for m = 1, #list do
+					local id = list[m]
+					if not isIntRange(id, 0, sizek - 1) or kTypes[(id :: number) + 1] ~= LBC_CONSTANT_STRING then
+						return "invalid class shape constant"
+					end
+				end
+			end
+		else
 			return "invalid constant entry"
 		end
 	end
@@ -707,13 +731,148 @@ local function computeNeedsZero(
 	return false
 end
 
+type UpvalWriteState = {
+	written: { [number]: { [number]: boolean } },
+	valCaps: { number },
+	upvalEdges: { number },
+}
+type ProtoUpvalScan = {
+	writes: { [number]: boolean }?,
+	edges: { number }?,
+}
+local EMPTY_UPVAL_SCAN: ProtoUpvalScan = table.freeze({} :: any)
+
+local function scanProtoUpvalInfo(p: Proto, protos: { Proto }, isFromBin: boolean): ProtoUpvalScan
+	local pcode = p.code
+	if type(pcode) ~= "table" then
+		return EMPTY_UPVAL_SCAN
+	end
+	local clen = #pcode
+	local pList, kTypes, kValues = p.p, p.kTypes, p.kValues
+	local sizep = if type(pList) == "table" then #pList else 0
+	local sizek = if type(kTypes) == "table" and type(kValues) == "table" then #kTypes else 0
+	local nprotos = #protos
+	local LCT_UPVAL = Captures.LCT_UPVAL
+	local writes: { [number]: boolean }? = nil
+	local edges: { number }? = nil
+	local ci = 1
+	while ci <= clen do
+		local insn = pcode[ci]
+		if not isFromBin and not isIntRange(insn, 0, 0xffffffff) then
+			break
+		end
+		local op = bit32.band(insn, 0xff)
+		if op == LOP_SETUPVAL then
+			local bRaw = bit32.band(bit32.rshift(insn, 16), 0xff)
+			if writes == nil then
+				writes = {}
+			end
+			(writes :: { [number]: boolean })[bRaw] = true
+			ci += 1
+		elseif op == LOP_NEWCLOSURE or op == LOP_DUPCLOSURE then
+			local dRaw = bit32.rshift(insn, 16)
+			if dRaw >= 32768 then
+				dRaw -= 65536
+			end
+			local childFid: any = nil
+			if op == LOP_DUPCLOSURE then
+				if dRaw >= 0 and dRaw < sizek and kTypes[dRaw + 1] == LBC_CONSTANT_CLOSURE then
+					childFid = kValues[dRaw + 1]
+				end
+			elseif dRaw >= 0 and dRaw < sizep then
+				childFid = pList[dRaw + 1]
+			end
+			local childProto = if isIntRange(childFid, 0, nprotos - 1) then protos[(childFid :: number) + 1] else nil
+			if
+				childProto ~= nil
+				and type(childProto.nups) == "number"
+				and childProto.nups >= 0
+				and ci + childProto.nups <= clen
+			then
+				local cnups = childProto.nups
+				local childIdx = (childFid :: number) + 1
+				for ui = 1, cnups do
+					local capInsn = pcode[ci + ui]
+					if
+						(isFromBin or isIntRange(capInsn, 0, 0xffffffff))
+						and bit32.band(capInsn, 0xff) == LOP_CAPTURE
+					then
+						local capA = bit32.band(bit32.rshift(capInsn, 8), 0xff)
+						if capA == LCT_UPVAL then
+							local capB = bit32.band(bit32.rshift(capInsn, 16), 0xff)
+							if edges == nil then
+								edges = {}
+							end
+							local e = edges :: { number }
+							local n = #e
+							e[n + 1], e[n + 2], e[n + 3] = capB, childIdx, ui - 1
+						end
+					end
+				end
+				ci += 1 + cnups
+			else
+				ci += 1
+			end
+		else
+			ci += if TWO_WORD_OP_ARR[op + 1] then 2 else 1
+		end
+	end
+	return { writes = writes, edges = edges }
+end
+
+local function isUpvalWrittenTransitive(
+	protos: { Proto },
+	startProtoIdx: number,
+	startSlot: number,
+	isFromBin: boolean,
+	scanCache: { [number]: ProtoUpvalScan }
+): boolean
+	local visited: { [number]: boolean } = { [startProtoIdx * 256 + startSlot] = true }
+	local stackP: { number } = { startProtoIdx }
+	local stackS: { number } = { startSlot }
+	local top = 1
+	while top > 0 do
+		local pIdx, slot = stackP[top], stackS[top]
+		top -= 1
+		local cached = scanCache[pIdx]
+		local info: ProtoUpvalScan
+		if cached == nil then
+			local p = protos[pIdx]
+			info = if p ~= nil then scanProtoUpvalInfo(p, protos, isFromBin) else EMPTY_UPVAL_SCAN
+			scanCache[pIdx] = info
+		else
+			info = cached
+		end
+		local writes = info.writes
+		if writes ~= nil and writes[slot] then
+			return true
+		end
+		local edges = info.edges
+		if edges ~= nil then
+			for i = 1, #edges, 3 do
+				if edges[i] == slot then
+					local cIdx, cSlot = edges[i + 1], edges[i + 2]
+					local key = cIdx * 256 + cSlot
+					if not visited[key] then
+						visited[key] = true
+						top += 1
+						stackP[top], stackS[top] = cIdx, cSlot
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 @native
 local function scanProto(
 	proto: Proto,
 	protos: { Proto }?,
 	fromBinary: boolean?,
 	doVerify: boolean,
-	doPredecode: boolean
+	doPredecode: boolean,
+	upvalState: UpvalWriteState?
 ): (ProtoTemplate?, string?)
 	local maxstack, nups, kTypes, kValues, pList, pcode =
 		proto.maxstacksize, proto.nups, proto.kTypes, proto.kValues, proto.p, proto.code
@@ -749,6 +908,7 @@ local function scanProto(
 	end
 	local fcInfo: { [number]: FastcallDesc }?, fcRa: { [number]: number }?, hasOpenTop = nil, nil, false
 	local fornLoops: { number }? = nil
+	local upvalScanCache: { [number]: ProtoUpvalScan }? = nil
 
 	local ci, lastInsnCi = 1, 1
 	while ci <= clen do
@@ -812,15 +972,18 @@ local function scanProto(
 			local e = bit32.rshift(insn, 8)
 			local target = ci + 1 + (if kind == VK_JUMPX then (if e >= 0x800000 then e - 0x1000000 else e) else dRaw)
 			if doVerify then
+				local isForgPrep = op == LOP_FORGPREP or op == LOP_FORGPREP_INEXT or op == LOP_FORGPREP_NEXT
 				if target < 1 or target > clen then
 					return nil, "jump target out of bounds"
+				elseif isForgPrep and target <= ci then
+					return nil, "FORGPREP target must jump forward to FORGLOOP"
 				elseif target <= ci then
 					if buffer.readu8(insnStartsBuf, target) == 0 then
 						return nil, "misaligned jump target"
 					end
 				else
 					npend += 1
-					pend[npend] = target
+					pend[npend] = if isForgPrep then target + 0x80000000 else target
 				end
 			end
 			if doPredecode then
@@ -1098,6 +1261,25 @@ local function scanProto(
 					elseif capA ~= LCT_VAL and capA ~= LCT_REF and capA ~= LCT_UPVAL then
 						return nil, "invalid capture type"
 					end
+					if capA == LCT_VAL then
+						if upvalState ~= nil then
+							local vc = upvalState.valCaps
+							local n = #vc
+							vc[n + 1], vc[n + 2] = childFid + 1, ui - 1
+						else
+							local cache = upvalScanCache or {}
+							upvalScanCache = cache
+							if
+								isUpvalWrittenTransitive(protos :: { Proto }, childFid + 1, ui - 1, isFromBin, cache)
+							then
+								return nil, "cannot capture mutated upvalue by value"
+							end
+						end
+					elseif capA == LCT_UPVAL and upvalState ~= nil then
+						local ue = upvalState.upvalEdges
+						local n = #ue
+						ue[n + 1], ue[n + 2], ue[n + 3], ue[n + 4] = proto.id + 1, capB, childFid + 1, ui - 1
+					end
 					if doPredecode then
 						ops[capCi], argA[capCi], argB[capCi] = VOP.CAPTURE, capA, capB + 1
 					end
@@ -1106,8 +1288,18 @@ local function scanProto(
 			end
 		elseif kind == VK_UPVAL or kind == VK_CONCAT or kind == VK_CLOSEUPVALS then
 			if doVerify then
-				if kind == VK_UPVAL and bRaw >= nups then
-					return nil, "upvalue index out of bounds"
+				if kind == VK_UPVAL then
+					if bRaw >= nups then
+						return nil, "upvalue index out of bounds"
+					elseif op == LOP_SETUPVAL and upvalState ~= nil then
+						local pIdx = proto.id + 1
+						local pw = upvalState.written[pIdx]
+						if pw == nil then
+							pw = {}
+							upvalState.written[pIdx] = pw
+						end
+						pw[bRaw] = true
+					end
 				elseif (kind == VK_CONCAT and bRaw >= cRaw) or (kind == VK_CLOSEUPVALS and aRaw > maxstack) then
 					return nil, "register out of bounds"
 				end
@@ -1181,9 +1373,17 @@ local function scanProto(
 		end
 		for k = 1, npend do
 			local t = pend[k]
-			local target = if t < 0 then -t elseif t >= 0x40000000 then t - 0x40000000 else t
+			local target = if t < 0
+				then -t
+				elseif t >= 0x80000000 then t - 0x80000000
+				elseif t >= 0x40000000 then t - 0x40000000
+				else t
 			if buffer.readu8(insnStartsBuf, target) == 0 then
 				return nil, if t < 0 then "fastcall target is not an instruction boundary" else "misaligned jump target"
+			elseif t >= 0x80000000 then
+				if bit32.band(pcode[target], 0xff) ~= LOP_FORGLOOP then
+					return nil, "FORGPREP target is not FORGLOOP"
+				end
 			elseif t < 0 or t >= 0x40000000 then
 				local callOp = bit32.band(pcode[target], 0xff)
 				if callOp ~= LOP_CALL and callOp ~= LOP_CALLFB then
@@ -1338,10 +1538,45 @@ local function verifyModule(protoModule: ProtoModule, skipProtoCheck: boolean, f
 	if protos[mainid + 1].nups ~= 0 then
 		return "main proto cannot have upvalues"
 	end
+	local upvalState: UpvalWriteState = { written = {}, valCaps = {}, upvalEdges = {} }
 	for i = 1, nprotos do
-		local verifyErr = verifyProtoBody(protos[i], protos, fromBinary)
+		local _, verifyErr = scanProto(protos[i], protos, fromBinary, true, false, upvalState)
 		if verifyErr then
 			return verifyErr
+		end
+	end
+	local valCaps = upvalState.valCaps
+	local nValCaps = #valCaps
+	if nValCaps > 0 then
+		local written, upvalEdges = upvalState.written, upvalState.upvalEdges
+		local nEdges = #upvalEdges
+		if nEdges > 0 then
+			local changed = true
+			while changed do
+				changed = false
+				for i = 1, nEdges, 4 do
+					local pIdx, pSlot, cIdx, cSlot =
+						upvalEdges[i], upvalEdges[i + 1], upvalEdges[i + 2], upvalEdges[i + 3]
+					local cW = written[cIdx]
+					if cW ~= nil and cW[cSlot] then
+						local pW = written[pIdx]
+						if pW == nil then
+							pW = {}
+							written[pIdx] = pW
+						end
+						if not pW[pSlot] then
+							pW[pSlot] = true
+							changed = true
+						end
+					end
+				end
+			end
+		end
+		for i = 1, nValCaps, 2 do
+			local cW = written[valCaps[i]]
+			if cW ~= nil and cW[valCaps[i + 1]] then
+				return "cannot capture mutated upvalue by value"
+			end
 		end
 	end
 	return nil

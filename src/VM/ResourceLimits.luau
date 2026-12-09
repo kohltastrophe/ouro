@@ -467,16 +467,19 @@ local function build(
 	if maxTbl ~= nil or maxStr ~= nil or maxMem ~= nil then
 		local tLib: { [string]: unknown } = table.clone((deps.vmTable :: unknown) :: { [string]: unknown })
 		if maxTbl ~= nil or maxMem ~= nil then
-			local function countKeys(tbl: { [any]: any }, startKey: any, limit: number?): number
+			local function countKeys(tbl: { [any]: any }, startKey: any, limit: number?, errLevel: number?): number
 				local count, k = 0, hostNext(tbl, startKey)
 				while k ~= nil do
 					count += 1
 					if limit ~= nil and count > limit then
-						hostError("table size limit exceeded", 2)
+						hostError("table size limit exceeded", errLevel or 2)
 					end
 					k = hostNext(tbl, k)
 				end
 				return count
+			end
+			local function truncInt(n: number): number
+				return if n >= 0 then math.floor(n) else math.ceil(n)
 			end
 			bindLib(tLib, hTCreate, function(count: unknown, ...: unknown): { unknown }
 				local cntNum = tonumber(count)
@@ -501,7 +504,7 @@ local function build(
 						hostError("attempt to modify a readonly table", 2)
 					elseif maxTbl ~= nil then
 						local posN = if select("#", ...) >= 2 then tonumber((...)) else nil
-						local posInt = if posN ~= nil then math.floor(posN) else nil
+						local posInt = if posN ~= nil then truncInt(posN) else nil
 						if posInt ~= nil and posInt > maxTbl then
 							hostError("table size limit exceeded", 2)
 						end
@@ -525,13 +528,13 @@ local function build(
 				local dstTbl: { [any]: any } = dst :: any
 				local dstArr = rawlen(dstTbl)
 				local tailKey: any = if dstArr > 0 and rawget(dstTbl, dstArr) ~= nil then dstArr else nil
-				local extra = countKeys(dstTbl, tailKey, maxTbl)
+				local extra = countKeys(dstTbl, tailKey, maxTbl, 4)
 				local projected = extra + (if tInt >= 1 then math.max(dstArr, tInt + cnt - 1) else dstArr + cnt)
 				if projected <= maxTbl then
 					return
 				end
 				local existing, srcIsTbl, srcTbl: { [any]: any }, added =
-					countKeys(dstTbl, nil, maxTbl), type(src) == "table", src :: any, 0
+					countKeys(dstTbl, nil, maxTbl, 4), type(src) == "table", src :: any, 0
 				for off = 0, cnt - 1 do
 					if (not srcIsTbl or rawget(srcTbl, aInt + off) ~= nil) and rawget(dstTbl, tInt + off) == nil then
 						added += 1
@@ -541,21 +544,21 @@ local function build(
 					end
 				end
 			end
-			local function guardedMove(src: unknown, a: unknown, b: unknown, t: unknown, ...: unknown): { unknown }
-				local argcExtra = select("#", ...)
-				local dst = if argcExtra >= 1 then (...) else src
+			local function guardedMove(src: unknown, a: unknown, b: unknown, t: unknown, a2: unknown?): { unknown }
+				local dst = if a2 ~= nil then a2 else src
 				if type(dst) == "table" and roProxyData[dst] ~= nil then
 					hostError("attempt to modify a readonly table", 2)
 				end
 				local aN, bN, tN = tonumber(a), tonumber(b), tonumber(t)
 				if aN ~= nil and bN ~= nil and tN ~= nil then
-					local aInt, tInt, cnt = math.floor(aN), math.floor(tN), math.floor(bN) - math.floor(aN) + 1
+					local aInt, tInt = truncInt(aN), truncInt(tN)
+					local cnt = truncInt(bN) - aInt + 1
 					if cnt > 0 then
 						checkMoveLimit(src, dst, aInt, tInt, cnt)
 						chargeActiveMem(cnt * 16)
 					end
 				end
-				local res = if argcExtra >= 1 then hostTableMove(src, a, b, t, (...)) else hostTableMove(src, a, b, t)
+				local res = if a2 ~= nil then hostTableMove(src, a, b, t, a2) else hostTableMove(src, a, b, t)
 				if type(dst) == "table" then
 					deps.markEnvWriteIfTracked(dst :: { [any]: any }, nil, true)
 				end
