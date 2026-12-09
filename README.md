@@ -49,7 +49,7 @@ local runOk, value = playerEnv:run("return clamp(150, 0, 100)")
 assert(runOk and value == 100)
 ```
 
-For zero-overhead execution of trusted or pre-budgeted code, [`Ouro.load`](https://ouro.kohl.gg/api/Ouro#load), [`Ouro.VM.loadBytecode`](https://ouro.kohl.gg/api/VM#loadbytecode), and [`Ouro.VM.loadProto`](https://ouro.kohl.gg/api/VM#loadproto) run on the unguarded `@native` dispatch loop unless budgets or hooks are explicitly configured. See [Sandboxed VM](https://ouro.kohl.gg/guide/pipeline/vm), [Security & Sandbox](https://ouro.kohl.gg/guide/pipeline/security), and the [Cookbook](https://ouro.kohl.gg/guide/cookbook/untrusted-scripts).
+For zero-overhead execution of trusted or pre-budgeted code, [`Ouro.load`](https://ouro.kohl.gg/api/Ouro#load), [`Ouro.VM.loadBytecode`](https://ouro.kohl.gg/api/VM#loadbytecode), and [`Ouro.VM.loadProto`](https://ouro.kohl.gg/api/VM#loadproto) execute on the `@native` block-threaded closure VM and host-loop compiler without preset limits unless you configure budgets or hooks explicitly. See [Sandboxed VM](https://ouro.kohl.gg/guide/pipeline/vm), [Security & Sandbox](https://ouro.kohl.gg/guide/pipeline/security), and the [Cookbook](https://ouro.kohl.gg/guide/cookbook/untrusted-scripts).
 
 </div>
 
@@ -121,7 +121,7 @@ assert(#listing > 0)
 
 <div align="left">
 
-Ouro pairs dual `@native` fast and guarded VM dispatch loops with lazy submodule loading: root `require` loads types and a thin facade, deferring `Parser`, `Compiler`, `Bytecode`, and `VM` until accessed. The `benchmark` job in `.github/workflows/ci.yml` verifies host parity across every workload before timing `--codegen -O2`, `-O2` interpreter execution, O2 compilation, and cold startup against `Finu`, `Fiu`, and `LuauCeption`. See [Benchmarks](https://ouro.kohl.gg/guide/benchmarks) for full charts and methodology.
+Ouro executes bytecode on a block-threaded closure VM with a general host-loop compiler and lazy submodule loading. Root `require` loads types and a thin facade, deferring `Parser`, `Compiler`, `Bytecode`, and `VM` until accessed, while `VM` keeps lowering, loop compilation, and debug/coverage bytecode fallback lazy. The `benchmark` job in `.github/workflows/ci.yml` verifies host parity across every workload before timing `--codegen -O2`, `-O2` interpreter execution, O2 compilation, and cold startup against `Finu`, `Fiu`, and `LuauCeption`. See [Benchmarks](https://ouro.kohl.gg/guide/benchmarks) for full charts and methodology.
 
 </div>
 
@@ -144,8 +144,9 @@ Luau Source ──▶ Ouro.parse ──▶ ParseResult (Flat Arena)
 | Goal | Recommended API | Return Contract |
 | :--- | :--- | :--- |
 | Run untrusted text once with safe defaults | [`Ouro.run`](https://ouro.kohl.gg/api/Ouro#run) | `(ok, ...resultsOrErr)` |
-| Run many scripts under a shared policy & host APIs | [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox-1) (`:fork`, `:run`, `:load`, `:reset`) | `Sandbox` handle |
-| Load source or bytecode on the fast unguarded loop | [`Ouro.load`](https://ouro.kohl.gg/api/Ouro#load) | `(fn?, err?)` |
+| Evaluate a single Luau expression safely | [`Ouro.eval`](https://ouro.kohl.gg/api/Ouro#eval) | `(ok, ...resultsOrErr)` |
+| Run many scripts under a shared policy & host APIs | [`Ouro.sandbox`](https://ouro.kohl.gg/api/Ouro#sandbox-1) (`:fork`, `:run`, `:eval`, `:load`, `:reset`) | `Sandbox` handle |
+| Load source or bytecode on the block-threaded VM without preset limits | [`Ouro.load`](https://ouro.kohl.gg/api/Ouro#load) | `(fn?, err?)` |
 | Execute precompiled bytecode without loading the compiler | [`Ouro.VM.loadBytecode`](https://ouro.kohl.gg/api/VM#loadbytecode) / [`loadProto`](https://ouro.kohl.gg/api/VM#loadproto) | `(fn?, err?)` |
 | Compile source or `ParseResult` to binary bytecode | [`Ouro.compile`](https://ouro.kohl.gg/api/Ouro#compile) / [`Ouro.compileResult`](https://ouro.kohl.gg/api/Ouro#compileresult-1) | `(bytecode?, err?)` / `CompileResult` |
 | Parse scripts, expressions, types, or `.d.luau` files | [`Ouro.parse`](https://ouro.kohl.gg/api/Ouro#parse) / [`parseExpression`](https://ouro.kohl.gg/api/Ouro#parseexpression) / [`parseType`](https://ouro.kohl.gg/api/Ouro#parsetype) | `ParseResult` |

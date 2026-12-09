@@ -33,7 +33,7 @@ Raw timing, cold-require, and code-footprint metrics are published alongside the
 | **Lexer & lossless AST** | Yes (`reconstruct()`, `:text()`, `:formatDiagnostics()`) | No | No | C++/WASM only |
 | **Luau `0.749` bytecode compiler (`O0`–`O2`)** | Yes (pure Luau) | No | No | Luau `0.654` via WASM |
 | **Bytecode disassembler & verifier** | Yes (`v3`–`v14` verified, uniform `(val?, err?)`) | Deserializes `v9` only | Deserializes only | C++/WASM only |
-| **Sandboxed register VM** | Dual `@native` fast / guarded | `@native` closure-threaded translator | Interpreter loop | WASM C VM (`lua_State`) |
+| **Sandboxed register VM** | `@native` block-threaded closure VM + host-loop compiler (lazy debug bytecode fallback) | `@native` closure-threaded translator | Interpreter loop | WASM C VM (`lua_State`) |
 | **Safe-by-default presets & budgets** | Built-in (`Ouro.run`, `Ouro.sandbox`, `PRESETS`, `ResourceLimits`) | Custom env table only | Custom hooks only | Custom C setup |
 | **Per-environment RNG & `getGlobal`/`setGlobal`** | Built-in (`PCG32`, cross-sandbox `debug`/`getfenv` isolation) | Manual env table | Manual metatable env | Manual metatable env |
 | **Runtime architecture** | Pure `--!strict` Luau (MIT) | Pure `--!strict` Luau (AGPL-3.0) | Pure Luau (MIT) | Emscripten WASM in Luau |

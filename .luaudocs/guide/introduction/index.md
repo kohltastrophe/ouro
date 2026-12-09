@@ -38,8 +38,9 @@ Each stage can be used independently. Precompiled bytecode never loads the parse
 | Use Case | Entrypoint | Default Safety / Speed |
 | :--- | :--- | :--- |
 | Run untrusted text once | [`Ouro.run`](/api/Ouro#run) | Safe by default (`"balanced"` preset), returns `(ok, ...)` |
-| Run multiple scripts under one policy | [`Ouro.sandbox`](/api/Ouro#sandbox-1) | Safe by default, reusable `:run` / `:load` / `:fork` / `:reset` |
-| Load trusted or custom-guarded chunks | [`Ouro.load`](/api/Ouro#load) | Isolated env, fast `@native` loop unless budgets/hooks set |
+| Evaluate a single Luau expression | [`Ouro.eval`](/api/Ouro#eval) | Safe by default (`"balanced"` preset), wraps expression text as `return <expression>` |
+| Run multiple scripts under one policy | [`Ouro.sandbox`](/api/Ouro#sandbox-1) | Safe by default, reusable `:run` / `:eval` / `:load` / `:fork` / `:reset` |
+| Load trusted or custom-guarded chunks | [`Ouro.load`](/api/Ouro#load) | Isolated env, `@native` block-threaded VM + host-loop compiler without preset limits |
 | Run precompiled binary or IR | [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode) / [`loadProto`](/api/VM#loadproto) | Skips parser and compiler completely |
 | Compile source or AST to bytecode | [`Ouro.compile`](/api/Ouro#compile) / [`Ouro.compileResult`](/api/Ouro#compileresult-1) | O0–O2 compiler matching Luau `0.749` |
 | Parse, lint, or rewrite source | [`Ouro.parse`](/api/Ouro#parse) / [`parseExpression`](/api/Ouro#parseexpression) / [`parseType`](/api/Ouro#parsetype) | Flat numeric arena, `:text()`, `:formatDiagnostics()`, `:reconstruct()` |
@@ -55,7 +56,7 @@ Every stage from lexing through VM execution runs in standard `--!strict` Luau o
 
 ### 2. Safe High-Level Defaults, Uncoupled Low-Level Primitives
 
-[`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox-1) apply explicit named presets (`"strict"`, `"balanced"`, `"trusted"` in [`Ouro.PRESETS`](/api/VM#presets)) so untrusted execution has budgets, allocation limits, and directive clamping without boilerplate. Low-level [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), and [`VM.loadProto`](/api/VM#loadproto) stay uncoupled and run on the unguarded `@native` dispatch loop unless you explicitly configure limits or hooks.
+[`Ouro.run`](/api/Ouro#run), [`Ouro.eval`](/api/Ouro#eval), and [`Ouro.sandbox`](/api/Ouro#sandbox-1) apply explicit named presets (`"strict"`, `"balanced"`, `"trusted"` in [`Ouro.PRESETS`](/api/VM#presets)) so untrusted execution has budgets, allocation limits, and directive clamping without boilerplate. Low-level [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), and [`VM.loadProto`](/api/VM#loadproto) stay uncoupled and execute on the `@native` block-threaded closure VM and host-loop compiler without preset limits unless you configure budgets or hooks explicitly.
 
 ### 3. Flat Arenas & Lossless Reconstruction
 
@@ -66,7 +67,7 @@ The parser writes syntax nodes into flat numeric Structure-of-Arrays buffers (`k
 Requiring the root module loads types and a thin lazy loader facade. Heavy submodules (`Ast`, `Profiles`, `Tokens`, `Kinds`, `Compiler`, `Bytecode`, `VM`, and `PRESETS`) load on first property access and cache on the package table, keeping cold `require` fast when you only use part of the pipeline.
 
 > [!NOTE]
-> When cloning Ouro's `ModuleScript` in Roblox Studio, keep the cloned instance parented until every needed submodule has been accessed. `Ouro.VM` loads its internal helpers on first access, so destroying a cloned package after requiring `Ouro.VM` stays safe for precompiled bytecode.
+> When cloning Ouro's `ModuleScript` in Roblox Studio, keep the cloned instance parented until every needed submodule has been accessed. On Roblox, core VM execution submodules preload when `Ouro.VM` is required, so destroying a cloned package after requiring `Ouro.VM` stays safe for precompiled bytecode.
 
 ## Where to Go Next
 

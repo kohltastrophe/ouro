@@ -26,9 +26,9 @@ src/                     Ouro package (Rojo root, --!strict Luau)
   Bytecode.luau          public bytecode codec, disassembler, verifier, and opcode tables
   Ast.luau               lossless AST table materialization
   Profiles.luau          built-in upstream, studio, and experimental grammar profiles
-  Compiler.luau          AST-to-bytecode lowering (+ CompilerBuiltins/Class/Expr/Folding/Inline/Types)
+  Compiler.luau          AST-to-bytecode lowering (+ CompilerBuiltinFolding/Builtins/Class/Expr/Folding/Inline/Types)
   Parser.luau            public parse, parseExpression, parseType, and newContext
-  VM/                    register VM (init, Sandbox, Dispatch, DispatchGuarded, Fastcalls, Verifier, RuntimeEnv, PatternMatch, HostEnv)
+  VM/                    register VM (init, Sandbox, Threaded, ThreadedLower, ThreadedCold, LoopKernels, Dispatch, DispatchGuarded, Fastcalls, Verifier, RuntimeEnv, ResourceLimits, PatternMatch, HostEnv)
   ...                    lexer, arena, diagnostics, generated defs/tokens/confusables
 tests/                   unit, differential, coverage, fuzz, and Roblox Studio/Cloud specs
   run.luau               headless test entrypoint (`luau tests/run.luau`)

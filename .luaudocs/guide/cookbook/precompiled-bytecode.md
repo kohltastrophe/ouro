@@ -45,7 +45,7 @@ assert(fn({ 10, 20, 12 }) == 42)
 
 ## Fast Unguarded Execution via `VM.loadBytecode`
 
-For trusted precompiled bytecode, call [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode) directly. It accepts a binary `string` or `buffer`, verifies the module, and runs on the unguarded `@native` dispatch loop unless limits or hooks are configured:
+For trusted precompiled bytecode, call [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode) directly. It accepts a binary `string` or `buffer`, verifies the module, and executes on the `@native` block-threaded closure VM and host-loop compiler without preset limits unless you configure budgets or hooks:
 
 ```luau
 --!strict

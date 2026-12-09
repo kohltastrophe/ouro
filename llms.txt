@@ -34,12 +34,12 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [`type SymbolId = number`](src/init.luau): One-based identifier index into `Arena.symbols` (`0` indicates no symbol).
 - [`type BindingId = number`](src/init.luau): One-based local binding identifier into `Arena.bindings` (`0` indicates no binding).
 - [`type ProfileName = "upstream" | "studio" | "experimental"`](src/init.luau): Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
-- [`type StandardLibrary`](src/init.luau): Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, and `RunOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
+- [`type StandardLibrary`](src/init.luau): Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, `RunOptions.libraries`, and `EvalOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
 - [`type ErrorKind`](src/init.luau): Structured error category returned by `Ouro.VM.classifyError`.
 - [`type ChunkInput = string | buffer | ProtoModule | ParseResult`](src/init.luau): Chunk input accepted by `Ouro.load`, `Ouro.run`, `Sandbox:load`, and `Sandbox:run` (source text, binary bytecode string or `buffer`, `ProtoModule`, or `ParseResult`).
 - [`type DisassembleOptions`](src/init.luau): Optional table configuration accepted as the second argument to `Ouro.Bytecode.disassemble`.
-- [`type GrammarFlags = { [string]: boolean }`](src/init.luau): Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
-- [`type ResolvedFlags = { [string]: boolean }`](src/init.luau): Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
+- [`type GrammarFlags`](src/init.luau): Partial map of Luau 0.749 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
+- [`type ResolvedFlags`](src/init.luau): Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
 - [`type ParseOptions`](src/init.luau): Configuration options for `Ouro.parse`, `Ouro.parseExpression`, `Ouro.parseType`, and `Ouro.newContext`.
 - [`type Diagnostic`](src/init.luau): Syntax, parser-limit, or compile error span reported by `ParseResult` and `CompileResult`.
 - [`type Comment`](src/init.luau): Comment span recorded in `ParseResult.comments` when `captureComments` or `lossless` is enabled.
@@ -57,8 +57,9 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [`type ProtoClassConstant`](src/init.luau): Experimental class shape metadata encoded in `Proto.kValues` for `v100` class bytecode.
 - [`type Proto`](src/init.luau): Decoded function prototype inside a `ProtoModule`.
 - [`type ProtoModule`](src/init.luau): In-memory decoded bytecode module produced by `Ouro.Bytecode.deserialize` and `Ouro.Compiler.compileProto`.
-- [`type BytecodeEncoder = ((number) -> number) | { encode: (self: any, code: { number }) -> () }`](src/init.luau): Custom instruction encoder function or `{ encode = fn }` table accepted by `CompileOptions.encoder` and `Ouro.Bytecode.serialize`.
-- [`type BytecodeDecoder = ((number) -> number) | { decode: (self: any, code: { number }) -> () }`](src/init.luau): Custom instruction decoder function or `{ decode = fn }` table reversing `BytecodeEncoder` in `Ouro.load`, `Ouro.run`, and `Ouro.Bytecode`.
+- [`type BytecodeEncoder = ((op: number) -> number) | { encode: (self: any, code: { number }) -> () }`](src/init.luau): Custom instruction encoder accepted by `CompileOptions.encoder` and `Ouro.Bytecode.serialize`.
+- [`type BytecodeDecoder = ((op: number) -> number) | { decode: (self: any, code: { number }) -> () }`](src/init.luau): Custom instruction decoder reversing `BytecodeEncoder` in `Ouro.load`, `Ouro.run`, and `Ouro.Bytecode`.
+- [`type CompilerFlags`](src/init.luau): Optional Luau 0.749 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
 - [`type CompileOptions`](src/init.luau): Configuration options for `Ouro.compile`, `Ouro.compileResult`, and `Ouro.Compiler.compileProto`.
 - [`type BytecodeBuilder`](src/init.luau): Mutable bytecode builder returned on `CompileResult.builder` for dumping remarks, disassembly, and type info.
 - [`type ResourceLimits`](src/init.luau): Opt-in allocation and regex-step caps enforced by sandboxed VM standard libraries and constructors.
@@ -72,13 +73,17 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [`type SandboxPreset = "strict" | "balanced" | "trusted"`](src/init.luau): Named safety preset for `Ouro.sandbox` and `Ouro.run` (`"strict"`, `"balanced"`, or `"trusted"`).
 - [`type SandboxPresetConfig`](src/init.luau): Transparent policy defaults backing each named `SandboxPreset` in `Ouro.PRESETS`.
 - [`type SandboxOptions`](src/init.luau): Configuration options for `Ouro.sandbox` and `Sandbox:fork`.
-- [`type SandboxLoadOptions`](src/init.luau): Per-chunk override options for `Sandbox:load`, `Sandbox:run`, and `Sandbox:eval`.
-- [`type RunOptions`](src/init.luau): Configuration options for one-shot safe execution via `Ouro.run` and `Ouro.eval`.
+- [`type SandboxLoadOptions`](src/init.luau): Per-chunk override options for `Sandbox:load` and `Sandbox:run`.
+- [`type SandboxEvalOptions`](src/init.luau): Per-expression override options for `Sandbox:eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
+- [`type RunOptions`](src/init.luau): Configuration options for one-shot safe execution via `Ouro.run`.
+- [`type EvalOptions`](src/init.luau): Configuration options for one-shot expression evaluation via `Ouro.eval` and `Ouro.VM.eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
 - [`type Sandbox`](src/init.luau): Reusable sandbox policy and isolated execution environment created by `Ouro.sandbox`.
 - [`Ouro.version: string`](src/init.luau): [Read Only] Package semantic version string.
+- [`Ouro.Kinds: { [string]: number }`](src/init.luau): [Read Only] Immutable map of upstream AST node names (such as `AstStatBlock`) to numeric node kind tags.
+- [`Ouro.PRESETS: { [SandboxPreset]: SandboxPresetConfig, strict: SandboxPresetConfig, balanced: SandboxPresetConfig, trusted: SandboxPresetConfig, }`](src/init.luau): [Read Only] Frozen safety preset definitions (`strict`, `balanced`, `trusted`) used by `Ouro.run` and `Ouro.sandbox`.
 - [`Ouro.luauVersion: string`](src/Grammar.luau): [Read Only] Pinned upstream Luau release version (`"0.749"`).
 - [`Ouro.upstreamRevision: string`](src/Grammar.luau): [Read Only] Pinned upstream Luau Git commit SHA from `UPSTREAM.json`.
-- [`Ouro.Ast: Ast`](src/Ast.luau): [Module] Optional lossless AST table serializer (`Ast.toTables`).
+- [`Ouro.Ast: Ast`](src/Ast.luau): [Module] Optional AST table materializer (`Ast.toTables`).
 - [`Ouro.Profiles: Profiles`](src/Profiles.luau): [Module] Built-in parser grammar flag profiles (`upstream`, `studio`, `experimental`) and validator.
 - [`Ouro.Tokens: Token`](src/Token.luau): [Module] Immutable map of token names (`Eof`, `Name`, `ReservedFunction`, ...) to numeric token kinds.
 - [`Ouro.Compiler: Compiler`](src/Compiler.luau): [Module] Bytecode compiler submodule (`compile`, `compileResult`, `compileProto`, `CompilerFlags`).
@@ -92,17 +97,17 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [`Ouro.compileResult(source: string | ParseResult, options: CompileOptions?): CompileResult`](src/init.luau): Compiles Luau source or a `ParseResult` and returns a structured `CompileResult` with diagnostics and optional `BytecodeBuilder`.
 - [`Ouro.load(chunk: ChunkInput, options: LoadOptions?): (((...any) -> ...any)?, string?)`](src/init.luau): Compiles or deserializes a Luau chunk and loads it into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
 - [`Ouro.run(chunk: ChunkInput, options: RunOptions?, ...: any): (boolean, ...any)`](src/init.luau): Executes Luau source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
-- [`Ouro.eval(expression: string, options: RunOptions?, ...: any): (boolean, ...any)`](src/init.luau): Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+- [`Ouro.eval(expression: string, options: EvalOptions?, ...: any): (boolean, ...any)`](src/init.luau): Evaluates a Luau source expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
 - [`Ouro.sandbox(options: SandboxOptions?): Sandbox`](src/init.luau): Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:resetBudgets`, `:resetEnv`, `:get`, `:set`).
 
 ## Ouro.Ast
 
-- [Ast](src/Ast.luau)
+- [Ast](src/Ast.luau): Optional AST table materialization (`Ouro.Ast`).
 - [`Ast.toTables(result: Types.ParseResult): AstTable?`](src/Ast.luau): Materializes an arena-backed `ParseResult` into nested `AstTable` records with zero-based half-open byte spans, or `nil` when `result.root == 0`.
 
 ## Ouro.Bytecode
 
-- [Bytecode](src/Bytecode.luau): Bytecode codec, static verifier, disassembler, opcode tables, and instruction helpers for Luau `v3`–`v14` bytecode (`Ouro.Bytecode`).
+- [Bytecode](src/Bytecode.luau): Bytecode codec, static verifier, disassembler, opcode tables, and instruction helpers for Luau `v3`–`v14` and `v100` bytecode (`Ouro.Bytecode`).
 - [`Bytecode.Opcodes`](src/BytecodeDefs.luau): [Read Only] Map of upstream `LOP_*` instruction names to numeric opcodes.
 - [`Bytecode.opcodeNames: { [number]: string }`](src/BytecodeDefs.luau): [Read Only] Reverse lookup table mapping numeric opcodes to instruction names without the `LOP_` prefix.
 - [`Bytecode.opLengths: { [number]: number }`](src/BytecodeDefs.luau): [Read Only] Instruction word length (`1` or `2` 32-bit words) keyed by numeric opcode.
@@ -115,12 +120,12 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [`Bytecode.FeedbackTypes`](src/BytecodeDefs.luau): [Read Only] Inline feedback entry type tags (`LFT_*`).
 - [`Bytecode.DumpFlags`](src/BytecodeBuilder.luau): [Read Only] Bitmask flags controlling `Bytecode.disassemble` and `CompileOptions.dumpFlags` output.
 - [`Bytecode.verify(input: string | buffer | ProtoModule, decoder: BytecodeDecoder?): (boolean, string?)`](src/Bytecode.luau): Statically validates binary bytecode or a `ProtoModule` without instantiating a closure, returning `(true, nil)` or `(false, err)`.
-- [`Bytecode.disassemble(input: string | buffer | Types.ProtoModule, flagsOrOpts: (number | Types.DisassembleOptions)?, src: string?, dec: Types.BytecodeDecoder?): (string?, string?)`](src/BytecodeDisassembler.luau): Disassembles binary Luau bytecode or a `ProtoModule` into human-readable listings, returning `(listing, nil)` or `(nil, err)`.
-- [`Bytecode.deserialize(data: string | buffer, decoder: Types.BytecodeDecoder?): (Types.ProtoModule?, string?)`](src/BytecodeCodec.luau): Decodes binary Luau bytecode (`v3`–`v14` and `v100`) into an immutable `ProtoModule`, returning `(module, nil)` or `(nil, err)`.
-- [`Bytecode.serialize(mod: Types.ProtoModule, encoder: Types.BytecodeEncoder?): (string?, string?)`](src/BytecodeCodec.luau): Encodes a `ProtoModule` back into binary Luau bytecode with an optional `BytecodeEncoder`, returning `(bytecode, nil)` or `(nil, err)`.
+- [`Bytecode.disassemble(input: string | buffer | Types.ProtoModule, dumpFlags: (number | Types.DisassembleOptions)?, source: string?, decoder: Types.BytecodeDecoder?): (string?, string?)`](src/BytecodeDisassembler.luau): Disassembles binary Luau bytecode or a `ProtoModule` into human-readable listings, returning `(listing, nil)` or `(nil, err)`.
+- [`Bytecode.deserialize(bytecode: string | buffer, decoder: Types.BytecodeDecoder?): (Types.ProtoModule?, string?)`](src/BytecodeCodec.luau): Decodes binary Luau bytecode (`v3`–`v14` and `v100`) into an immutable `ProtoModule`, returning `(module, nil)` or `(nil, err)`.
+- [`Bytecode.serialize(protoModule: Types.ProtoModule, encoder: Types.BytecodeEncoder?): (string?, string?)`](src/BytecodeCodec.luau): Encodes a `ProtoModule` back into binary Luau bytecode with an optional `BytecodeEncoder`, returning `(bytecode, nil)` or `(nil, err)`.
 - [`Bytecode.decodeLineInfo(proto: Types.Proto): ({ number }?, { number }?)`](src/BytecodeCodec.luau): Unpacks delta-encoded line numbers and per-proto baseline offsets for `proto`, returning `(lineInfo, absInfo)` or `(nil, nil)` when stripped.
-- [`Bytecode.encodeError(msg: string): string`](src/BytecodeCodec.luau): Formats a compiler or parser error message as a status-zero binary bytecode payload (`"\0" .. message`).
-- [`Bytecode.decodeError(bc: string | buffer): string?`](src/BytecodeCodec.luau): Extracts the error message from a status-zero bytecode payload, returning `nil` for valid or empty bytecode.
+- [`Bytecode.encodeError(message: string): string`](src/BytecodeCodec.luau): Formats a compiler or parser error message as a status-zero binary bytecode payload (`"\0" .. message`).
+- [`Bytecode.decodeError(bytecode: string | buffer): string?`](src/BytecodeCodec.luau): Extracts the error message from a status-zero `string` or `buffer` bytecode payload, returning `nil` for valid or empty bytecode.
 - [`Bytecode.getStringHash(str: string): number`](src/BytecodeBuilder.luau): Computes the Luau bytecode string hash for an identifier or string constant.
 - [`Bytecode.getImportId(id0: number, id1: number?, id2: number?): number`](src/BytecodeBuilder.luau): Packs `1` to `3` string constant indices into a 32-bit `LOP_GETIMPORT` identifier.
 - [`Bytecode.decomposeImportId(ids: number): (number, number, number, number)`](src/BytecodeCodec.luau): Unpacks a 32-bit `LOP_GETIMPORT` identifier into `(count, id0, id1, id2)`.
@@ -135,13 +140,13 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 
 - [Compiler](src/Compiler.luau): Luau 0.749 bytecode compiler lowering Ouro `ParseResult` arenas or Luau source strings across optimization levels `0`–`2` (`Ouro.Compiler`).
 - [`Compiler.CompilerFlags`](src/BytecodeDefs.luau): [Read Only] Default Luau 0.749 compiler flags, overridable per call through `CompileOptions.flags`.
-- [`Compiler.compile(srcOrPr: string | PublicTypes.ParseResult, opts: CompileOptions?): (string?, string?)`](src/Compiler.luau): Compiles Luau source or a `ParseResult` into binary bytecode, returning `(bytecode, nil)` or `(nil, err)`.
-- [`Compiler.compileResult(srcOrPr: string | PublicTypes.ParseResult, opts: CompileOptions?): CompileResult`](src/Compiler.luau): Compiles Luau source or a `ParseResult` and returns a structured `CompileResult` containing status, bytecode, diagnostics, and an optional `BytecodeBuilder`.
-- [`Compiler.compileProto(srcOrPr: string | PublicTypes.ParseResult, opts: CompileOptions?): (PublicTypes.ProtoModule?, string?)`](src/Compiler.luau): Compiles Luau source or a `ParseResult` directly into an in-memory `ProtoModule` without binary serialization, returning `(protoModule, nil)` or `(nil, err)`.
+- [`Compiler.compile(source: string | PublicTypes.ParseResult, options: CompileOptions?): (string?, string?)`](src/Compiler.luau): Compiles Luau source or a `ParseResult` into binary bytecode, returning `(bytecode, nil)` or `(nil, err)`.
+- [`Compiler.compileResult(source: string | PublicTypes.ParseResult, options: CompileOptions?): CompileResult`](src/Compiler.luau): Compiles Luau source or a `ParseResult` and returns a structured `CompileResult` containing status, bytecode, diagnostics, and an optional `BytecodeBuilder`.
+- [`Compiler.compileProto(source: string | PublicTypes.ParseResult, options: CompileOptions?): (PublicTypes.ProtoModule?, string?)`](src/Compiler.luau): Compiles Luau source or a `ParseResult` directly into an in-memory `ProtoModule` without binary serialization, returning `(protoModule, nil)` or `(nil, err)`.
 
 ## Ouro.Profiles
 
-- [Profiles](src/Profiles.luau)
+- [Profiles](src/Profiles.luau): Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.749 (`Ouro.Profiles`).
 - [`Profiles.named: { [Types.ProfileName]: Types.ResolvedFlags, upstream: Types.ResolvedFlags, studio: Types.ResolvedFlags, experimental: Types.ResolvedFlags, }`](src/Profiles.luau): [Read Only] Frozen map of built-in parser profiles keyed by name (`"upstream"`, `"studio"`, `"experimental"`).
 - [`Profiles.resolve(value: (Types.ProfileName | Types.GrammarFlags)?): Types.ResolvedFlags`](src/Profiles.luau): Resolves a built-in profile name or validates a custom `GrammarFlags` table against upstream Luau 0.749 defaults (defaults to `"upstream"` when `value` is `nil`).
 
@@ -217,17 +222,17 @@ Keep it current: after changing the public surface, a doc comment, or a guide, r
 - [`VM.PRESETS: { [Types.SandboxPreset]: Types.SandboxPresetConfig, strict: Types.SandboxPresetConfig, balanced: Types.SandboxPresetConfig, trusted: Types.SandboxPresetConfig, }`](src/VM/init.luau): [Read Only] Frozen definitions of the built-in sandbox safety presets (`strict`, `balanced`, `trusted`).
 - [`VM.DEFAULT_RESOURCE_LIMITS: ResourceLimits`](src/VM/RuntimeEnv.luau): [Read Only] Baseline resource limits used by the `"balanced"` sandbox preset and available for opt-in `LoadOptions.resourceLimits`.
 - [`VM.run(chunk: Types.ChunkInput, options: Types.RunOptions?, ...: any): (boolean, ...any)`](src/VM/init.luau): Executes source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
-- [`VM.eval(expression: string, options: Types.RunOptions?, ...: any): (boolean, ...any)`](src/VM/init.luau): Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+- [`VM.eval(expression: string, options: Types.EvalOptions?, ...: any): (boolean, ...any)`](src/VM/init.luau): Evaluates a Luau source expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
 - [`VM.sandbox(options: Types.SandboxOptions?): Types.Sandbox`](src/VM/init.luau): Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:resetBudgets`, `:resetEnv`, `:get`, `:set`).
 - [`VM.load(chunk: Types.ChunkInput, options: LoadOptions?): (((...any) -> ...any)?, string?)`](src/VM/init.luau): Compiles or deserializes a Luau chunk (source, binary bytecode, `ProtoModule`, or `ParseResult`) into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
 - [`VM.loadBytecode(bytecode: string | buffer, options: LoadOptions?): (((...any) -> ...any)?, string?)`](src/VM/init.luau): Deserializes binary Luau bytecode (`string` or `buffer`) and loads it into a callable closure without invoking the compiler.
 - [`VM.loadProto(protoModule: ProtoModule, options: LoadOptions?): (((...any) -> ...any)?, string?)`](src/VM/init.luau): Validates and instantiates a callable closure from an in-memory `ProtoModule`.
+- [`VM.cloneFunction(fn: (...any) -> ...any, newEnv: { [any]: any }?, loadOpts: LoadOptions?): ((...any) -> ...any)`](src/VM/init.luau): Clones a VM closure sharing upvalue references with optional new environment and `LoadOptions` overrides, returning `nil` for non-VM functions.
 - [`VM.classifyError(err: unknown): Types.ErrorKind`](src/VM/init.luau): Classifies an error value returned by `Ouro.run`, `Ouro.eval`, `Sandbox:run`, or `Ouro.load` into a structured `ErrorKind`.
 - [`VM.createEnvironment(overrides: { [any]: any }?, options: Types.EnvironmentOptions?): { [any]: any }`](src/VM/RuntimeEnv.luau): Builds an isolated VM global environment table with pure Luau standard libraries or optional host fallbacks.
 - [`VM.forkEnvironment(baseEnv: { [any]: any }?, overrides: { [any]: any }?): { [any]: any }`](src/VM/RuntimeEnv.luau): Creates a writable per-chunk overlay table backed read-only by `baseEnv` with isolated `PCG32` RNG state.
-- [`VM.traceback(threadOrMsg: any?, message: any?, level: number?): string`](src/VM/RuntimeEnv.luau): Formats a guest VM stack trace matching upstream `luaL_traceback`.
-- [`VM.getCoverage(fn: (...any) -> ...any): { Types.CoverageEntry }?`](src/VM/RuntimeEnv.luau): Returns per-proto line execution counts for VM closures compiled with `coverageLevel` `1` or `2`, or `nil` when coverage is disabled.
-- [`VM.cloneFunction(fn: (...any) -> ...any, newEnv: { [any]: any }?, loadOpts: LoadOptions?): ((...any) -> ...any)`](src/VM/Dispatch.luau): Clones a VM closure sharing upvalue references with optional new environment and `LoadOptions` overrides.
+- [`VM.traceback(threadOrMsg: (thread | string | number)?, messageOrLevel: (string | number)?, level: number?): string`](src/VM/RuntimeEnv.luau): Formats a guest VM stack trace matching upstream `luaL_traceback`.
+- [`VM.getCoverage(fn: (...any) -> ...any): { Types.CoverageEntry }?`](src/VM/RuntimeEnv.luau): Returns per-proto line execution counts for a VM closure (empty array when compiled with `coverageLevel` `0`), or `nil` for non-VM functions.
 - [`VM.getUpvalues(fn: (...any) -> ...any): { Types.UpvalueInfo }?`](src/VM/RuntimeEnv.luau): Inspects captured upvalues (`1`-based) on a VM closure, returning `nil` for non-VM functions.
-- [`VM.setUpvalue(fn: (...any) -> ...any, index: number, value: any): boolean`](src/VM/RuntimeEnv.luau): Mutates an open or closed upvalue slot (`1`-based) on a VM closure, returning `true` on success.
-- [`VM.resetBudget(fn: (...any) -> ...any): boolean`](src/VM/RuntimeEnv.luau): Resets the instruction counter, memory counter, and lazy `timeout` timer for the module context owning `fn`.
+- [`VM.setUpvalue(fn: (...any) -> ...any, index: number, value: any): boolean`](src/VM/RuntimeEnv.luau): Mutates an open or closed upvalue slot (`1`-based) on a VM closure, returning `true` on success or `false` for non-VM functions or out-of-range `index`.
+- [`VM.resetBudget(fn: (...any) -> ...any): boolean`](src/VM/RuntimeEnv.luau): Resets the instruction counter, memory counter, and lazy `timeout` timer for the module context owning `fn`, returning `true` for a VM closure or `false` for non-VM functions.

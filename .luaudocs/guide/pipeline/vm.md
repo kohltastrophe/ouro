@@ -9,23 +9,23 @@ sidebar_position: 3
 
 Ouro provides two execution surfaces over the same pure-Luau `v3`–`v14` register VM (experimental `v100` class bytecode is rejected cleanly):
 
-- **High-level sandboxes ([`Ouro.run`](/api/Ouro#run) and [`Ouro.sandbox`](/api/Ouro#sandbox-1)):** Safe by default, backed by explicit named presets (`"strict"`, `"balanced"`, `"trusted"`), reusable policies, `:fork()` per-script isolation, and `pcall`-style `(ok, ...resultsOrErr)` execution.
-- **Low-level loaders ([`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), [`VM.loadProto`](/api/VM#loadproto)):** Uncoupled primitives that isolate environments (`inheritHost = false`) and run on the unguarded `@native` dispatch loop unless budgets or hooks are explicitly configured.
+- **High-level sandboxes ([`Ouro.run`](/api/Ouro#run), [`Ouro.eval`](/api/Ouro#eval), and [`Ouro.sandbox`](/api/Ouro#sandbox-1)):** Safe by default, backed by explicit named presets (`"strict"`, `"balanced"`, `"trusted"`), reusable policies, `:fork()` per-script isolation, and `pcall`-style `(ok, ...resultsOrErr)` execution.
+- **Low-level loaders ([`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), [`VM.loadProto`](/api/VM#loadproto)):** Uncoupled primitives that isolate environments (`inheritHost = false`) and execute on the `@native` block-threaded closure VM and host-loop compiler without preset limits unless budgets or hooks are explicitly configured.
 
 ```text
-Ouro.run / Ouro.sandbox (presets, :fork, :reset) ──┐
-                                                   ▼
+Ouro.run / Ouro.eval / Ouro.sandbox (presets, :fork, :reset) ──┐
+                                                               ▼
 Ouro.load / VM.loadBytecode / VM.loadProto ────▶ Verifier + Predecoder (v3–v14)
-                                                   │
-                                                   ▼
-                                                 ModuleContext (isGuarded?)
-                                                   ├── false ─▶ Dispatch.luau (@native fast loop)
-                                                   └── true  ─▶ DispatchGuarded.luau (budgets, hooks, ResourceLimits)
+                                                               │
+                                                               ▼
+                                                 ModuleContext (shouldUseBytecode?)
+                                                   ├── false ─▶ Threaded.luau (+ lazy ThreadedLower / ThreadedCold / LoopKernels)
+                                                   └── true  ─▶ Dispatch.luau + DispatchGuarded.luau (onLine / onBreak / coverage)
 ```
 
 ## High-Level Execution (`Ouro.run` & `Ouro.sandbox`)
 
-Use [`Ouro.run`](/api/Ouro#run) for one-shot sandboxed execution, or [`Ouro.sandbox`](/api/Ouro#sandbox-1) to define a policy once and share it across scripts:
+Use [`Ouro.run`](/api/Ouro#run) for one-shot sandboxed scripts, [`Ouro.eval`](/api/Ouro#eval) to evaluate a single Luau expression in source text mode (wrapped as `return <expression>`), or [`Ouro.sandbox`](/api/Ouro#sandbox-1) to define a policy once and share it across scripts:
 
 ```luau
 --!strict
@@ -36,6 +36,13 @@ local ok, total = Ouro.run("local a, b = ...; return a + b", {
 	preset = "strict",
 }, 20, 22)
 assert(ok and total == 42)
+
+-- Evaluate a single Luau expression directly in source text mode
+local evalOk, exprVal = Ouro.eval("a + b", {
+	preset = "strict",
+	globals = { a = 20, b = 22 },
+})
+assert(evalOk and exprVal == 42)
 
 -- Reusable policy handle with custom host APIs
 local policy = Ouro.sandbox({
@@ -100,7 +107,7 @@ Use [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), or
 --!strict
 local Ouro = require("./ouro")
 
--- Load Luau source on the unguarded @native dispatch loop (isolated env by default)
+-- Load Luau source on the @native block-threaded closure VM (isolated env by default)
 local runSource = assert(Ouro.load("local n = ...; return n * n"))
 assert(runSource(7) == 49)
 
@@ -162,7 +169,7 @@ Guest environments include guest-aware `debug.traceback`/`info`, `collectgarbage
 
 ## Execution Guards & Global Hooks {#execution-guards}
 
-Configure instruction budgets, call-depth caps, wall-clock deadlines, allocation limits, and global hooks on `Ouro.sandbox`, `Ouro.run`, or `Ouro.load`. Unguarded VM loops still run without guard overhead:
+Configure instruction budgets, call-depth caps, wall-clock deadlines, allocation limits, and global hooks on `Ouro.sandbox`, `Ouro.run`, `Ouro.eval`, or `Ouro.load`. Compiled host loops enforce chunked instruction budgets with exact OSR bailouts, and unguarded modules run without budget checks.
 
 ```luau
 --!strict
@@ -205,6 +212,22 @@ assert(fn() == 42)
 ```
 
 Same-context `pcall`, `xpcall`, and `coroutine.resume` cannot catch aborts from `instructionLimit`, `timeout`, `interrupt`, or `maxMemoryBytes`, so a runaway guest script cannot swallow its own cancellation.
+
+Use [`Ouro.VM.classifyError`](/api/VM#classifyerror) to map an error string from `Ouro.run`, `Ouro.eval`, `Ouro.load`, or `pcall` into a structured [`ErrorKind`](/api/Ouro#errorkind) (`"budget"`, `"timeout"`, `"memory"`, `"interrupt"`, `"pattern"`, `"syntax"`, `"compile"`, `"cancelled"`, or `"runtime"`):
+
+```luau
+--!strict
+local Ouro = require("./ouro")
+
+local ok, err = Ouro.run("while true do end", {
+	preset = "strict",
+	instructionLimit = 5_000,
+})
+assert(not ok and Ouro.VM.classifyError(err) == "budget")
+
+local syntaxOk, syntaxErr = Ouro.run("local =", { preset = "strict" })
+assert(not syntaxOk and Ouro.VM.classifyError(syntaxErr) == "syntax")
+```
 
 | Field | Type | Behavior |
 | :--- | :--- | :--- |

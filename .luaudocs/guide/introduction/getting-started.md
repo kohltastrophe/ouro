@@ -98,11 +98,11 @@ assert(okA and valA == 42)
 assert(okB and seenA == nil and rounded == 4)
 ```
 
-Calling `policy:resetBudgets()` resets instruction, memory, and timeout budgets on closures loaded through that sandbox handle so you can reuse compiled functions across frames or rounds (while `policy:resetEnv()` clears guest globals and reseeds RNG, and `policy:reset()` resets both).
+Call `policy:resetBudgets()` to reset instruction, memory, and timeout budgets on closures loaded through that sandbox handle and reuse them across frames or rounds. Call `policy:resetEnv()` to clear guest globals and reseed RNG, or `policy:reset()` to do both.
 
 ## Low-Level Fast Loading
 
-When you want direct control over compiled closures without preset overhead, call [`Ouro.load`](/api/Ouro#load). It still isolates the global environment (`inheritHost = false`), and runs on the unguarded `@native` dispatch loop unless you opt into budgets or hooks:
+When you want direct control over compiled closures without preset overhead, call [`Ouro.load`](/api/Ouro#load). It isolates the global environment (`inheritHost = false`) and executes on the `@native` block-threaded closure VM and host-loop compiler unless you opt into budgets or hooks:
 
 ```luau
 --!strict

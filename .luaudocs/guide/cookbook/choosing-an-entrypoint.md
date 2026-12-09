@@ -14,8 +14,9 @@ Pick the narrowest Ouro entrypoint that matches your trust boundary and performa
 | Need | Use | Notes |
 | :--- | :--- | :--- |
 | Run one untrusted script safely | [`Ouro.run`](/api/Ouro#run) | Defaults to `"balanced"` preset, `mode = "text"` for strings, returns `(ok, ...resultsOrErr)`. |
+| Evaluate a single Luau expression safely | [`Ouro.eval`](/api/Ouro#eval) | Wraps source text as `return <expression>` under `"balanced"` preset by default; returns `(ok, ...resultsOrErr)`. |
 | Run many scripts under a shared policy | [`Ouro.sandbox`](/api/Ouro#sandbox-1) | Define globals, libraries, and budgets once; call `:fork()` per user, `:resetBudgets()` between ticks, or `:reset()` to also clear guest globals and RNG. |
-| Maximum warm VM speed on trusted code | [`Ouro.load`](/api/Ouro#load) / [`VM.loadBytecode`](/api/VM#loadbytecode) | Runs on the unguarded `@native` dispatch loop with zero wrapper overhead; isolated env by default. |
+| Maximum warm VM speed on trusted code | [`Ouro.load`](/api/Ouro#load) / [`VM.loadBytecode`](/api/VM#loadbytecode) | Runs on the `@native` block-threaded closure VM and host-loop compiler without preset limits; isolated env by default. |
 | Skip parser & compiler completely at runtime | [`VM.loadBytecode`](/api/VM#loadbytecode) / [`VM.loadProto`](/api/VM#loadproto) | Only loads `Ouro.VM`; works well for server-compiled scripts and plugin bytecode. |
 | Compile source or AST for storage or inspection | [`Ouro.compile`](/api/Ouro#compile) / [`Ouro.compileResult`](/api/Ouro#compileresult-1) | `compile` returns `(bytecode?, err?)`; `compileResult` returns structured diagnostics and `BytecodeBuilder`. |
 | Parse, lint, format diagnostics, or rewrite source | [`Ouro.parse`](/api/Ouro#parse) | Flat numeric arena; `:text()`, `:formatDiagnostics()`, `lossless = true` + `:reconstruct()`. |
@@ -28,7 +29,7 @@ Each runtime makes a different engineering trade-off:
 | Tool | Runs on Roblox Client? | Built-in Compiler? | Sandbox Limits (`insn` / `timeout` / `memory` / `pattern`)? | Warm Execution Speed |
 | :--- | :--- | :--- | :--- | :--- |
 | **Roblox `loadstring`** | Server only (disabled by default; requires `ServerScriptService.LoadStringEnabled`) | Native C++ Luau | None (runs directly in engine; infinite loops or memory bombs hit script timeout / server OOM) | Native C++ engine (fastest) |
-| **Ouro** | Server and client (pure Luau) | Full Luau `0.749` `O0`–`O2` + lossless AST + verifier | Built-in presets (`strict` / `balanced` / `trusted`), per-env `PCG32` RNG, non-swallowable budgets, step-budgeted patterns | Dual `@native` fast & guarded loops |
+| **Ouro** | Server and client (pure Luau) | Full Luau `0.749` `O0`–`O2` + lossless AST + verifier | Built-in presets (`strict` / `balanced` / `trusted`), per-env `PCG32` RNG, non-swallowable budgets, step-budgeted patterns | `@native` block-threaded closure VM + host-loop compiler |
 | **Finu** | Server and client (pure Luau, AGPL-3.0) | No (requires external Luau `v9` bytecode compiler) | Custom environment table only | `@native` closure-threaded translator |
 | **Fiu** | Server and client (pure Luau) | No (requires external bytecode compiler) | Manual hook/env wiring | Pure-Luau interpreter |
 | **LuauCeption** | Server and client (WASM compiled to Luau) | Embedded C++ Luau `0.654` via WASM | Manual C API wiring (`lua_State`); `pcall` unwinding throws in WASM C++ exceptions | Emscripten WASM VM in Luau |

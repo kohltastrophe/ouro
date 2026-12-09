@@ -153,6 +153,6 @@ local listing = assert(Bytecode.disassemble(canonical, Bytecode.DumpFlags.Code +
 assert(#listing > 0)
 ```
 
-`serialize` encodes canonical binary bytecode with `cost = 0` and empty feedback vectors (`ProtoModule` IR does not carry runtime feedback state). All four codec operations—`verify`, `deserialize`, `serialize`, and `disassemble`—follow the same `(okOrValue?, err?)` return contract on corrupt or malformed input, while invalid caller argument types throw immediately.
+`serialize` encodes canonical binary bytecode with `cost = 0` and empty feedback vectors (`ProtoModule` IR does not carry runtime feedback state). All four codec operations (`verify`, `deserialize`, `serialize`, and `disassemble`) follow the same `(okOrValue?, err?)` return contract on corrupt or malformed input. Invalid caller argument types throw immediately.
 
 For low-level inspection, `Ouro.Bytecode` also exports instruction decoders (`insnOp`, `insnA`, `insnB`, `insnC`, `insnD`, `insnE`), hash/import helpers (`getStringHash`, `getImportId`, `decomposeImportId`, `decodeLineInfo`, `encodeError`, `decodeError`), and constant tables (`Opcodes`, `opcodeNames`, `opLengths`, `Builtins`, `builtinNames`, `Tags`, `Types`, `Captures`, `ProtoFlags`, `FeedbackTypes`, and `DumpFlags`).
