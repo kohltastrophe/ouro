@@ -414,44 +414,45 @@ end
 local VALID_DIS_OPTS: { [string]: boolean } = table.freeze({ flags = true, source = true, decoder = true }) :: any
 function M.disassemble(
 	input: string | buffer | Types.ProtoModule,
-	flagsOrOpts: (number | Types.DisassembleOptions)?,
-	src: string?,
-	dec: Types.BytecodeDecoder?
+	dumpFlags: (number | Types.DisassembleOptions)?,
+	source: string?,
+	decoder: Types.BytecodeDecoder?
 ): (string?, string?)
 	local df: number? = nil
-	if type(flagsOrOpts) == "table" then
+	if type(dumpFlags) == "table" then
 		badArg(
-			src ~= nil or dec ~= nil,
+			source ~= nil or decoder ~= nil,
 			"disassemble options table cannot be combined with positional source or decoder arguments"
 		)
-		for k in flagsOrOpts :: { [any]: any } do
+		for k in dumpFlags :: { [any]: any } do
 			if not VALID_DIS_OPTS[k] then
 				CallerError.throw("Unknown disassemble option: " .. tostring(k) .. Suggest.hint(k, VALID_DIS_OPTS), 2)
 			end
 		end
-		local opt = flagsOrOpts :: Types.DisassembleOptions
-		df, src, dec = opt.flags, opt.source, opt.decoder
+		local opt = dumpFlags :: Types.DisassembleOptions
+		df, source, decoder = opt.flags, opt.source, opt.decoder
 	else
-		df = flagsOrOpts :: number?
+		df = dumpFlags :: number?
 	end
 	badArg(
 		df ~= nil and (type(df) ~= "number" or df == math.huge or df == -math.huge or df ~= math.floor(df)),
 		"disassemble dumpFlags must be an integer"
 	)
-	badArg(src ~= nil and type(src) ~= "string", "disassemble source must be a string")
-	local isFn = type(dec) == "function" or (type(dec) == "table" and type((dec :: any).decode) == "function")
-	badArg(dec ~= nil and not isFn, "disassemble decoder must be a function or { decode = function }")
+	badArg(source ~= nil and type(source) ~= "string", "disassemble source must be a string")
+	local isFn = type(decoder) == "function"
+		or (type(decoder) == "table" and type((decoder :: any).decode) == "function")
+	badArg(decoder ~= nil and not isFn, "disassemble decoder must be a function or { decode = function }")
 	local t, mod: any, err: string? = type(input), input, nil
 	local badIn = t ~= "string" and t ~= "buffer" and t ~= "table"
 	badArg(badIn, "bad argument #1 to 'disassemble' (string, buffer, or ProtoModule expected, got " .. t .. ")")
-	badArg(t == "table" and dec ~= nil, "decoder cannot be used with a ProtoModule")
+	badArg(t == "table" and decoder ~= nil, "decoder cannot be used with a ProtoModule")
 	if t ~= "table" then
-		mod, err = BC.deserialize(input :: string | buffer, dec)
+		mod, err = BC.deserialize(input :: string | buffer, decoder)
 		if mod == nil then
 			return nil, err or "invalid bytecode"
 		end
 	end
-	local ok, res = pcall(disassembleProtoModule, mod, df, src)
+	local ok, res = pcall(disassembleProtoModule, mod, df, source)
 	return if ok then res :: string else nil, if ok then nil else tostring(res)
 end
 return table.freeze(M)

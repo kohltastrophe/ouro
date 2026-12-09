@@ -559,10 +559,20 @@ local function buildSandboxOrLoadOpts(sb: SandboxInternal?, rawOpts: any, wantSa
 		if useCfg then cfg.resourceLimits else (sb :: SandboxInternal)._resourceLimits,
 		ov.resourceLimits
 	)
+	local baseCompile: { [string]: any }? = if sb ~= nil then sb._compile :: any else nil
+	if
+		presetChanged
+		and baseCompile ~= nil
+		and (baseCompile.maxInstructions ~= nil or baseCompile.allowDirectives ~= nil)
+	then
+		local stripped = table.clone(baseCompile)
+		stripped.maxInstructions = nil
+		stripped.allowDirectives = nil
+		baseCompile = if next(stripped) ~= nil then table.freeze(stripped) else nil
+	end
 	local mergedCompile: CompileOptions? = if ov.compile ~= nil
-		then mergeTable(if sb ~= nil then sb._compile :: any else nil, ov.compile, true) :: CompileOptions
-		elseif sb ~= nil then sb._compile
-		else nil
+		then mergeTable(baseCompile, ov.compile, true) :: CompileOptions
+		else baseCompile :: CompileOptions?
 	local mergedGlobals = mergeTable(if sb ~= nil then sb._globals else nil, ov.globals, false)
 	local childHidden: { [string]: boolean }? = nil
 	if sb ~= nil and sb._hiddenGlobals ~= nil then

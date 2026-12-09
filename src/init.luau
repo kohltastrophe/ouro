@@ -1,7 +1,7 @@
 --!strict
 --[[
 Self-hosted Luau 0.749 lexer, lossless parser, bytecode compiler, and sandboxed register VM in pure Luau.
-Submodules (`Ast`, `Profiles`, `Tokens`, `Kinds`, `Compiler`, `Bytecode`, `VM`) load lazily on first property access.
+Submodules and tables (`Ast`, `Profiles`, `Tokens`, `Kinds`, `Compiler`, `Bytecode`, `VM`, `PRESETS`) load lazily on first property access.
 
 ```luau
 local Ouro = require("./ouro")
@@ -69,7 +69,7 @@ Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"
 ]]
 export type ProfileName = Types.ProfileName
 --[[
-Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, and `RunOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
+Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, `RunOptions.libraries`, and `EvalOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
 ]]
@@ -93,7 +93,7 @@ Optional table configuration accepted as the second argument to `Ouro.Bytecode.d
 ]]
 export type DisassembleOptions = Types.DisassembleOptions
 --[[
-Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
+Partial map of Luau 0.749 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -172,12 +172,14 @@ Structured result returned by `Ouro.parse`, `Ouro.parseExpression`, and `Ouro.pa
 export type ParseResult = Types.ParseResult
 --[[
 Reusable parser handle with pre-validated options, cooperative checkpoint lifecycle (`busy`, `reset`), and recycled scratch tables.
+Calling `parse`, `parseExpression`, or `parseType` while `busy` is `true` throws a caller-framed error. A `checkpoint` callback may yield via `coroutine.yield` while leaving `busy = true`; call `reset()` to cancel a suspended context (a dead coroutine resets automatically on the next parse).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#yielding-checkpoints-parsercontext)
 ]]
 export type ParserContext = Types.ParserContext
 --[[
 Constant value descriptor returned by `CompileOptions.libraryMemberConstantCb`.
+Under Luau's Old Solver, bind table literals to a typed `CompileConstant` local before returning them from the callback.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
@@ -207,17 +209,26 @@ In-memory decoded bytecode module produced by `Ouro.Bytecode.deserialize` and `O
 ]]
 export type ProtoModule = Types.ProtoModule
 --[[
-Custom instruction encoder function or `{ encode = fn }` table accepted by `CompileOptions.encoder` and `Ouro.Bytecode.serialize`.
+Custom instruction encoder accepted by `CompileOptions.encoder` and `Ouro.Bytecode.serialize`.
+The function form maps each 8-bit opcode byte (`0..255`); the table form mutates each prototype's 32-bit `code` array in place.
 
 [Open Documentation](https://ouro.kohl.gg/guide/cookbook/precompiled-bytecode#custom-opcode-encoding)
 ]]
 export type BytecodeEncoder = Types.BytecodeEncoder
 --[[
-Custom instruction decoder function or `{ decode = fn }` table reversing `BytecodeEncoder` in `Ouro.load`, `Ouro.run`, and `Ouro.Bytecode`.
+Custom instruction decoder reversing `BytecodeEncoder` in `Ouro.load`, `Ouro.run`, and `Ouro.Bytecode`.
+The function form maps each 8-bit opcode byte (`0..255`); the table form mutates each prototype's 32-bit `code` array in place.
 
 [Open Documentation](https://ouro.kohl.gg/guide/cookbook/precompiled-bytecode#custom-opcode-encoding)
 ]]
 export type BytecodeDecoder = Types.BytecodeDecoder
+--[[
+Optional Luau 0.749 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
+Defaults match `Ouro.Compiler.CompilerFlags`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
+]]
+export type CompilerFlags = Types.CompilerFlags
 --[[
 Configuration options for `Ouro.compile`, `Ouro.compileResult`, and `Ouro.Compiler.compileProto`.
 
@@ -274,6 +285,7 @@ Execution environment, resource budget, global hook, and debug hook options for 
 export type LoadOptions = Types.LoadOptions
 --[[
 Structured compilation outcome returned by `Ouro.compileResult` and `Ouro.Compiler.compileResult`.
+Shaped as a flat table with optional fields instead of a discriminated union so field reads and method calls typecheck cleanly under both Luau solvers.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 ]]
@@ -297,17 +309,29 @@ Configuration options for `Ouro.sandbox` and `Sandbox:fork`.
 ]]
 export type SandboxOptions = Types.SandboxOptions
 --[[
-Per-chunk override options for `Sandbox:load`, `Sandbox:run`, and `Sandbox:eval`.
+Per-chunk override options for `Sandbox:load` and `Sandbox:run`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 ]]
 export type SandboxLoadOptions = Types.SandboxLoadOptions
 --[[
-Configuration options for one-shot safe execution via `Ouro.run` and `Ouro.eval`.
+Per-expression override options for `Sandbox:eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
+]]
+export type SandboxEvalOptions = Types.SandboxEvalOptions
+--[[
+Configuration options for one-shot safe execution via `Ouro.run`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]
 export type RunOptions = Types.RunOptions
+--[[
+Configuration options for one-shot expression evaluation via `Ouro.eval` and `Ouro.VM.eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
+]]
+export type EvalOptions = Types.EvalOptions
 --[[
 Reusable sandbox policy and isolated execution environment created by `Ouro.sandbox`.
 
@@ -383,7 +407,7 @@ type PublicApi = {
 	]]
 	upstreamRevision: string,
 	--[[
-	Optional lossless AST table serializer (`Ast.toTables`).
+	Optional AST table materializer (`Ast.toTables`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 	]]
@@ -437,6 +461,7 @@ type PublicApi = {
 	},
 	--[[
 	Executes Luau source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+	Throws a caller-framed error if `chunk`, `options`, or host option values are invalid; guest compile and runtime errors return `(false, err)`.
 
 	```luau
 	local Ouro = require("./ouro")
@@ -448,7 +473,8 @@ type PublicApi = {
 	]]
 	run: (chunk: ChunkInput, options: RunOptions?, ...any) -> (boolean, ...any),
 	--[[
-	Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+	Evaluates a Luau source expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+	Accepts Luau source text only (not binary bytecode); throws a caller-framed error if `expression` is not a string or host options are invalid.
 
 	```luau
 	local Ouro = require("./ouro")
@@ -458,7 +484,7 @@ type PublicApi = {
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
-	eval: (expression: string, options: RunOptions?, ...any) -> (boolean, ...any),
+	eval: (expression: string, options: EvalOptions?, ...any) -> (boolean, ...any),
 	--[[
 	Creates a reusable `Sandbox` policy and isolated environment handle (`:run`, `:eval`, `:load`, `:compile`, `:fork`, `:reset`, `:resetBudgets`, `:resetEnv`, `:get`, `:set`).
 
@@ -522,6 +548,7 @@ type PublicApi = {
 	compileResult: (source: string | ParseResult, options: CompileOptions?) -> CompileResult,
 	--[[
 	Compiles or deserializes a Luau chunk and loads it into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
+	Throws a caller-framed error if `chunk`, `options`, or `mode` combinations are invalid.
 
 	```luau
 	local Ouro = require("./ouro")
@@ -541,7 +568,7 @@ Package semantic version string.
 
 [Open Documentation](https://ouro.kohl.gg/guide/introduction/getting-started)
 ]]
-package.version = "0.2.0"
+package.version = "0.3.0"
 --[[
 Pinned upstream Luau release version (`"0.749"`).
 
@@ -554,6 +581,23 @@ Pinned upstream Luau Git commit SHA from `UPSTREAM.json`.
 [Open Documentation](https://ouro.kohl.gg/guide/development/upstream)
 ]]
 package.upstreamRevision = Grammar.revision
+--[[
+Immutable map of upstream AST node names (such as `AstStatBlock`) to numeric node kind tags. Loaded lazily on first access.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
+]]
+package.Kinds = (nil :: any) :: { [string]: number }
+--[[
+Frozen safety preset definitions (`strict`, `balanced`, `trusted`) used by `Ouro.run` and `Ouro.sandbox`. Loaded lazily on first access.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
+]]
+package.PRESETS = (nil :: any) :: {
+	[SandboxPreset]: SandboxPresetConfig,
+	strict: SandboxPresetConfig,
+	balanced: SandboxPresetConfig,
+	trusted: SandboxPresetConfig,
+}
 
 --[[
 Parses a Luau source chunk into an arena-backed `ParseResult`.
@@ -613,7 +657,7 @@ local function runFn(chunk: ChunkInput, options: RunOptions?, ...: any): (boolea
 	return (loadPublicModule("VM") :: VMModule).run(chunk, options, ...)
 end
 
-local function evalFn(expression: string, options: RunOptions?, ...: any): (boolean, ...any)
+local function evalFn(expression: string, options: EvalOptions?, ...: any): (boolean, ...any)
 	return (loadPublicModule("VM") :: VMModule).eval(expression, options, ...)
 end
 
@@ -641,6 +685,7 @@ Compiles Luau source or a `ParseResult` and returns a structured `CompileResult`
 package.compileResult = compileResultFn
 --[[
 Compiles or deserializes a Luau chunk and loads it into a callable sandboxed VM closure, returning `(fn, nil)` or `(nil, err)`.
+Throws a caller-framed error if `chunk`, `options`, or `mode` combinations are invalid.
 
 ```luau
 local Ouro = require("./ouro")
@@ -653,6 +698,7 @@ assert(fn(21) == 42)
 package.load = loadFn
 --[[
 Executes Luau source, binary bytecode, a `ProtoModule`, or a `ParseResult` inside a fresh safe-by-default sandbox, returning `(ok, ...resultsOrErr)`.
+Throws a caller-framed error if `chunk`, `options`, or host option values are invalid; guest compile and runtime errors return `(false, err)`.
 
 ```luau
 local Ouro = require("./ouro")
@@ -664,7 +710,8 @@ assert(ok and sum == 42)
 ]]
 package.run = runFn
 --[[
-Evaluates a Luau expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+Evaluates a Luau source expression string inside a fresh safe-by-default sandbox (wrapped as `return <expression>`), returning `(ok, ...resultsOrErr)`.
+Accepts Luau source text only (not binary bytecode); throws a caller-framed error if `expression` is not a string or host options are invalid.
 
 ```luau
 local Ouro = require("./ouro")

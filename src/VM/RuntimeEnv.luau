@@ -44,6 +44,9 @@ export type ModuleContext = {
 	protos: { Proto },
 	templates: { [number]: ProtoTemplate },
 	predecoded: { [number]: PredecodedProto },
+	threadedProtos: { [number]: any },
+	upvalMutableByProto: { [number]: { boolean } }?,
+	policyEpoch: number,
 	coverage: { [number]: { number } }?,
 	env: { [any]: any },
 	envGroup: { [ModuleContext]: boolean }?,
@@ -90,7 +93,9 @@ export type ClosureMeta = {
 	ctx: ModuleContext,
 	proto: Proto,
 	pdata: PredecodedProto?,
-	upvals: { Upval },
+	tproto: any?,
+	upvals: { any },
+	upvalMutable: { boolean }?,
 	env: { [any]: any },
 	closure: ((...any) -> ...any)?,
 }
@@ -123,6 +128,12 @@ export type ThreadState = {
 	fSavedXpcallDepth: { [number]: number? },
 	fSavedXpcallSnap: { [number]: { SnapshotFrame }? },
 	fSavedXpcallIns: { [number]: number? },
+	fRetCont: { [number]: any },
+	curStack: { [number]: any },
+	nextOp: any,
+	entryDepth: number,
+	ic: number,
+	thr: number,
 	depth: number,
 	maxDirtyDepth: number,
 	pcallDepth: number,
@@ -261,16 +272,16 @@ local function getActiveThreadState(co: thread): ThreadState?
 	return tstate
 end
 local THREAD_ARRAY_KEYS =
-	"fStack fStackCap fStackSlots fMeta fClosure fPc fRetPc fCallA fCallNRes fTop fHasOpenUv fNvarargs fIsPcall fIsCFrame fVarargs fVarargsBuf fVarargsCap fOpenUvRegs fOpenUvObjs fOpenUvCount fLastLine fCFunc fCName fSavedPcallDepth fSavedXpcallDepth fSavedXpcallSnap fSavedXpcallIns"
+	"fStack fStackCap fStackSlots fMeta fClosure fPc fRetPc fCallA fCallNRes fTop fHasOpenUv fNvarargs fIsPcall fIsCFrame fVarargs fVarargsBuf fVarargsCap fOpenUvRegs fOpenUvObjs fOpenUvCount fLastLine fCFunc fCName fSavedPcallDepth fSavedXpcallDepth fSavedXpcallSnap fSavedXpcallIns fRetCont"
 local THREAD_ZERO_KEYS =
-	"depth maxDirtyDepth pcallDepth activeStackSlots entryRetCount callLimitHeadroom xpcallCaptureDepth xpcallSnapshotInsertDepth nonYieldableDepth hostReentryDepth"
+	"depth maxDirtyDepth pcallDepth activeStackSlots entryRetCount callLimitHeadroom xpcallCaptureDepth xpcallSnapshotInsertDepth nonYieldableDepth hostReentryDepth entryDepth ic thr"
 local function getThreadState(): ThreadState
 	local co = coroutine.running()
 	local existing = threadStates[co]
 	if existing ~= nil then
 		return existing
 	end
-	local created: any = { thread = co, entryRets = {} }
+	local created: any = { thread = co, entryRets = {}, curStack = {} }
 	for k in string.gmatch(THREAD_ZERO_KEYS, "%S+") do
 		created[k] = 0
 	end
@@ -449,7 +460,10 @@ local function markEnvNeedsHostWrappers(env: { [any]: any })
 	local ctxs = envContexts[env]
 	if ctxs ~= nil then
 		for c in ctxs do
-			c.needsHostWrappers = true
+			if not c.needsHostWrappers then
+				c.needsHostWrappers = true
+				c.policyEpoch += 1
+			end
 		end
 	end
 end
@@ -545,6 +559,7 @@ local function applyEnvChange(ctx: ModuleContext, prevEnv: { [any]: any }, newEn
 	invalidateEnvAll(ctx, prevEnv)
 	invalidateEnvAll(nil, newEnv)
 	ctx.needsHostWrappers, ctx.dupClosureCache = true, nil
+	ctx.policyEpoch += 1
 end
 local function accessMetaEnv(meta: ClosureMeta, retOnSet: any, isSet: boolean, newEnv: any): any
 	if isSet then
@@ -1049,9 +1064,13 @@ end
 local function invalidateCtxList(ctx: ModuleContext?, env: { [any]: any }?, rb: number?)
 	local function apply(c: ModuleContext)
 		if rb == nil then
+			if c.safeRootsMask ~= 0 or c.safeenv then
+				c.policyEpoch += 1
+			end
 			c.safeRootsMask, c.safeenv = 0, false
 		elseif bit32.btest(c.safeRootsMask, rb) then
 			invalidatePredecodedRoot(c, rb)
+			c.policyEpoch += 1
 		end
 	end
 	if ctx ~= nil then
@@ -2597,6 +2616,8 @@ local function createModuleContext(
 		protos = protos,
 		templates = templates,
 		predecoded = {},
+		threadedProtos = {},
+		policyEpoch = 1,
 		env = env,
 		safeenv = safeRootsMask ~= 0,
 		safeRootsMask = safeRootsMask,
@@ -2688,10 +2709,13 @@ local function vmGetUpvalues(fn: (...any) -> ...any): { Types.UpvalueInfo }?
 	if not meta then
 		return nil
 	end
-	local upvals, names = meta.upvals, meta.proto.upvalues
-	local out: { Types.UpvalueInfo } = table.create(#upvals) :: { Types.UpvalueInfo }
-	for i, uv in upvals do
-		out[i] = { index = i, name = if names then names[i] else nil, value = (uv[1] :: { any })[uv[2] :: number] }
+	local upvals, mut, names = meta.upvals, meta.upvalMutable, meta.proto.upvalues
+	local n = meta.proto.nups
+	local out: { Types.UpvalueInfo } = table.create(n) :: { Types.UpvalueInfo }
+	for i = 1, n do
+		local uv = upvals[i]
+		local val = if mut ~= nil and not mut[i] then uv else (uv[1] :: { any })[uv[2] :: number]
+		out[i] = { index = i, name = if names then names[i] else nil, value = val }
 	end
 	return out
 end
@@ -2702,19 +2726,100 @@ local function vmSetUpvalue(fn: (...any) -> ...any, index: number, value: any): 
 			and index >= 1
 		then closureMeta[fn]
 		else nil
-	local uv = if meta then meta.upvals[index] else nil
-	if not uv then
+	if not meta or index > meta.proto.nups then
 		return false
 	end
 	local m = meta :: ClosureMeta
-	uv[1][uv[2]], uv[4], m.ctx.dupClosureCache = value, nil, nil
+	local mut = m.upvalMutable
+	if mut ~= nil and not mut[index] then
+		m.upvals[index] = value
+		m.ctx.dupClosureCache = nil
+	else
+		local uv = m.upvals[index]
+		if not uv then
+			return false
+		end
+		uv[1][uv[2]], uv[4], m.ctx.dupClosureCache = value, nil, nil
+	end
 	if isHostTaintType(value) then
-		m.ctx.needsHostWrappers = true
+		if not m.ctx.needsHostWrappers then
+			m.ctx.needsHostWrappers = true
+			m.ctx.policyEpoch += 1
+		end
 		markEnvNeedsHostWrappers(m.ctx.env)
 	end
 	return true
 end
+local function computeModuleUpvalMutability(ctx: ModuleContext): { [number]: { boolean } }
+	local existing = ctx.upvalMutableByProto
+	if existing ~= nil then
+		return existing
+	end
+	local protos = ctx.protos
+	local nprotos = #protos
+	local mutMap: { [number]: { boolean } } = table.create(nprotos) :: any
+	for i = 1, nprotos do
+		local p = protos[i]
+		mutMap[p.id + 1] = table.create(p.nups, false)
+	end
+	local opcodes = BytecodeDefs.Opcodes
+	local LOP_NEWCLOSURE, LOP_DUPCLOSURE, LOP_SETUPVAL =
+		opcodes.LOP_NEWCLOSURE, opcodes.LOP_DUPCLOSURE, opcodes.LOP_SETUPVAL
+	local LCT_VAL, LCT_REF = BytecodeDefs.Captures.LCT_VAL, BytecodeDefs.Captures.LCT_REF
+	local OP_LENGTHS = BytecodeDefs.opLengths
+	local changed = true
+	while changed do
+		changed = false
+		for i = 1, nprotos do
+			local p = protos[i]
+			local pMut = mutMap[p.id + 1]
+			local pcode, clen = p.code, #p.code
+			local ci = 1
+			while ci <= clen do
+				local insn = pcode[ci]
+				local op = bit32.band(insn, 0xff)
+				if op == LOP_NEWCLOSURE or op == LOP_DUPCLOSURE then
+					local dRaw = bit32.rshift(insn, 16)
+					if dRaw >= 32768 then
+						dRaw -= 65536
+					end
+					local childFid = if op == LOP_DUPCLOSURE then p.kValues[dRaw + 1] else p.p[dRaw + 1]
+					local childProto = protos[childFid + 1]
+					local childMut = mutMap[childProto.id + 1]
+					local nups = childProto.nups
+					for ui = 1, nups do
+						local capInsn = pcode[ci + ui]
+						local capType = bit32.band(bit32.rshift(capInsn, 8), 0xff)
+						local capReg = bit32.band(bit32.rshift(capInsn, 16), 0xff) + 1
+						if not childMut[ui] then
+							if capType == LCT_REF or (capType ~= LCT_VAL and pMut[capReg]) then
+								childMut[ui] = true
+								changed = true
+							end
+						end
+					end
+					ci += 1 + nups
+				elseif op == LOP_SETUPVAL then
+					local bRaw = bit32.band(bit32.rshift(insn, 16), 0xff)
+					if not pMut[bRaw + 1] then
+						pMut[bRaw + 1] = true
+						changed = true
+					end
+					ci += 1
+				else
+					ci += OP_LENGTHS[op] or 1
+				end
+			end
+		end
+	end
+	ctx.upvalMutableByProto = mutMap
+	return mutMap
+end
+
 local function registerXpcall(vmXpcallFn: (fn: any, errHandler: any, ...any) -> (boolean, ...any))
+	if registeredXpcall ~= xpcall then
+		return
+	end
 	registeredXpcall, SAFE_ROOT_VALUES.xpcall = vmXpcallFn, vmXpcallFn
 	for _, tbl in { STD_BASE, pureGlobals, hostBackedGlobals :: any } do
 		if not table.isfrozen(tbl) then
@@ -2820,6 +2925,7 @@ return table.freeze({
 	validateCompileOptions = validateCompileOptions,
 	validateLoadOptions = validateLoadOptions,
 	createModuleContext = createModuleContext,
+	computeModuleUpvalMutability = computeModuleUpvalMutability,
 	buildDebugFrameInfo = buildDebugFrameInfo,
 	buildSnapshotFrame = buildSnapshotFrame,
 	recordDeadSnapshot = recordDeadSnapshot,
@@ -2838,18 +2944,27 @@ return table.freeze({
 	formatVmError = formatVmError,
 	clearErrorState = clearErrorState,
 	vmNext = vmNext,
-	vmTraceback = function(threadOrMsg: any?, message: any?, level: number?): string
-		return tostring(formatTracebackImpl(true, threadOrMsg, message, level, 3))
+	vmTraceback = function(
+		threadOrMsg: (thread | string | number)?,
+		messageOrLevel: (string | number)?,
+		level: number?
+	): string
+		return tostring(formatTracebackImpl(true, threadOrMsg, messageOrLevel, level, 3))
 	end,
 	DEFAULT_RESOURCE_LIMITS = DEFAULT_RESOURCE_LIMITS,
 	getActiveRlWrappers = getActiveRlWrappers,
 	chargeMemory = chargeMemory,
 	checkTableSizeForInsert = checkTableSizeForInsert,
 	markEnvNeedsHostWrappers = markEnvNeedsHostWrappers,
+	bumpPolicyEpoch = function(ctx: ModuleContext)
+		ctx.policyEpoch += 1
+	end,
 	getBudgetAbortErr = getBudgetAbortErr,
 	registerVmChunkPrefix = registerVmChunkPrefix,
 	registerXpcall = registerXpcall,
 	registerUnwindFrames = function(unwindFn: (tstate: ThreadState, targetDepth: number, co: thread?) -> ())
-		registeredUnwindFrames = unwindFn
+		if registeredUnwindFrames == nil then
+			registeredUnwindFrames = unwindFn
+		end
 	end,
 })

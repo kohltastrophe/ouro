@@ -11,6 +11,14 @@ local VOP_ADDK, VOP_SUBK, VOP_MULK, VOP_ADD = 3, 4, 5, 15
 local VOP_ADDK_FORNLOOP, VOP_ADD_FORNLOOP, VOP_AFFINE_K, VOP_ADDK_JUMPBACK = 17, 18, 19, 20
 local VOP_SUB, VOP_MUL, VOP_JUMPIFLT, VOP_JUMPIFLE = 29, 30, 32, 33
 local VOP_JUMPIFNOTEQ, VOP_JUMPIFNOTLE = 35, 36
+local VOP_DIV, VOP_POW, VOP_IDIV, VOP_DIVK, VOP_POWK, VOP_IDIVK, VOP_MINUS =
+	RuntimeEnv.VOP.DIV,
+	RuntimeEnv.VOP.POW,
+	RuntimeEnv.VOP.IDIV,
+	RuntimeEnv.VOP.DIVK,
+	RuntimeEnv.VOP.POWK,
+	RuntimeEnv.VOP.IDIVK,
+	RuntimeEnv.VOP.MINUS
 
 do
 	local _, sample = pcall(function()
@@ -28,18 +36,43 @@ local SAFE_INVALIDATION_KEYS, hostPcall = RuntimeEnv.SAFE_INVALIDATION_KEYS, Run
 local getLineForPc, buildDebugFrameInfo = RuntimeEnv.getLineForPc, RuntimeEnv.buildDebugFrameInfo
 local invalidateEnvRoot, envContexts, cleanVmEnvs =
 	RuntimeEnv.invalidateEnvRoot, RuntimeEnv.envContexts, RuntimeEnv.cleanVmEnvs
-local resolveGetImportSlow = RuntimeEnv.resolveGetImportSlow
+local resolveGetImportSlow, resolveShadowedInstanceMethod =
+	RuntimeEnv.resolveGetImportSlow, RuntimeEnv.resolveShadowedInstanceMethod
+local typeofFn: (any) -> string = (typeof or type) :: any
 
-local resolveNamecall: (meta: ClosureMeta, obj: any, methodName: any) -> any = nil :: any
 local unwindFrames: (tstate: ThreadState, targetDepth: number, co: thread?) -> () = nil :: any
 local deliverPcallError: (tstate: ThreadState, pcallDepth: number, formatted: any) -> number = nil :: any
 
 local function init(
-	resolveNamecallFn: (ClosureMeta, any, any) -> any,
 	unwindFramesFn: (ThreadState, number, thread?) -> (),
 	deliverPcallErrorFn: (ThreadState, number, any) -> number
 )
-	resolveNamecall, unwindFrames, deliverPcallError = resolveNamecallFn, unwindFramesFn, deliverPcallErrorFn
+	unwindFrames, deliverPcallError = unwindFramesFn, deliverPcallErrorFn
+end
+
+@native
+local function resolveNamecall(meta: ClosureMeta, obj: any, methodName: any): any
+	local ctx = meta.ctx
+	if ctx.blockStringMethods and type(obj) == "string" then
+		error("attempt to call missing method '" .. tostring(methodName) .. "' of string", 0)
+	elseif type(obj) == "userdata" then
+		local mt = getInternalMetatable(obj)
+		local nc = if mt ~= nil then rawget(mt, "__namecall") else nil
+		if nc ~= nil then
+			return nc
+		end
+	end
+	local resolved: any = if obj == meta.env
+			and ctx.getGlobal ~= nil
+			and type(methodName) == "string"
+		then ctx.getGlobal(methodName, meta.env)
+		else obj[methodName]
+	if resolved == nil then
+		error("attempt to call missing method '" .. tostring(methodName) .. "' of " .. typeofFn(obj), 0)
+	elseif type(resolved) == "userdata" and typeofFn(resolved) == "Instance" then
+		return resolveShadowedInstanceMethod(obj, methodName, resolved)
+	end
+	return wrapExtractedValue(resolved, ctx.resourceLimitWrappers)
 end
 @native
 local function computeCheckThreshold(ctx: ModuleContext): number
@@ -206,6 +239,10 @@ local function execArithSlow(
 		then lhs + rhs
 		elseif op == VOP_SUBK or op == VOP_SUB then lhs - rhs
 		elseif op == VOP_MULK or op == VOP_MUL or op == VOP_AFFINE_K then lhs * rhs
+		elseif op == VOP_DIVK or op == VOP_DIV then lhs / rhs
+		elseif op == VOP_POWK or op == VOP_POW then lhs ^ rhs
+		elseif op == VOP_IDIVK or op == VOP_IDIV then lhs // rhs
+		elseif op == VOP_MINUS then -lhs
 		else lhs % rhs
 	ic, thr = finishSlow(ts.fMeta[d].ctx, ts, d, pc, ic, thr)
 	return res, ic, thr
@@ -286,6 +323,7 @@ local function execGetTableSlow(
 		if isHostOrMmLookup and (vt == "table" or vt == "userdata") then
 			if not ctx.needsHostWrappers then
 				ctx.needsHostWrappers = true
+				ctx.policyEpoch += 1
 				markEnvNeedsHostWrappers(ctx.env)
 			end
 		end
@@ -335,7 +373,10 @@ local function execSetTableSlow(
 	then
 		cleanVmEnvs[tbl] = nil
 		if valType == "userdata" or HOST_WRAPPERS[val] ~= nil or ctx.needsHostWrappers then
-			ctx.needsHostWrappers = true
+			if not ctx.needsHostWrappers then
+				ctx.needsHostWrappers = true
+				ctx.policyEpoch += 1
+			end
 			markEnvNeedsHostWrappers(tbl)
 		elseif not isEnv then
 			markEnvNeedsHostWrappers(tbl)
@@ -411,6 +452,7 @@ end
 
 return table.freeze({
 	init = init,
+	resolveNamecall = resolveNamecall,
 	computeCheckThreshold = computeCheckThreshold,
 	reloadBudget = reloadBudget,
 	syncAfterExternal = syncAfterExternal,
