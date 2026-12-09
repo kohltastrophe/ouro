@@ -1,0 +1,1483 @@
+{
+  "meta": {
+    "generated_at": "2026-12-09T13:59:24.570009+00:00",
+    "luau_version": "0.749",
+    "ouro_version": "0.3.0",
+    "finu_ref": "7ff8432",
+    "fiu_label": "fast",
+    "fiu_ref": "fa1983d",
+    "luauception_version": "0.654",
+    "cpu": "AMD EPYC 9V45 96-Core Processor",
+    "os": "Linux x86_64",
+    "instruction_limit_guarded": 50000000,
+    "footprint": {
+      "ouro": {
+        "files": 45,
+        "bytes": 1306552
+      },
+      "finu": {
+        "files": 1,
+        "bytes": 153919
+      },
+      "fiu": {
+        "files": 1,
+        "bytes": 45064
+      },
+      "luauception": {
+        "full_bytes": 5671228,
+        "compiler_bytes": 3126712,
+        "vm_bytes": 3148338
+      }
+    }
+  },
+  "modes": {
+    "codegen": {
+      "cold_load_run": {
+        "desc": "fresh env + 1k loop",
+        "finu": {
+          "minMs": 0.031938,
+          "p50Ms": 0.032579,
+          "status": "ok"
+        },
+        "fiu_default": {
+          "minMs": 0.078068,
+          "p50Ms": 0.0797,
+          "status": "ok"
+        },
+        "fiu_fast": {
+          "minMs": 0.077126,
+          "p50Ms": 0.077887,
+          "status": "ok"
+        },
+        "luauception": {
+          "minMs": 3.24836,
+          "p50Ms": 3.26867,
+          "status": "ok"
+        },
+        "name": "cold-load-run",
+        "ouro": {
+          "minMs": 0.020271,
+          "p50Ms": 0.022634,
+          "status": "ok"
+        }
+      },
+      "competitors": {
+        "finu": true,
+        "fiu": true,
+        "luauception": true
+      },
+      "compile": [
+        {
+          "bytecodeBytes": 86,
+          "bytes": 56,
+          "compile_only_o2_p50_ms": 0.014783,
+          "desc": "small loop chunk",
+          "lex_p50_ms": 0.003646,
+          "luauception": {
+            "minMs": 0.535678,
+            "p50Ms": 0.550982,
+            "status": "ok"
+          },
+          "name": "tiny-120B",
+          "ouro": {
+            "minMs": 0.025458,
+            "p50Ms": 0.027141,
+            "status": "ok"
+          },
+          "parse_p50_ms": 0.008653
+        },
+        {
+          "bytecodeBytes": 10628,
+          "bytes": 10240,
+          "compile_only_o2_p50_ms": 1.60769,
+          "desc": "10 KiB runtime code",
+          "lex_p50_ms": 0.338731,
+          "luauception": {
+            "minMs": 61.3008,
+            "p50Ms": 62.7327,
+            "status": "ok"
+          },
+          "name": "runtime-10KiB",
+          "ouro": {
+            "minMs": 2.62354,
+            "p50Ms": 2.68892,
+            "status": "ok"
+          },
+          "parse_p50_ms": 1.16072
+        },
+        {
+          "bytecodeBytes": 54019,
+          "bytes": 51200,
+          "compile_only_o2_p50_ms": 8.15703,
+          "desc": "50 KiB runtime code",
+          "lex_p50_ms": 1.67123,
+          "luauception": {
+            "minMs": 317.183,
+            "p50Ms": 318.349,
+            "status": "ok"
+          },
+          "name": "runtime-50KiB",
+          "ouro": {
+            "minMs": 13.6599,
+            "p50Ms": 14.4406,
+            "status": "ok"
+          },
+          "parse_p50_ms": 5.46458
+        },
+        {
+          "bytecodeBytes": 271252,
+          "bytes": 256000,
+          "compile_only_o2_p50_ms": 58.964,
+          "desc": "250 KiB runtime code",
+          "lex_p50_ms": 8.37857,
+          "luauception": {
+            "minMs": 1613.77,
+            "p50Ms": 1617.13,
+            "status": "ok"
+          },
+          "name": "runtime-250KiB",
+          "ouro": {
+            "minMs": 91.2724,
+            "p50Ms": 96.2471,
+            "status": "ok"
+          },
+          "parse_p50_ms": 28.893
+        },
+        {
+          "bytecodeBytes": 41,
+          "bytes": 51200,
+          "compile_only_o2_p50_ms": 0.322847,
+          "desc": "50 KiB generics & types",
+          "lex_p50_ms": 2.11331,
+          "luauception": {
+            "minMs": 160.832,
+            "p50Ms": 162.978,
+            "status": "ok"
+          },
+          "name": "types-50KiB",
+          "ouro": {
+            "minMs": 7.24376,
+            "p50Ms": 8.06597,
+            "status": "ok"
+          },
+          "parse_p50_ms": 7.19953
+        }
+      ],
+      "deserialize": [
+        {
+          "bytecodeBytes": 10628,
+          "deserialize": {
+            "minMs": 0.078929,
+            "p50Ms": 0.080411,
+            "status": "ok"
+          },
+          "loadBytecode": {
+            "minMs": 0.136406,
+            "p50Ms": 0.140251,
+            "status": "ok"
+          },
+          "name": "runtime-10KiB"
+        },
+        {
+          "bytecodeBytes": 54019,
+          "deserialize": {
+            "minMs": 0.439783,
+            "p50Ms": 0.50988,
+            "status": "ok"
+          },
+          "loadBytecode": {
+            "minMs": 0.660257,
+            "p50Ms": 0.687107,
+            "status": "ok"
+          },
+          "name": "runtime-50KiB"
+        },
+        {
+          "bytecodeBytes": 271252,
+          "deserialize": {
+            "minMs": 1.99131,
+            "p50Ms": 2.04519,
+            "status": "ok"
+          },
+          "loadBytecode": {
+            "minMs": 3.51789,
+            "p50Ms": 3.53667,
+            "status": "ok"
+          },
+          "name": "runtime-250KiB"
+        }
+      ],
+      "sandbox_cold": {
+        "ouro_run_bytecode": {
+          "minMs": 0.023074,
+          "p50Ms": 0.024578,
+          "status": "ok"
+        },
+        "ouro_run_source": {
+          "minMs": 0.11256,
+          "p50Ms": 0.129626,
+          "status": "ok"
+        },
+        "ouro_sandbox_fork": {
+          "minMs": 0.002453,
+          "p50Ms": 0.002824,
+          "status": "ok"
+        },
+        "ouro_sandbox_fork_run": {
+          "minMs": 0.023446,
+          "p50Ms": 0.024868,
+          "status": "ok"
+        },
+        "ouro_sandbox_new": {
+          "minMs": 0.002474,
+          "p50Ms": 0.002734,
+          "status": "ok"
+        }
+      },
+      "vm": [
+        {
+          "desc": "mixed loop/fib/meta/co",
+          "finu": {
+            "minMs": 4.84309,
+            "p50Ms": 4.89836,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 13.1249,
+            "p50Ms": 14.3476,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 12.1655,
+            "p50Ms": 12.7765,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.374175,
+            "p50Ms": 0.37799,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 148.913,
+            "p50Ms": 150.244,
+            "status": "ok"
+          },
+          "name": "vm-suite",
+          "ouro": {
+            "minMs": 4.46312,
+            "p50Ms": 4.52581,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 5.03943,
+            "p50Ms": 5.09332,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "100k arithmetic loop",
+          "finu": {
+            "minMs": 6.17892,
+            "p50Ms": 6.18557,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 15.1492,
+            "p50Ms": 15.2024,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 15.0967,
+            "p50Ms": 15.1144,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.754889,
+            "p50Ms": 0.761108,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 304.834,
+            "p50Ms": 305.303,
+            "status": "ok"
+          },
+          "name": "arith-100k",
+          "ouro": {
+            "minMs": 0.507626,
+            "p50Ms": 0.507856,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.507736,
+            "p50Ms": 0.513034,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "recursive fib(24)",
+          "finu": {
+            "minMs": 43.7591,
+            "p50Ms": 44.6824,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 197.75,
+            "p50Ms": 200.461,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 158.702,
+            "p50Ms": 168.686,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 1.61563,
+            "p50Ms": 1.62067,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 697.987,
+            "p50Ms": 700.57,
+            "status": "ok"
+          },
+          "name": "fib-24",
+          "ouro": {
+            "minMs": 30.5147,
+            "p50Ms": 30.5789,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 34.1883,
+            "p50Ms": 34.2558,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k upvalue closures",
+          "finu": {
+            "minMs": 6.97073,
+            "p50Ms": 7.46336,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 10.0756,
+            "p50Ms": 12.1496,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 9.70029,
+            "p50Ms": 10.9578,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.631312,
+            "p50Ms": 0.884274,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 196.12,
+            "p50Ms": 197.027,
+            "status": "ok"
+          },
+          "name": "closures-20k",
+          "ouro": {
+            "minMs": 0.478963,
+            "p50Ms": 0.480145,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.4774,
+            "p50Ms": 0.483139,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "5k metatable & method ops",
+          "finu": {
+            "minMs": 5.28154,
+            "p50Ms": 6.18543,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 16.2968,
+            "p50Ms": 17.9257,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 15.3903,
+            "p50Ms": 16.668,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.471501,
+            "p50Ms": 0.49718,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 178.182,
+            "p50Ms": 180.271,
+            "status": "ok"
+          },
+          "name": "tables-meta-5k",
+          "ouro": {
+            "minMs": 5.8502,
+            "p50Ms": 5.89223,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 7.16528,
+            "p50Ms": 7.31228,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k math builtins & imports",
+          "finu": {
+            "minMs": 3.30891,
+            "p50Ms": 3.31565,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 19.009,
+            "p50Ms": 20.3263,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 17.3835,
+            "p50Ms": 18.6826,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.553065,
+            "p50Ms": 0.557681,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 149.541,
+            "p50Ms": 149.987,
+            "status": "ok"
+          },
+          "name": "imports-20k",
+          "ouro": {
+            "minMs": 1.49403,
+            "p50Ms": 1.49917,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.50471,
+            "p50Ms": 1.51261,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k global reads & writes",
+          "finu": {
+            "minMs": 1.19609,
+            "p50Ms": 1.19749,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 2.26395,
+            "p50Ms": 2.26868,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 2.22694,
+            "p50Ms": 2.23675,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.158969,
+            "p50Ms": 0.158999,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 57.3095,
+            "p50Ms": 57.7024,
+            "status": "ok"
+          },
+          "name": "globals-20k",
+          "ouro": {
+            "minMs": 0.053711,
+            "p50Ms": 0.053761,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.053811,
+            "p50Ms": 0.053871,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "2k protected calls (25% throw)",
+          "finu": {
+            "minMs": 1.91285,
+            "p50Ms": 1.95573,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 3.87065,
+            "p50Ms": 3.99015,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 2.78635,
+            "p50Ms": 2.83313,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.647066,
+            "p50Ms": 0.652715,
+            "status": "ok"
+          },
+          "luauception": {
+            "error": "/home/runner/work/_temp/bench-deps/luauception/Full.luau:174773: /home/runner/work/_temp/bench-deps/luauception/Full.luau:174773: /home/runner/work/_temp/bench-deps/luauception/Full.luau:174846: Infinity",
+            "status": "error"
+          },
+          "name": "pcall-2k",
+          "ouro": {
+            "minMs": 1.40913,
+            "p50Ms": 1.41708,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.49854,
+            "p50Ms": 1.50381,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k ipairs table scans",
+          "finu": {
+            "minMs": 1.3821,
+            "p50Ms": 1.39387,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 3.16122,
+            "p50Ms": 3.21534,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 3.37812,
+            "p50Ms": 3.43089,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.078658,
+            "p50Ms": 0.078819,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 46.1018,
+            "p50Ms": 46.3161,
+            "status": "ok"
+          },
+          "name": "forin-gen-20k",
+          "ouro": {
+            "minMs": 0.156386,
+            "p50Ms": 0.157527,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.183497,
+            "p50Ms": 0.184378,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "quicksort 2,000 numbers",
+          "finu": {
+            "minMs": 3.36123,
+            "p50Ms": 3.38962,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 7.79813,
+            "p50Ms": 7.98643,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 7.5094,
+            "p50Ms": 8.44706,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.422066,
+            "p50Ms": 0.426534,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 161.119,
+            "p50Ms": 161.758,
+            "status": "ok"
+          },
+          "name": "quicksort-2k",
+          "ouro": {
+            "minMs": 2.82621,
+            "p50Ms": 2.84153,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 3.38799,
+            "p50Ms": 3.40787,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "10k concat & string calls",
+          "finu": {
+            "minMs": 3.2781,
+            "p50Ms": 3.28157,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 11.1782,
+            "p50Ms": 11.3859,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 10.5622,
+            "p50Ms": 10.7543,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 1.01104,
+            "p50Ms": 1.01294,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 257.606,
+            "p50Ms": 259.48,
+            "status": "ok"
+          },
+          "name": "string-ops-10k",
+          "ouro": {
+            "minMs": 1.21433,
+            "p50Ms": 1.21859,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.22553,
+            "p50Ms": 1.22834,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "10k vararg select loops",
+          "finu": {
+            "minMs": 8.04974,
+            "p50Ms": 8.72759,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 30.6208,
+            "p50Ms": 32.5646,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 28.4737,
+            "p50Ms": 32.1482,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.463178,
+            "p50Ms": 0.468587,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 212.504,
+            "p50Ms": 214.66,
+            "status": "ok"
+          },
+          "name": "varargs-10k",
+          "ouro": {
+            "minMs": 4.65918,
+            "p50Ms": 4.6807,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 5.77728,
+            "p50Ms": 5.79038,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k dictionary field ops",
+          "finu": {
+            "minMs": 6.67481,
+            "p50Ms": 6.69124,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 13.3352,
+            "p50Ms": 13.3767,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 13.1292,
+            "p50Ms": 13.1637,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 1.35288,
+            "p50Ms": 1.36329,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 335.429,
+            "p50Ms": 336.734,
+            "status": "ok"
+          },
+          "name": "table-dict-20k",
+          "ouro": {
+            "minMs": 1.03541,
+            "p50Ms": 1.03605,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.03817,
+            "p50Ms": 1.04833,
+            "status": "ok"
+          }
+        }
+      ],
+      "cold_require": {
+        "ouro_root_ms": 1.294,
+        "ouro_vm_ms": 39.046,
+        "ouro_parser_ms": 39.857,
+        "ouro_compiler_ms": 62.415,
+        "ouro_total_ms": 142.601,
+        "finu_ms": 18.976,
+        "fiu_ms": 9.352,
+        "luauception_full_ms": 637.927,
+        "luauception_compiler_ms": 460.259,
+        "luauception_vm_ms": 445.972
+      }
+    },
+    "interp": {
+      "cold_load_run": {
+        "desc": "fresh env + 1k loop",
+        "finu": {
+          "minMs": 0.062434,
+          "p50Ms": 0.063326,
+          "status": "ok"
+        },
+        "fiu_default": {
+          "minMs": 0.268215,
+          "p50Ms": 0.269677,
+          "status": "ok"
+        },
+        "fiu_fast": {
+          "minMs": 0.268334,
+          "p50Ms": 0.270598,
+          "status": "ok"
+        },
+        "luauception": {
+          "minMs": 3.28,
+          "p50Ms": 3.29972,
+          "status": "ok"
+        },
+        "name": "cold-load-run",
+        "ouro": {
+          "minMs": 0.041262,
+          "p50Ms": 0.043366,
+          "status": "ok"
+        }
+      },
+      "competitors": {
+        "finu": true,
+        "fiu": true,
+        "luauception": true
+      },
+      "compile": [
+        {
+          "bytecodeBytes": 86,
+          "bytes": 56,
+          "compile_only_o2_p50_ms": 0.043325,
+          "desc": "small loop chunk",
+          "lex_p50_ms": 0.005578,
+          "luauception": {
+            "minMs": 0.537641,
+            "p50Ms": 0.548578,
+            "status": "ok"
+          },
+          "name": "tiny-120B",
+          "ouro": {
+            "minMs": 0.067412,
+            "p50Ms": 0.071598,
+            "status": "ok"
+          },
+          "parse_p50_ms": 0.015514
+        },
+        {
+          "bytecodeBytes": 10628,
+          "bytes": 10240,
+          "compile_only_o2_p50_ms": 3.94434,
+          "desc": "10 KiB runtime code",
+          "lex_p50_ms": 0.600957,
+          "luauception": {
+            "minMs": 61.8083,
+            "p50Ms": 62.7305,
+            "status": "ok"
+          },
+          "name": "runtime-10KiB",
+          "ouro": {
+            "minMs": 5.74195,
+            "p50Ms": 5.77585,
+            "status": "ok"
+          },
+          "parse_p50_ms": 1.81683
+        },
+        {
+          "bytecodeBytes": 54019,
+          "bytes": 51200,
+          "compile_only_o2_p50_ms": 19.3086,
+          "desc": "50 KiB runtime code",
+          "lex_p50_ms": 3.13996,
+          "luauception": {
+            "minMs": 316.426,
+            "p50Ms": 318.852,
+            "status": "ok"
+          },
+          "name": "runtime-50KiB",
+          "ouro": {
+            "minMs": 27.8001,
+            "p50Ms": 28.6029,
+            "status": "ok"
+          },
+          "parse_p50_ms": 8.9188
+        },
+        {
+          "bytecodeBytes": 271252,
+          "bytes": 256000,
+          "compile_only_o2_p50_ms": 113.526,
+          "desc": "250 KiB runtime code",
+          "lex_p50_ms": 15.5828,
+          "luauception": {
+            "minMs": 1628.55,
+            "p50Ms": 1630.8,
+            "status": "ok"
+          },
+          "name": "runtime-250KiB",
+          "ouro": {
+            "minMs": 165.764,
+            "p50Ms": 168.163,
+            "status": "ok"
+          },
+          "parse_p50_ms": 44.0051
+        },
+        {
+          "bytecodeBytes": 41,
+          "bytes": 51200,
+          "compile_only_o2_p50_ms": 0.547455,
+          "desc": "50 KiB generics & types",
+          "lex_p50_ms": 3.6541,
+          "luauception": {
+            "minMs": 159.152,
+            "p50Ms": 160.72,
+            "status": "ok"
+          },
+          "name": "types-50KiB",
+          "ouro": {
+            "minMs": 9.71659,
+            "p50Ms": 9.83381,
+            "status": "ok"
+          },
+          "parse_p50_ms": 9.26963
+        }
+      ],
+      "deserialize": [
+        {
+          "bytecodeBytes": 10628,
+          "deserialize": {
+            "minMs": 0.113792,
+            "p50Ms": 0.116295,
+            "status": "ok"
+          },
+          "loadBytecode": {
+            "minMs": 0.331089,
+            "p50Ms": 0.337028,
+            "status": "ok"
+          },
+          "name": "runtime-10KiB"
+        },
+        {
+          "bytecodeBytes": 54019,
+          "deserialize": {
+            "minMs": 0.60308,
+            "p50Ms": 0.672774,
+            "status": "ok"
+          },
+          "loadBytecode": {
+            "minMs": 1.68554,
+            "p50Ms": 1.71029,
+            "status": "ok"
+          },
+          "name": "runtime-50KiB"
+        },
+        {
+          "bytecodeBytes": 271252,
+          "deserialize": {
+            "minMs": 3.04615,
+            "p50Ms": 3.6192,
+            "status": "ok"
+          },
+          "loadBytecode": {
+            "minMs": 8.72379,
+            "p50Ms": 9.36661,
+            "status": "ok"
+          },
+          "name": "runtime-250KiB"
+        }
+      ],
+      "sandbox_cold": {
+        "ouro_run_bytecode": {
+          "minMs": 0.049325,
+          "p50Ms": 0.051228,
+          "status": "ok"
+        },
+        "ouro_run_source": {
+          "minMs": 0.160432,
+          "p50Ms": 0.167353,
+          "status": "ok"
+        },
+        "ouro_sandbox_fork": {
+          "minMs": 0.002524,
+          "p50Ms": 0.002644,
+          "status": "ok"
+        },
+        "ouro_sandbox_fork_run": {
+          "minMs": 0.049234,
+          "p50Ms": 0.050457,
+          "status": "ok"
+        },
+        "ouro_sandbox_new": {
+          "minMs": 0.002313,
+          "p50Ms": 0.002744,
+          "status": "ok"
+        }
+      },
+      "vm": [
+        {
+          "desc": "mixed loop/fib/meta/co",
+          "finu": {
+            "minMs": 7.15208,
+            "p50Ms": 7.22568,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 28.0785,
+            "p50Ms": 30.0121,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 26.9405,
+            "p50Ms": 27.9574,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.376588,
+            "p50Ms": 0.386884,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 151.669,
+            "p50Ms": 153.097,
+            "status": "ok"
+          },
+          "name": "vm-suite",
+          "ouro": {
+            "minMs": 6.80368,
+            "p50Ms": 6.88084,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 7.5416,
+            "p50Ms": 7.60718,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "100k arithmetic loop",
+          "finu": {
+            "minMs": 11.98,
+            "p50Ms": 12.0025,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 60.8551,
+            "p50Ms": 61.3253,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 61.1221,
+            "p50Ms": 61.6743,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.755031,
+            "p50Ms": 0.760339,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 307.424,
+            "p50Ms": 308.681,
+            "status": "ok"
+          },
+          "name": "arith-100k",
+          "ouro": {
+            "minMs": 1.39574,
+            "p50Ms": 1.40433,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.39896,
+            "p50Ms": 1.48692,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "recursive fib(24)",
+          "finu": {
+            "minMs": 58.784,
+            "p50Ms": 61.0289,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 242.818,
+            "p50Ms": 245.555,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 201.634,
+            "p50Ms": 207.823,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 1.6124,
+            "p50Ms": 1.61987,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 695.544,
+            "p50Ms": 702.427,
+            "status": "ok"
+          },
+          "name": "fib-24",
+          "ouro": {
+            "minMs": 51.2145,
+            "p50Ms": 51.3134,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 56.0031,
+            "p50Ms": 56.1307,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k upvalue closures",
+          "finu": {
+            "minMs": 8.69293,
+            "p50Ms": 10.2696,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 22.8873,
+            "p50Ms": 23.7531,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 22.5918,
+            "p50Ms": 22.9794,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.667338,
+            "p50Ms": 0.813468,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 199.949,
+            "p50Ms": 202.243,
+            "status": "ok"
+          },
+          "name": "closures-20k",
+          "ouro": {
+            "minMs": 0.522018,
+            "p50Ms": 0.529068,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.522449,
+            "p50Ms": 0.52328,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "5k metatable & method ops",
+          "finu": {
+            "minMs": 6.1011,
+            "p50Ms": 6.18786,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 24.854,
+            "p50Ms": 25.9478,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 24.2536,
+            "p50Ms": 25.4527,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.447876,
+            "p50Ms": 1.25046,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 182.578,
+            "p50Ms": 190.444,
+            "status": "ok"
+          },
+          "name": "tables-meta-5k",
+          "ouro": {
+            "minMs": 7.49727,
+            "p50Ms": 7.58303,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 9.29796,
+            "p50Ms": 9.38186,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k math builtins & imports",
+          "finu": {
+            "minMs": 5.10342,
+            "p50Ms": 5.12416,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 48.5075,
+            "p50Ms": 50.2872,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 47.601,
+            "p50Ms": 48.5255,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.560375,
+            "p50Ms": 0.565974,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 151.274,
+            "p50Ms": 151.595,
+            "status": "ok"
+          },
+          "name": "imports-20k",
+          "ouro": {
+            "minMs": 1.61637,
+            "p50Ms": 1.62292,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.6007,
+            "p50Ms": 1.61853,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k global reads & writes",
+          "finu": {
+            "minMs": 1.93356,
+            "p50Ms": 1.94352,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 7.0216,
+            "p50Ms": 7.03995,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 7.07189,
+            "p50Ms": 7.09015,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.159832,
+            "p50Ms": 0.160081,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 58.2839,
+            "p50Ms": 58.5792,
+            "status": "ok"
+          },
+          "name": "globals-20k",
+          "ouro": {
+            "minMs": 0.054612,
+            "p50Ms": 0.059279,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.054602,
+            "p50Ms": 0.054703,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "2k protected calls (25% throw)",
+          "finu": {
+            "minMs": 2.14201,
+            "p50Ms": 2.1841,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 5.59719,
+            "p50Ms": 5.66418,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 4.52332,
+            "p50Ms": 7.08967,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.679275,
+            "p50Ms": 0.687677,
+            "status": "ok"
+          },
+          "luauception": {
+            "error": "/home/runner/work/_temp/bench-deps/luauception/Full.luau:174773: /home/runner/work/_temp/bench-deps/luauception/Full.luau:174773: /home/runner/work/_temp/bench-deps/luauception/Full.luau:174846: Infinity",
+            "status": "error"
+          },
+          "name": "pcall-2k",
+          "ouro": {
+            "minMs": 1.78694,
+            "p50Ms": 1.7911,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.85171,
+            "p50Ms": 1.86953,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k ipairs table scans",
+          "finu": {
+            "minMs": 2.0467,
+            "p50Ms": 2.04869,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 9.2027,
+            "p50Ms": 9.23531,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 9.20765,
+            "p50Ms": 9.34704,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.077266,
+            "p50Ms": 0.077366,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 47.0364,
+            "p50Ms": 47.2184,
+            "status": "ok"
+          },
+          "name": "forin-gen-20k",
+          "ouro": {
+            "minMs": 0.330699,
+            "p50Ms": 0.334285,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 0.383648,
+            "p50Ms": 0.386293,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "quicksort 2,000 numbers",
+          "finu": {
+            "minMs": 5.24858,
+            "p50Ms": 5.26356,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 20.6079,
+            "p50Ms": 20.9701,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 20.4731,
+            "p50Ms": 21.0428,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.418412,
+            "p50Ms": 0.423338,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 162.725,
+            "p50Ms": 162.932,
+            "status": "ok"
+          },
+          "name": "quicksort-2k",
+          "ouro": {
+            "minMs": 5.00114,
+            "p50Ms": 5.04166,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 6.33695,
+            "p50Ms": 6.38085,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "10k concat & string calls",
+          "finu": {
+            "minMs": 4.61734,
+            "p50Ms": 4.64836,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 26.7275,
+            "p50Ms": 27.1268,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 26.6101,
+            "p50Ms": 26.8778,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 1.00383,
+            "p50Ms": 1.00612,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 266.518,
+            "p50Ms": 268.607,
+            "status": "ok"
+          },
+          "name": "string-ops-10k",
+          "ouro": {
+            "minMs": 1.30017,
+            "p50Ms": 1.3117,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.29542,
+            "p50Ms": 1.30193,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "10k vararg select loops",
+          "finu": {
+            "minMs": 11.0028,
+            "p50Ms": 11.7093,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 66.2998,
+            "p50Ms": 69.2703,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 64.1173,
+            "p50Ms": 68.4053,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 0.46397,
+            "p50Ms": 0.464531,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 217.792,
+            "p50Ms": 219.516,
+            "status": "ok"
+          },
+          "name": "varargs-10k",
+          "ouro": {
+            "minMs": 7.29226,
+            "p50Ms": 7.30769,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 8.84222,
+            "p50Ms": 8.8693,
+            "status": "ok"
+          }
+        },
+        {
+          "desc": "20k dictionary field ops",
+          "finu": {
+            "minMs": 10.746,
+            "p50Ms": 10.7654,
+            "status": "ok"
+          },
+          "fiu_default": {
+            "minMs": 42.2717,
+            "p50Ms": 42.6078,
+            "status": "ok"
+          },
+          "fiu_fast": {
+            "minMs": 42.3387,
+            "p50Ms": 42.5746,
+            "status": "ok"
+          },
+          "host": {
+            "minMs": 1.36016,
+            "p50Ms": 1.36368,
+            "status": "ok"
+          },
+          "luauception": {
+            "minMs": 334.869,
+            "p50Ms": 336.948,
+            "status": "ok"
+          },
+          "name": "table-dict-20k",
+          "ouro": {
+            "minMs": 1.63641,
+            "p50Ms": 1.64659,
+            "status": "ok"
+          },
+          "ouro_guarded": {
+            "minMs": 1.63855,
+            "p50Ms": 1.64902,
+            "status": "ok"
+          }
+        }
+      ],
+      "cold_require": {
+        "ouro_root_ms": 0.862,
+        "ouro_vm_ms": 18.322,
+        "ouro_parser_ms": 10.621,
+        "ouro_compiler_ms": 17.418,
+        "ouro_total_ms": 47.241,
+        "finu_ms": 5.63,
+        "fiu_ms": 2.128,
+        "luauception_full_ms": 302.418,
+        "luauception_compiler_ms": 166.744,
+        "luauception_vm_ms": 150.143
+      }
+    }
+  }
+}
