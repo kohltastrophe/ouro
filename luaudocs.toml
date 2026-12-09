@@ -39,7 +39,7 @@ exclude = [
 [site]
 accent = { light = "#0077d4", dark = "#33b5ff" }
 heroGradient = { light = ["#0077d4", "#5071ea"], dark = ["#00a2ff", "#5071ea"] }
-ogImage = "/logo.png"
+ogImage = "/og.png"
 socialLinks = [{ icon = "discord", link = "https://discord.gg/kohl" }]
 
 [docs]
