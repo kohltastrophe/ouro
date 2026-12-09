@@ -109,7 +109,9 @@ def fetch_pinned_deps(cache_dir: Path = DEFAULT_DEPS_CACHE) -> tuple[Path, Path,
     return finu_dest, fiu_dest, lc_dir
 
 
-def _run_luau(script: Path, flags: list[str], extra_args: list[str] | None = None, cwd: Path | None = None) -> str:
+def _run_luau(script: Path, flags: list[str], extra_args: list[str] | None = None, cwd: Path = ROOT) -> str:
+    # Run from ROOT so tool shims (e.g. Rokit) find rokit.toml; Luau resolves
+    # `.luaurc` aliases from the script's directory (`stage`), not `cwd`.
     cmd = ["luau", *flags, str(script)]
     if extra_args:
         cmd.extend(["-a", *extra_args])
@@ -129,7 +131,7 @@ def _probe_cold_require(stage_dir: Path, flags: list[str], expr: str, samples: i
     )
     vals: list[float] = []
     for _ in range(samples):
-        out = _run_luau(probe, flags, cwd=stage_dir).strip().splitlines()[-1]
+        out = _run_luau(probe, flags).strip().splitlines()[-1]
         vals.append(float(out))
     vals.sort()
     return vals[len(vals) // 2]
@@ -157,7 +159,7 @@ print(string.format("%.6f %.6f %.6f %.6f", rootMs, vmMs, parseMs, compMs))
     parse_samples: list[float] = []
     comp_samples: list[float] = []
     for _ in range(3):
-        parts = [float(x) for x in _run_luau(inc_script, flags, cwd=stage_dir).strip().splitlines()[-1].split()]
+        parts = [float(x) for x in _run_luau(inc_script, flags).strip().splitlines()[-1].split()]
         root_samples.append(parts[0])
         vm_samples.append(parts[1])
         parse_samples.append(parts[2])
@@ -332,7 +334,7 @@ def verify_suite(fiu_path: Path | None, lc_dir: Path | None, finu_path: Path | N
             ("interp", ["-O2"]),
         ):
             print(f"[verify] checking {mode_key} ({' '.join(flags)})...")
-            raw = _run_luau(staged_run, flags, ["--verify", "--json"], cwd=stage)
+            raw = _run_luau(staged_run, flags, ["--verify", "--json"])
             payload = json.loads(raw.strip().splitlines()[-1])
             if payload.get("status") != "ok":
                 raise RuntimeError(f"verification failed for {mode_key}: {payload}")
@@ -364,7 +366,7 @@ def run_suite(
                 has_lc=lc_resolved is not None,
                 has_finu=finu_file is not None,
             )
-            raw = _run_luau(staged_run, flags, ["--json"], cwd=stage)
+            raw = _run_luau(staged_run, flags, ["--json"])
             suite_data = json.loads(raw.strip().splitlines()[-1])
             _check_competitors(suite_data, fiu_file is not None, lc_resolved is not None, finu_file is not None)
             suite_data["cold_require"] = cold

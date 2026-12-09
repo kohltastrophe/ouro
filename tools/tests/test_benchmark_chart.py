@@ -250,6 +250,20 @@ class BenchmarkChartTests(unittest.TestCase):
             for _, dest in downloads:
                 self.assertTrue(dest.is_file())
 
+    def test_run_luau_defaults_cwd_to_repo_root(self) -> None:
+        from unittest import mock
+
+        seen_cwds: list[pathlib.Path | None] = []
+
+        def fake_run(cmd, *, cwd=None, **_kwargs):
+            seen_cwds.append(cwd)
+            return mock.Mock(returncode=0, stdout='{"status":"ok","checked":{"vm":13}}\n', stderr="")
+
+        with mock.patch.object(bench.subprocess, "run", side_effect=fake_run):
+            bench.verify_suite(None, None)
+
+        self.assertEqual(seen_cwds, [bench.ROOT, bench.ROOT])
+
 
 if __name__ == "__main__":
     unittest.main()
