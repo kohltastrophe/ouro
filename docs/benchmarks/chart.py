@@ -144,7 +144,7 @@ def participant_colors(keys: Sequence[str]) -> dict[str, str]:
 
 
 def build_participants(meta: dict[str, Any]) -> dict[str, ParticipantMeta]:
-    ouro_ver = str(meta.get("ouro_version") or "0.1.1")
+    ouro_ver = str(meta.get("ouro_version") or "0.2.0")
     finu_ref = str(meta.get("finu_ref") or "7ff8432")
     fiu_label = str(meta.get("fiu_label") or "fast")
     lc_ver = str(meta.get("luauception_version") or "0.654")

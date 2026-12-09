@@ -62,7 +62,7 @@ def _ouro_version() -> str:
         pkg = data.get("package")
         if isinstance(pkg, dict) and isinstance(pkg.get("version"), str):
             return pkg["version"]
-    return "0.1.2"
+    return "0.2.0"
 
 
 def _download_file(url: str, dest: Path) -> None:

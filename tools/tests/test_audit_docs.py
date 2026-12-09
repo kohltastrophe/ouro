@@ -99,6 +99,115 @@ class AuditDocsTest(unittest.TestCase):
             self.assertEqual(len(hits), 1)
             self.assertIn("broken doc link anchor `/guide/intro#missing-anchor`", hits[0])
 
+    def test_detects_missing_blank_line_after_module_doc_and_compile_result_method_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "luaudocs.toml").write_text('[source]\nentries = ["src"]\nexclude = []\n', encoding="utf-8")
+            (root / ".luaudocs" / "guide" / "pipeline").mkdir(parents=True)
+            (root / ".luaudocs" / "guide" / "pipeline" / "compiling.md").write_text(
+                "# Compiling\n\n## Result\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "Types.luau").write_text(
+                "\n".join(
+                    [
+                        "--!strict",
+                        "--[[",
+                        "Public types.",
+                        "",
+                        "[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#result)",
+                        "]]",
+                        "local x = 1",
+                        "--[[",
+                        "Compile result.",
+                        "",
+                        "[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#result)",
+                        "]]",
+                        "export type CompileResult = {",
+                        "\t--[[",
+                        "\tMissing doc link on CompileResult method.",
+                        "\t]]",
+                        "\ttoProtoModule: (self: CompileResult) -> any,",
+                        "}",
+                        "return { x = x }",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            hits = self.mod.run_audit(root, require_dist=False)
+            joined = "\n".join(hits)
+            self.assertIn("add a blank line after module doc block `]]` so luaudocs attaches it to the module", joined)
+            self.assertIn("method `CompileResult.toProtoModule` missing `[Open Documentation]` link", joined)
+
+    def test_detects_unexposed_public_api_property_and_missing_ouro_md_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "luaudocs.toml").write_text('[source]\nentries = ["src"]\nexclude = []\n', encoding="utf-8")
+            (root / ".luaudocs" / "guide" / "introduction").mkdir(parents=True)
+            (root / ".luaudocs" / "guide" / "introduction" / "index.md").write_text(
+                "# Intro\n\n## Overview\n",
+                encoding="utf-8",
+            )
+            (root / ".luaudocs" / "api").mkdir(parents=True)
+            (root / ".luaudocs" / "api" / "Ouro.md").write_text(
+                "# Ouro\n\n### `Exposed`\n\n### `SubMod`\n",
+                encoding="utf-8",
+            )
+            dist_intro = root / ".luaudocs" / ".vitepress" / "dist" / "guide" / "introduction"
+            dist_intro.mkdir(parents=True)
+            (dist_intro / "index.html").write_text('<h1 id="intro">Intro</h1><h2 id="overview">Overview</h2>', encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "init.luau").write_text(
+                "\n".join(
+                    [
+                        "--!strict",
+                        "--[[",
+                        "Root package.",
+                        "",
+                        "[Open Documentation](https://ouro.kohl.gg/guide/introduction/#overview)",
+                        "]]",
+                        "",
+                        "--- @ignore",
+                        "type PublicApi = {",
+                        "\tExposed: number,",
+                        "\tSubMod: typeof(require('./SubMod')),",
+                        "\tHiddenProp: string,",
+                        "\tMissingFromMd: boolean,",
+                        "}",
+                        "local package = {}",
+                        "--[[",
+                        "Exposed field.",
+                        "",
+                        "[Open Documentation](https://ouro.kohl.gg/guide/introduction/#overview)",
+                        "]]",
+                        "package.Exposed = 1",
+                        "--[[",
+                        "Present on package but missing from Ouro.md.",
+                        "",
+                        "[Open Documentation](https://ouro.kohl.gg/guide/introduction/#overview)",
+                        "]]",
+                        "package.MissingFromMd = true",
+                        "return package",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            hits = self.mod.run_audit(root, require_dist=True)
+            joined = "\n".join(hits)
+            self.assertIn(
+                "PublicApi property `HiddenProp` must be assigned on `package.HiddenProp` or typed `typeof(require(...))`",
+                joined,
+            )
+            self.assertIn("PublicApi property `HiddenProp` missing from `.luaudocs/api/Ouro.md`", joined)
+            self.assertIn("PublicApi property `MissingFromMd` missing from `.luaudocs/api/Ouro.md`", joined)
+            self.assertNotIn("`Exposed`", joined)
+            self.assertNotIn("`SubMod`", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

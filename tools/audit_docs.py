@@ -25,8 +25,12 @@ PACKAGE_FIELD_DECL = re.compile(r"^package\.([A-Za-z_]\w*)\s*=")
 LOCAL_MOD_TABLE_OPEN = re.compile(r"^local\s+(Bytecode|Profiles)\s*=\s*\{")
 TABLE_KEY_ENTRY = re.compile(r"^\t([A-Za-z_]\w*)\s*=")
 TYPE_METHOD_FIELD = re.compile(r"^\t([A-Za-z_]\w*)\s*:\s*\(")
-TYPE_PROP_FIELD = re.compile(r"^\t([A-Za-z_]\w*)\s*:")
-TYPE_FIELD_TYPES_WITH_URL_METHODS = frozenset({"Arena", "ParseResult", "ParserContext", "BytecodeBuilder", "Sandbox"})
+TYPE_PROP_FIELD = re.compile(r"^\t(?:(?:read|write)\s+)?([A-Za-z_]\w*)\s*:")
+TYPE_FIELD_TYPES_WITH_URL_METHODS = frozenset(
+    {"Arena", "ParseResult", "ParserContext", "BytecodeBuilder", "CompileResult", "Sandbox"}
+)
+PUBLIC_API_TYPE_OPEN = re.compile(r"^type\s+PublicApi\s*=\s*\{")
+LOCAL_MODULE_TABLE_START = re.compile(r"^local\s+[A-Za-z_]\w*\s*=\s*\{")
 
 
 def load_doc_config(repo_root: pathlib.Path) -> tuple[list[str], set[str]]:
@@ -201,6 +205,7 @@ def audit_file(
     repo_root: pathlib.Path,
     has_dist: bool,
     link_routes: dict[str, set[str]],
+    require_dist: bool = False,
 ) -> list[str]:
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
@@ -223,12 +228,26 @@ def audit_file(
         header = "\n".join(lines[idx : end + 1])
         if not OPEN_DOC_LINK_RE.search(header):
             hits.append(f"{repo_rel}:{idx + 1}: module doc block missing `[Open Documentation]({BASE_URL}/...)` link")
+        if end + 1 < len(lines):
+            after_header = lines[end + 1].strip()
+            if (
+                after_header != ""
+                and not after_header.startswith("--")
+                and not LOCAL_MODULE_TABLE_START.match(after_header)
+            ):
+                hits.append(
+                    f"{repo_rel}:{end + 1}: add a blank line after module doc block `]]` so luaudocs attaches it to the module"
+                )
 
     ignored_tables: set[str] = set()
     in_block = False
     in_export_table = False
     active_type_name: str | None = None
     brace_depth = 0
+    in_public_api = False
+    public_api_depth = 0
+    public_api_props: list[tuple[str, int, bool]] = []
+    package_fields: set[str] = set()
 
     for i, line in enumerate(lines):
         stripped = line.strip()
@@ -259,6 +278,21 @@ def audit_file(
             m_fn = TABLE_FN_DECL.match(line)
             m_prop = TABLE_PROP_DECL.match(line)
             m_pkg = PACKAGE_FIELD_DECL.match(line) if repo_rel == "src/init.luau" else None
+            if m_pkg:
+                package_fields.add(m_pkg.group(1))
+            if repo_rel == "src/init.luau":
+                if PUBLIC_API_TYPE_OPEN.match(line):
+                    in_public_api = True
+                    public_api_depth = line.count("{") - line.count("}")
+                elif in_public_api:
+                    if public_api_depth == 1:
+                        m_api_field = TYPE_PROP_FIELD.match(line)
+                        if m_api_field and not TYPE_METHOD_FIELD.match(line):
+                            is_module_req = "typeof(require(" in line and ")." not in line
+                            public_api_props.append((m_api_field.group(1), i + 1, is_module_req))
+                    public_api_depth += line.count("{") - line.count("}")
+                    if public_api_depth <= 0:
+                        in_public_api = False
 
             if m_exp or (m_fn and m_fn.group(1) not in ignored_tables) or m_prop or m_pkg:
                 has_skip, has_blk, blk_text = _preceding_doc_block(lines, i)
@@ -327,6 +361,22 @@ def audit_file(
                 if (has_dist or route.startswith("/guide") or (route.startswith("/api") and anchors)) and frag not in anchors:
                     hits.append(f"{repo_rel}:{i + 1}: broken doc link anchor `{path_part}`")
 
+    if repo_rel == "src/init.luau" and public_api_props:
+        for prop_name, line_no, is_module_req in public_api_props:
+            if not is_module_req and prop_name not in package_fields:
+                hits.append(
+                    f"{repo_rel}:{line_no}: PublicApi property `{prop_name}` must be assigned on `package.{prop_name}` or typed `typeof(require(...))` so luaudocs documents it"
+                )
+        ouro_md = repo_root / ".luaudocs" / "api" / "Ouro.md"
+        if ouro_md.is_file() and (require_dist or ouro_md.stat().st_mtime >= path.stat().st_mtime):
+            ouro_text = ouro_md.read_text(encoding="utf-8")
+            documented_props = set(re.findall(r"^### `([A-Za-z_]\w*)`", ouro_text, re.MULTILINE))
+            for prop_name, line_no, _ in public_api_props:
+                if prop_name not in documented_props:
+                    hits.append(
+                        f"{repo_rel}:{line_no}: PublicApi property `{prop_name}` missing from `.luaudocs/api/Ouro.md`"
+                    )
+
     return hits
 
 
@@ -372,7 +422,7 @@ def run_audit(repo_root: pathlib.Path, require_dist: bool = False) -> list[str]:
     has_dist, link_routes = build_link_index(repo_root, excludes, require_dist=require_dist)
     hits: list[str] = []
     for path in discover_public_files(repo_root):
-        hits.extend(audit_file(path, repo_root, has_dist, link_routes))
+        hits.extend(audit_file(path, repo_root, has_dist, link_routes, require_dist=require_dist))
     for md_path in discover_markdown_files(repo_root):
         hits.extend(audit_markdown_file(md_path, repo_root, has_dist, link_routes))
     return hits
