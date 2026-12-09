@@ -14,6 +14,7 @@ local function findLine(ls: { number }, lo: number, hi: number, offset: number):
 	end
 	return if hi > 1 then hi else 1
 end
+Diagnostics.findLine = findLine
 function Diagnostics.position(ls: { number }, offset: number): (number, number)
 	local idx = findLine(ls, 1, #ls, offset)
 	return idx - 1, offset - ls[idx]

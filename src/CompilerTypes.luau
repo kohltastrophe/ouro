@@ -357,25 +357,21 @@ local function buildTypeMap(ctx: any, knownLibs: { [number]: boolean }?)
 						resExpr[nodeId], exprTypes[nodeId] = BI_VEC, TY_VEC
 					elseif cb and knownLibs ~= nil and knownLibs[objName] == true then
 						local ty = cb(symbols[objName], symbols[idxSym])
-						if
-							type(ty) == "number"
-							and ty >= 0
-							and ty <= 255
-							and math.floor(ty) == ty
-							and ty ~= TY_ANY
-							and ty ~= T.LBC_TYPE_INTEGER_DEPRECATED
-						then
-							if
-								ty >= T.LBC_TYPE_TAGGED_USERDATA_BASE
-								and ty < T.LBC_TYPE_TAGGED_USERDATA_END
-								and bytecode
-							then
-								local udIdx = ty - T.LBC_TYPE_TAGGED_USERDATA_BASE
-								if udIdx + 1 <= #bytecode.userdataTypes then
-									bytecode:useUserdataType(udIdx)
+						if type(ty) == "number" and ty >= 0 and ty <= 255 and math.floor(ty) == ty then
+							local baseTy = bit32.band(ty, bit32.bnot(T.LBC_TYPE_OPTIONAL_BIT))
+							if baseTy ~= TY_ANY and baseTy ~= T.LBC_TYPE_INTEGER_DEPRECATED then
+								if
+									baseTy >= T.LBC_TYPE_TAGGED_USERDATA_BASE
+									and baseTy < T.LBC_TYPE_TAGGED_USERDATA_END
+									and bytecode
+								then
+									local udIdx = baseTy - T.LBC_TYPE_TAGGED_USERDATA_BASE
+									if udIdx + 1 <= #bytecode.userdataTypes then
+										bytecode:useUserdataType(udIdx)
+									end
 								end
+								resExpr[nodeId], exprTypes[nodeId] = BC_TO_BI[ty] or resExpr[nodeId], ty
 							end
-							resExpr[nodeId], exprTypes[nodeId] = BC_TO_BI[ty] or resExpr[nodeId], ty
 						end
 					end
 				end

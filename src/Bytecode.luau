@@ -56,7 +56,8 @@ local Bytecode = {
 	DumpFlags = BytecodeBuilder.DumpFlags,
 	--[[
 	Disassembles binary Luau bytecode or a `ProtoModule` into human-readable listings, returning `(listing, nil)` or `(nil, err)`.
-	Throws a caller-framed error if `input`, `dumpFlags`, `source`, or `decoder` has an invalid type, or if `decoder` is provided for a `ProtoModule` input.
+	Accepts either `(input, options?)` (`{ flags?, source?, decoder? }`) or positional `(input, dumpFlags?, source?, decoder?)`.
+	Throws a caller-framed error if any argument or option key is invalid, or if `decoder` is provided for a `ProtoModule` input.
 
 	```luau
 	local Ouro = require("./ouro")

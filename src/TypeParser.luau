@@ -321,7 +321,7 @@ end
 function parseTypePack(s: any, arg: boolean?): number
 	s.arena.hasTypeAnnotations = true
 	local oldD, a: number = enterType(s), s.start
-	local res = if isPack(s)
+	local res = if (not arg and s.kind == T_Dot3) or (s.kind == T_Name and peek(s.lexer) == T_Dot3)
 		then genericPack(s)
 		elseif s.kind == 40 and not arg then functionType(s, false, 0, true)
 		else 0

@@ -78,7 +78,9 @@ export type ModuleContext = {
 	resourceLimits: ResourceLimits?,
 	maxStringLength: number?,
 	maxTableSize: number?,
+	envInitialKeys: number,
 	maxMemoryBytes: number?,
+	hasWriteLimits: boolean,
 	memBytes: number,
 	budgetAbortErr: unknown,
 	blockStringMethods: boolean,
@@ -212,6 +214,7 @@ end
 local closureMeta: { [(...any) -> ...any]: ClosureMeta } = weakKV()
 local threadStates: { [thread]: ThreadState } = weakKV()
 local deadSnapshots: { [thread]: { SnapshotFrame } } = weakK()
+local threadParentCtx: { [thread]: ModuleContext } = weakK()
 local decodedLazyLines: { [Proto]: { lineinfo: { number }, abslineinfo: { number }, gap: number } } = weakK()
 local HOST_FUNC_NAMES: { [any]: string } = weakK()
 local roProxyData: {
@@ -319,16 +322,16 @@ local function resolveShadowedInstanceMethod(obj: any, methodName: any, cur: any
 		table.clear(instanceClassMethodChecked)
 		instanceMethodCacheCount = 0
 	end
-	instanceClassMethodChecked[clsKey], instanceMethodCacheCount = true, instanceMethodCacheCount + 1
 	local okNew, tmp = pcall(hostInst.new, clsRes)
 	if not okNew or tmp == nil then
 		okNew, tmp = pcall(hostInst.new, "Folder")
 	end
 	if okNew and tmp ~= nil then
+		instanceClassMethodChecked[clsKey], instanceMethodCacheCount = true, instanceMethodCacheCount + 1
 		local okM, fnM = pcall(function()
 			return tmp[methodName]
 		end)
-		pcall(function()
+		local _okDestroy = pcall(function()
 			tmp:Destroy()
 		end)
 		if okM and type(fnM) == "function" then
@@ -431,8 +434,32 @@ local function getCallerMeta(runningCo: thread): ClosureMeta?
 	return if cs ~= nil and ci >= 1 then cs.fMeta[ci] else nil
 end
 local function getActiveModuleContext(): ModuleContext?
-	local m = getCallerMeta(coroutine.running())
-	return if m ~= nil then m.ctx else nil
+	local co = coroutine.running()
+	local m = getCallerMeta(co)
+	return if m ~= nil then m.ctx else threadParentCtx[co]
+end
+
+local function isHostTaintType(v: any): boolean
+	local t = type(v)
+	return t == "table" or t == "function" or t == "userdata"
+end
+
+local function markEnvNeedsHostWrappers(env: { [any]: any })
+	cleanVmEnvs[env] = nil
+	local ctxs = envContexts[env]
+	if ctxs ~= nil then
+		for c in ctxs do
+			c.needsHostWrappers = true
+		end
+	end
+end
+
+local function markEnvWriteIfTracked(tbl: { [any]: any }, val: unknown, force: boolean?)
+	if envContexts[tbl] ~= nil or cleanVmEnvs[tbl] then
+		if force or isHostTaintType(val) then
+			markEnvNeedsHostWrappers(tbl)
+		end
+	end
 end
 
 local function resolveStackFrameAt(tstate: ThreadState?, deadSnap: { SnapshotFrame }?, level: number): ...any
@@ -1090,31 +1117,45 @@ if hostCoroutine ~= nil then
 	for k, v in hostCoroutine do
 		vmCoroutine[k] = v
 	end
-	local function makeSpawner(hostSpawner: (any) -> any): (any) -> any
+	local function makeSpawner(hostSpawner: (any) -> any, isWrap: boolean): (any) -> any
 		return function(fn: any): any
-			local ctx = getActiveModuleContext()
-			if ctx ~= nil and ctx.maxMemoryBytes ~= nil then
-				chargeMemory(ctx, 256)
+			local ownerCtx = getActiveModuleContext()
+			if ownerCtx ~= nil and ownerCtx.maxMemoryBytes ~= nil then
+				chargeMemory(ownerCtx, 256)
 			end
 			if type(fn) == "function" then
 				local wrapped = wrapExtractedValue(fn, getActiveRlWrappers())
-				fn = if vmWrappedFuncs[wrapped]
-					then function(...: any): ...any
+				if vmWrappedFuncs[wrapped] then
+					fn = function(...: any): ...any
+						if isWrap and ownerCtx ~= nil then
+							threadParentCtx[coroutine.running()] = ownerCtx
+						end
 						local res = table.pack(hostPcall(wrapped, ...))
 						if not res[1] then
 							hostError((stripVmChunkPrefix(res[2])), 0)
 						end
 						return table.unpack(res, 2, res.n)
 					end
-					else wrapped
+				elseif isWrap and ownerCtx ~= nil then
+					fn = function(...: any): ...any
+						threadParentCtx[coroutine.running()] = ownerCtx
+						return wrapped(...)
+					end
+				else
+					fn = wrapped
+				end
 			end
-			return hostSpawner(fn)
+			local res = hostSpawner(fn)
+			if not isWrap and ownerCtx ~= nil and type(res) == "thread" then
+				threadParentCtx[res] = ownerCtx
+			end
+			return res
 		end
 	end
 	local hResume: ((...any) -> ...any)?, hClose: ((thread) -> (boolean, any))?, hYield: ((...any) -> ...any)?, hIsY: ((thread?) -> boolean)? =
 		hCoro.resume, hCoro.close, hCoro.yield, hCoro.isyieldable
-	vmCoroutine.create = hCoro.create and makeSpawner(hCoro.create)
-	vmCoroutine.wrap = hCoro.wrap and makeSpawner(hCoro.wrap)
+	vmCoroutine.create = hCoro.create and makeSpawner(hCoro.create, false)
+	vmCoroutine.wrap = hCoro.wrap and makeSpawner(hCoro.wrap, true)
 	if hResume ~= nil then
 		vmCoroutine.resume = function(co: thread, ...: any): ...any
 			local function chk(ok: boolean, ...: any): ...any
@@ -1141,7 +1182,7 @@ if hostCoroutine ~= nil then
 			if tstate ~= nil and registeredUnwindFrames ~= nil then
 				registeredUnwindFrames(tstate, 0, co)
 			end
-			threadStates[co], deadSnapshots[co] = nil, nil
+			threadStates[co], deadSnapshots[co], threadParentCtx[co] = nil, nil, nil
 			return ok, err
 		end
 	end
@@ -1272,6 +1313,11 @@ local function vmRawset(tbl: { [any]: any }, k: any, v: any): { [any]: any }
 		end
 		if envContexts[tbl] ~= nil then
 			invalidateEnvRoot(nil, tbl, k)
+			if isHostTaintType(v) then
+				markEnvNeedsHostWrappers(tbl)
+			end
+		elseif cleanVmEnvs[tbl] and isHostTaintType(v) then
+			cleanVmEnvs[tbl] = nil
 		end
 	end
 	return hostRawset(tbl, k, v)
@@ -1476,6 +1522,11 @@ do
 	vmTable.clear = hostTableClear and vmTableClear
 	vmTable.insert = function(list: any, ...: any)
 		checkNotReadOnly(list, 3)
+		if type(list) == "table" then
+			local argc = select("#", ...)
+			local val: unknown = if argc >= 2 then select(2, ...) else (...)
+			markEnvWriteIfTracked(list, val, false)
+		end
 		hostTableInsert(list, ...)
 	end
 	vmTable.remove = function(list: any, ...: any): any
@@ -1483,8 +1534,13 @@ do
 		return wrapMaybe(hostTableRemove(list, ...), getActiveRlWrappers())
 	end
 	vmTable.move = function(a1: any, f: any, e: any, t: any, a2: any?): { unknown }
-		checkNotReadOnly(if a2 ~= nil then a2 else a1, 3)
-		return if a2 ~= nil then hostTableMove(a1, f, e, t, a2) else hostTableMove(a1, f, e, t)
+		local dst = if a2 ~= nil then a2 else a1
+		checkNotReadOnly(dst, 3)
+		local res = if a2 ~= nil then hostTableMove(a1, f, e, t, a2) else hostTableMove(a1, f, e, t)
+		if type(dst) == "table" then
+			markEnvWriteIfTracked(dst, nil, true)
+		end
+		return res
 	end
 	vmTable.sort = function(list: any, comp: any?)
 		checkNotReadOnly(list, 3)
@@ -1560,7 +1616,8 @@ do
 	end
 end
 
-wrapExtractedValue = @native function(val: any, rlWrappers: { [unknown]: unknown }?): any
+@native
+function wrapExtractedValue(val: any, rlWrappers: { [unknown]: unknown }?): any
 	if val ~= nil then
 		local t = type(val)
 		if t == "function" or t == "table" then
@@ -1768,6 +1825,7 @@ local function getRlArtifact(rl: ResourceLimits): CachedRlArtifact
 				vmTableMove = vmTable.move,
 				vmStringGsub = HOST_WRAPPERS[string.gsub],
 				getPatternMatch = getPatternMatch,
+				markEnvWriteIfTracked = markEnvWriteIfTracked,
 			})
 	end
 	local wrappers, sLib, tLib, bLib, uLib, oLib = cachedResourceLimitsMod.build(rl, rlDeps)
@@ -1801,7 +1859,9 @@ local function scanForHostWrappers(root: { [any]: any }, skipStdAtRoot: boolean)
 		{ [root] = true }, { root }, 1, 1, 64
 	local function check(cur: any, x: any, skipStd: boolean): boolean
 		local t = type(x)
-		if t ~= "function" and t ~= "table" then
+		if t == "userdata" then
+			return true
+		elseif t ~= "function" and t ~= "table" then
 			return false
 		elseif HOST_WRAPPERS[x] ~= nil then
 			return true
@@ -1908,7 +1968,10 @@ local function createEnvironment(overrides: { [any]: any }?, options: Types.Envi
 		end
 		for k in options :: { [any]: any } do
 			if not VALID_ENV_OPTION_KEYS[k] then
-				argError("unknown environment option: " .. tostring(k), 2)
+				argError(
+					"unknown environment option: " .. tostring(k) .. Suggest.hint(k, VALID_ENV_OPTION_KEYS :: any),
+					2
+				)
 			end
 		end
 	end
@@ -2365,36 +2428,38 @@ do
 			end
 		end
 	end
+	local function isValidStringArray(v: any): boolean
+		if type(v) ~= "table" then
+			return false
+		end
+		for k, item in v :: { [any]: any } do
+			if not isFiniteNonNeg(k) or k < 1 or math.floor(k) ~= k or type(item) ~= "string" then
+				return false
+			end
+		end
+		return true
+	end
 	local function checkFields(optsMap: { [any]: any }, words: string, want: string, prefix: string, errLevel: number)
 		local lvl = if errLevel > 0 then errLevel + 1 else 0
 		for name in string.gmatch(words, "%S+") do
 			local v = optsMap[name]
-			if v ~= nil then
-				local bad, desc = false, want
-				if want == "fnum" then
-					bad, desc = not isFiniteNonNeg(v), "non-negative finite number"
-				elseif want == "posint" then
-					bad, desc = not isFiniteNonNeg(v) or v < 1 or math.floor(v) ~= v, "positive finite integer"
-				elseif want == "nnint" then
-					bad, desc = not isFiniteNonNeg(v) or math.floor(v) ~= v, "non-negative integer"
-				elseif want == "strarr" then
-					desc = "array of strings"
-					if type(v) ~= "table" then
-						bad = true
-					else
-						for k, item in v :: { [any]: any } do
-							if type(k) ~= "number" or k < 1 or math.floor(k) ~= k or type(item) ~= "string" then
-								bad = true
-								break
-							end
-						end
-					end
-				else
-					bad = type(v) ~= want
-				end
-				if bad then
-					argError(prefix .. name .. ": expected " .. desc, lvl)
-				end
+			if v == nil then
+				continue
+			end
+			local bad, desc = false, want
+			if want == "fnum" then
+				bad, desc = not isFiniteNonNeg(v), "non-negative finite number"
+			elseif want == "posint" then
+				bad, desc = not isFiniteNonNeg(v) or v < 1 or math.floor(v) ~= v, "positive finite integer"
+			elseif want == "nnint" then
+				bad, desc = not isFiniteNonNeg(v) or math.floor(v) ~= v, "non-negative integer"
+			elseif want == "strarr" then
+				bad, desc = not isValidStringArray(v), "array of strings"
+			else
+				bad = type(v) ~= want
+			end
+			if bad then
+				argError(prefix .. name .. ": expected " .. desc, lvl)
 			end
 		end
 	end
@@ -2436,9 +2501,14 @@ do
 			argError("Invalid CompileOptions.encoder: expected function or { encode = function }", errLevel)
 		end
 		if flags ~= nil then
+			local knownFlags = BytecodeDefs.CompilerFlags :: { [string]: any }
 			for fk, fv in flags :: { [any]: any } do
-				if
-					type(fk) ~= "string" or (type(fv) ~= "boolean" and (not isFiniteNonNeg(fv) or fv ~= math.floor(fv)))
+				local dv = if type(fk) == "string" then knownFlags[fk] else nil
+				if dv == nil then
+					argError("Unknown compiler flag: " .. tostring(fk) .. Suggest.hint(fk, knownFlags), errLevel)
+				elseif
+					type(fv) ~= type(dv)
+					or (type(fv) == "number" and (not isFiniteNonNeg(fv) or fv ~= math.floor(fv)))
 				then
 					argError("Invalid compiler flag value for " .. tostring(fk), errLevel)
 				end
@@ -2517,6 +2587,12 @@ local function createModuleContext(
 	local hasLineHook = o.onLine ~= nil
 	local hasDebugHooks = o.onCall ~= nil or o.onReturn ~= nil or hasLineHook or o.onBreak ~= nil
 	local blockStringMethods = envBlocksStringMethods[env] == true
+	local envInitialKeys = 0
+	if rl.maxTableSize ~= nil then
+		for _ in hostNext, env do
+			envInitialKeys += 1
+		end
+	end
 	local ctx: ModuleContext = {
 		protos = protos,
 		templates = templates,
@@ -2550,7 +2626,9 @@ local function createModuleContext(
 		resourceLimits = effectiveRl,
 		maxStringLength = rl.maxStringLength,
 		maxTableSize = rl.maxTableSize,
+		envInitialKeys = envInitialKeys,
 		maxMemoryBytes = rl.maxMemoryBytes,
+		hasWriteLimits = rl.maxMemoryBytes ~= nil or rl.maxTableSize ~= nil,
 		memBytes = 0,
 		blockStringMethods = blockStringMethods,
 		resourceLimitWrappers = if effectiveRl ~= nil then getRlArtifact(effectiveRl).wrappers else nil,
@@ -2579,7 +2657,7 @@ local function buildDebugFrameInfo(meta: ClosureMeta, depth: number, pc: number)
 	}
 end
 local OP_LENGTHS, LOP_COVERAGE_CODE = BytecodeDefs.opLengths, BytecodeDefs.Opcodes.LOP_COVERAGE
-local function vmGetCoverage(fn: any): { Types.CoverageEntry }?
+local function vmGetCoverage(fn: (...any) -> ...any): { Types.CoverageEntry }?
 	local meta = if type(fn) == "function" then closureMeta[fn] else nil
 	if not meta then
 		return nil
@@ -2605,7 +2683,7 @@ local function vmGetCoverage(fn: any): { Types.CoverageEntry }?
 	end
 	return entries
 end
-local function vmGetUpvalues(fn: any): { Types.UpvalueInfo }?
+local function vmGetUpvalues(fn: (...any) -> ...any): { Types.UpvalueInfo }?
 	local meta = if type(fn) == "function" then closureMeta[fn] else nil
 	if not meta then
 		return nil
@@ -2617,7 +2695,7 @@ local function vmGetUpvalues(fn: any): { Types.UpvalueInfo }?
 	end
 	return out
 end
-local function vmSetUpvalue(fn: any, index: number, value: any): boolean
+local function vmSetUpvalue(fn: (...any) -> ...any, index: number, value: any): boolean
 	local meta = if type(fn) == "function"
 			and type(index) == "number"
 			and index == math.floor(index)
@@ -2628,7 +2706,12 @@ local function vmSetUpvalue(fn: any, index: number, value: any): boolean
 	if not uv then
 		return false
 	end
-	uv[1][uv[2]], uv[4], (meta :: ClosureMeta).ctx.dupClosureCache = value, nil, nil
+	local m = meta :: ClosureMeta
+	uv[1][uv[2]], uv[4], m.ctx.dupClosureCache = value, nil, nil
+	if isHostTaintType(value) then
+		m.ctx.needsHostWrappers = true
+		markEnvNeedsHostWrappers(m.ctx.env)
+	end
 	return true
 end
 local function registerXpcall(vmXpcallFn: (fn: any, errHandler: any, ...any) -> (boolean, ...any))
@@ -2652,7 +2735,7 @@ do
 	local idx = 0
 	for name in
 		string.gmatch(
-			"MOVE LOADN LOADK ADDK SUBK MULK MODK FORNLOOP GETTABLEKS SETTABLEKS CALL NAMECALL_CALL GETTABLEKS_CALL GETIMPORT_CALL RETURN ADD LOADN_JUMPIFCMP ADDK_FORNLOOP ADD_FORNLOOP AFFINE_K ADDK_JUMPBACK GETTABLE_JUMPIFCMP JUMPIFNOT JUMPIF JUMP JUMPBACK GETIMPORT GETTABLE GETTABLEN SUB MUL MOD JUMPIFLT JUMPIFLE JUMPIFEQ JUMPIFNOTEQ JUMPIFNOTLE JUMPIFNOTLT SETTABLE SETTABLEN GETUPVAL SETUPVAL GETGLOBAL SETGLOBAL NAMECALL FASTCALL1 FASTCALL2 FASTCALL2K FASTCALL3 FASTCALL NEWCLOSURE DUPCLOSURE CLOSEUPVALS FORGLOOP DUPTABLE NEWTABLE SETLIST FORNPREP FORGPREP FASTPCALL LOADNIL LOADB DIV POW IDIV DIVK POWK IDIVK AND OR ANDK ORK NOT MINUS LENGTH CONCAT PREPVARARGS JUMPXEQKNIL JUMPXEQKB JUMPXEQKN JUMPXEQKS FORGPREP_INEXT FORGPREP_NEXT GETVARARGS LOADKX JUMPX SUBRK DIVRK GETUDATAKS SETUDATAKS NAMECALLUDATA CMPPROTO COVERAGE BREAK CAPTURE NOP NATIVECALL NEWCLASSMEMBER NEWCLASS CONSTRUCT FINCONSTRUCT GETPRIVATEFIELD SETPRIVATEFIELD",
+			"MOVE LOADN LOADK ADDK SUBK MULK MODK FORNLOOP GETTABLEKS SETTABLEKS CALL NAMECALL_CALL GETTABLEKS_CALL GETIMPORT_CALL RETURN ADD LOADN_JUMPIFCMP ADDK_FORNLOOP ADD_FORNLOOP AFFINE_K ADDK_JUMPBACK GETTABLE_JUMPIFCMP JUMPIFNOT JUMPIF JUMP JUMPBACK GETIMPORT GETTABLE GETTABLEN SUB MUL MOD JUMPIFLT JUMPIFLE JUMPIFEQ JUMPIFNOTEQ JUMPIFNOTLE JUMPIFNOTLT SETTABLE SETTABLEN GETUPVAL SETUPVAL GETGLOBAL SETGLOBAL NAMECALL FASTCALL1 FASTCALL2 FASTCALL2K FASTCALL3 FASTCALL NEWCLOSURE DUPCLOSURE CLOSEUPVALS FORGLOOP DUPTABLE NEWTABLE SETLIST FORNPREP FORGPREP FASTPCALL LOADNIL LOADB DIV POW IDIV DIVK POWK IDIVK AND OR ANDK ORK NOT MINUS LENGTH CONCAT PREPVARARGS JUMPXEQKNIL JUMPXEQKB JUMPXEQKN JUMPXEQKS FORGPREP_INEXT FORGPREP_NEXT GETVARARGS LOADKX JUMPX SUBRK DIVRK GETUDATAKS SETUDATAKS NAMECALLUDATA CMPPROTO COVERAGE BREAK CAPTURE NOP NATIVECALL NEWCLASSMEMBER NEWCLASS CONSTRUCT FINCONSTRUCT GETPRIVATEFIELD SETPRIVATEFIELD FORNLOOP_SLOW",
 			"%S+"
 		)
 	do
@@ -2679,6 +2762,7 @@ local function unhideEnvKey(env: { [any]: any }, key: any)
 		envHiddenKeys[env][key] = nil
 	end
 end
+
 return table.freeze({
 	VOP = VOP,
 	RAW_TO_VOP = RAW_TO_VOP,
@@ -2706,6 +2790,7 @@ return table.freeze({
 	getLineForPc = getLineForPc,
 	resolveShadowedInstanceMethod = resolveShadowedInstanceMethod,
 	createEnvironment = createEnvironment,
+	createIsolatedMath = createIsolatedMath,
 	sandbox = sandbox,
 	cloneReadOnlyEnv = cloneReadOnlyEnv,
 	setFromWords = setFromWords,
@@ -2742,7 +2827,7 @@ return table.freeze({
 	vmGetUpvalues = vmGetUpvalues,
 	vmSetUpvalue = vmSetUpvalue,
 	resetModuleContext = resetModuleContext,
-	vmResetBudget = function(fn: any): boolean
+	vmResetBudget = function(fn: (...any) -> ...any): boolean
 		local meta = if type(fn) == "function" then closureMeta[fn] else nil
 		if meta then
 			resetModuleContext(meta.ctx)
@@ -2759,6 +2844,8 @@ return table.freeze({
 	DEFAULT_RESOURCE_LIMITS = DEFAULT_RESOURCE_LIMITS,
 	getActiveRlWrappers = getActiveRlWrappers,
 	chargeMemory = chargeMemory,
+	checkTableSizeForInsert = checkTableSizeForInsert,
+	markEnvNeedsHostWrappers = markEnvNeedsHostWrappers,
 	getBudgetAbortErr = getBudgetAbortErr,
 	registerVmChunkPrefix = registerVmChunkPrefix,
 	registerXpcall = registerXpcall,

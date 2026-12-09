@@ -63,7 +63,9 @@ function M.decodeError(bc: string | buffer): string?
 		local n = buffer.len(bc)
 		return if n >= 1 and buffer.readu8(bc, 0) == 0 then buffer.readstring(bc, 1, n - 1) else nil
 	end
-	guard(type(bc) == "string", "expected bytecode string or buffer")
+	if type(bc) ~= "string" then
+		CallerError.throw("expected bytecode string or buffer", 2)
+	end
 	return if #(bc :: string) >= 1 and string.byte(bc :: string, 1) == 0 then string.sub(bc :: string, 2) else nil
 end
 local function isPlain(v: any): boolean
@@ -113,7 +115,14 @@ local function checkImport(iid: number, kTypes: { number }, sizek: number, lim: 
 	end
 	return def
 end
-local function checkTblKeyVal(kTypes: { number }, kValues: { any }, kid: any, cidx: any, lim: number): number
+local function checkTblKeyVal(
+	kTypes: { number },
+	kValues: { any },
+	kid: any,
+	cidx: any,
+	lim: number,
+	withC: boolean
+): number
 	local k = checkU(kid, lim, "invalid table constant key index")
 	local kt, kv = kTypes[k + 1], kValues[k + 1]
 	if kt == C_NUM then
@@ -123,7 +132,7 @@ local function checkTblKeyVal(kTypes: { number }, kValues: { any }, kid: any, ci
 	elseif kt ~= C_STR and kt ~= C_BOOL then
 		error("invalid table constant key type", 0)
 	end
-	if cidx ~= nil then
+	if withC then
 		local ok = type(cidx) == "number" and math.floor(cidx) == cidx and cidx >= -1 and cidx <= lim
 		guard(ok, "invalid table constant value index")
 		guard(cidx < 0 or not BAD_TBL_VAL[kTypes[cidx + 1]], "invalid table constant value type")
@@ -198,7 +207,10 @@ local function applyCodeHook(code: { number }, n: number, hook: any, enc: boolea
 			local newOp = fn(op)
 			local opLen = if enc then opLengths[op] else (if isU(newOp, 255) then opLengths[newOp] else nil)
 			guard(opLen ~= nil, if enc then "invalid opcode in Proto.code" else "invalid decoded opcode")
-			guard(type(newOp) == "number" and math.floor(newOp) == newOp, "invalid encoded opcode")
+			guard(
+				type(newOp) == "number" and newOp ~= math.huge and newOp ~= -math.huge and math.floor(newOp) == newOp,
+				"invalid encoded opcode"
+			)
 			guard(not enc or j + (opLen :: number) - 1 <= n, "truncated multi-word instruction")
 			out[j], j = bit32.bor(bit32.band(insn, 0xffffff00), bit32.band(newOp, 0xff)), j + (opLen :: number)
 		end
@@ -209,9 +221,164 @@ local function applyCodeHook(code: { number }, n: number, hook: any, enc: boolea
 		end
 	else
 		hook:decode(out)
+		for j = 1, n do
+			checkU(out[j], 0xffffffff, "invalid decoded instruction")
+		end
 	end
 	return out
 end
+local function readProtoConstants(
+	buf: buffer,
+	size: number,
+	off: number,
+	strs: { string },
+	strN: number,
+	pid: number,
+	frz: boolean
+): ({ number }, { any }, number)
+	local sizek: number
+	sizek, off = rvi(buf, size, off)
+	guard(sizek <= size - off, EOF)
+	local kTypes, kValues = table.create(sizek) :: { number }, table.create(sizek) :: { any }
+	local def: { number }? = nil
+	local t0, t1, t2, t3: number
+	for j = 1, sizek do
+		local ktag = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
+		off += 1
+		kTypes[j] = ktag
+		if ktag == C_STR then
+			local id = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
+			off += 1
+			if id >= 128 then
+				id, off = rvi(buf, size, off - 1)
+			end
+			kValues[j] = if id > 0 and id <= strN then strs[id] else error("invalid string index", 0)
+		elseif ktag == C_NUM then
+			kValues[j] = if off + 8 <= size then buffer.readf64(buf, off) else error(EOF, 0)
+			off += 8
+		elseif ktag == C_IMP then
+			guard(off + 4 <= size, EOF)
+			local iid = buffer.readu32(buf, off)
+			def, kValues[j], off = checkImport(iid, kTypes, sizek, j - 1, def), iid, off + 4
+		elseif ktag == C_TBL or ktag == C_TBLC then
+			local withC = ktag == C_TBLC
+			t0, off = rvi(buf, size, off)
+			guard(t0 * (if withC then 5 else 1) <= size - off, EOF)
+			local keys = table.create(t0) :: { number }
+			local consts: { number }? = if withC then table.create(t0) :: { number } else nil
+			for m = 1, t0 do
+				t1, off = rvi(buf, size, off)
+				local cidx: number? = nil
+				if withC then
+					guard(off + 4 <= size, EOF)
+					cidx, off = buffer.readi32(buf, off), off + 4
+					local cArr = consts :: { number }
+					cArr[m] = cidx :: number
+				end
+				keys[m] = checkTblKeyVal(kTypes, kValues, t1, cidx, j - 2, withC)
+			end
+			local cs = if withC then frzIf(consts, frz) else nil
+			kValues[j] = frzIf({ keys = frzIf(keys, frz), constants = cs, length = t0 }, frz)
+		elseif ktag == C_CLOS then
+			t0, off = rvi(buf, size, off)
+			guard(t0 < pid, "invalid closure constant proto id")
+			kValues[j] = t0
+		elseif ktag == C_BOOL then
+			t0, off = r8(buf, size, off)
+			kValues[j] = t0 ~= 0
+		elseif ktag == C_VEC or ktag == C_VECD then
+			local st = if ktag == C_VECD then 8 else 4
+			guard(off + st * 4 <= size, EOF)
+			local rf: (buffer, number) -> number = if st == 8 then buffer.readf64 else buffer.readf32
+			local v = { rf(buf, off), rf(buf, off + st), rf(buf, off + st * 2), rf(buf, off + st * 3) }
+			kValues[j], off = frzIf(v, frz), off + st * 4
+		elseif ktag == C_CLS then
+			t0, off = rvi(buf, size, off)
+			def = deferStr(def, t0, sizek)
+			guard(off + 2 <= size, EOF)
+			local nPI, nPS = buffer.readu8(buf, off), buffer.readu8(buf, off + 1)
+			t1, off = rvi(buf, size, off + 2)
+			t2, off = rvi(buf, size, off)
+			guard(t1 >= nPI and t2 >= nPS, "invalid class shape private member count")
+			local c1, c2 = t1 - nPI, t2 - nPS
+			guard(c1 + c2 <= size - off, EOF)
+			local lists: { { number } } = {}
+			for li = 1, 2 do
+				local n = if li == 1 then c1 else c2
+				local dst = table.create(n) :: { number }
+				for m = 1, n do
+					t3, off = rvi(buf, size, off)
+					def, dst[m] = deferStr(def, t3, sizek), t3
+				end
+				lists[li] = frzIf(dst, frz)
+			end
+			local cls: any = { className = t0, numPrivateInstanceProps = nPI, numPrivateStaticProps = nPS }
+			cls.propertyNames, cls.methodNames = lists[1], lists[2]
+			kValues[j] = frzIf(cls, frz)
+		elseif ktag ~= C_NIL then
+			error("Unexpected constant kind: " .. tostring(ktag), 0)
+		end
+	end
+	if def then
+		for _, id in def do
+			guard(kTypes[id + 1] == C_STR, "expected string constant reference")
+		end
+	end
+	return kTypes, kValues, off
+end
+
+local function readProtoDebugInfo(
+	buf: buffer,
+	size: number,
+	off: number,
+	strs: { string },
+	strN: number,
+	sizecode: number,
+	nu: number,
+	frz: boolean
+): (string?, number?, any, { string? }?, number)
+	local lineData: string?, linegap: number?, locvars: any, upvalues: { string? }? = nil, nil, nil, nil
+	local t0, t1, t2, t3, reg: number
+	t0 = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
+	off += 1
+	if t0 ~= 0 then
+		t1 = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
+		off += 1
+		local nb = sizecode + (if sizecode > 0 then bit32.rshift(sizecode - 1, t1) + 1 else 0) * 4
+		if t1 > 31 or nb > size - off then
+			error(if t1 > 31 then "invalid lineinfo gap" else EOF, 0)
+		end
+		linegap, lineData, off = t1, buffer.readstring(buf, off, nb), off + nb
+	end
+	t0 = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
+	off += 1
+	if t0 ~= 0 then
+		t0, off = rvi(buf, size, off)
+		guard(t0 * 4 <= size - off, EOF)
+		local lvars: { any } = table.create(t0)
+		for j = 1, t0 do
+			t1, off = rvi(buf, size, off)
+			t2, off = rvi(buf, size, off)
+			t3, off = rvi(buf, size, off)
+			reg, off = r8(buf, size, off)
+			lvars[j] = frzIf({ varname = optStr(strs, strN, t1), startpc = t2, endpc = t3, reg = reg }, frz)
+		end
+		locvars = frzIf(lvars, frz)
+		t0, off = rvi(buf, size, off)
+		local okU = t0 == 0 or t0 == nu
+		guard(okU and t0 <= size - off, if okU then EOF else "invalid upvalue count")
+		if t0 > 0 or nu == 0 then
+			local uvals = table.create(t0) :: { string? }
+			for j = 1, t0 do
+				t1, off = rvi(buf, size, off)
+				uvals[j] = optStr(strs, strN, t1)
+			end
+			upvalues = frzIf(uvals, frz)
+		end
+	end
+	return lineData, linegap, locvars, upvalues, off
+end
+
 local function deserializeInternal(data: string | buffer, dec: Types.BytecodeDecoder?, frz: boolean): Types.ProtoModule
 	guard(isValidHook(dec, "decode"), "invalid bytecode decoder")
 	local dt = type(data)
@@ -227,7 +394,7 @@ local function deserializeInternal(data: string | buffer, dec: Types.BytecodeDec
 		tver, off = r8(buf, size, off)
 	end
 	ver, tver = checkVer(ver, tver)
-	local strN, pCount, mainid, sizecode, sizek, linedef, reg, t0, t1, t2, t3: number
+	local strN, pCount, mainid, sizecode, linedef, t0, t1: number
 	strN, off = rvi(buf, size, off)
 	guard(strN <= size - off, EOF)
 	local strs = table.create(strN) :: { string }
@@ -293,91 +460,8 @@ local function deserializeInternal(data: string | buffer, dec: Types.BytecodeDec
 		if dec ~= nil then
 			applyCodeHook(code, sizecode, dec, false)
 		end
-		sizek, off = rvi(buf, size, off)
-		guard(sizek <= size - off, EOF)
-		local kTypes, kValues = table.create(sizek) :: { number }, table.create(sizek) :: { any }
-		local def: { number }? = nil
-		for j = 1, sizek do
-			local ktag = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
-			off += 1
-			kTypes[j] = ktag
-			if ktag == C_STR then
-				local id = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
-				off += 1
-				if id >= 128 then
-					id, off = rvi(buf, size, off - 1)
-				end
-				kValues[j] = if id > 0 and id <= strN then strs[id] else error("invalid string index", 0)
-			elseif ktag == C_NUM then
-				kValues[j] = if off + 8 <= size then buffer.readf64(buf, off) else error(EOF, 0)
-				off += 8
-			elseif ktag == C_IMP then
-				guard(off + 4 <= size, EOF)
-				local iid = buffer.readu32(buf, off)
-				def, kValues[j], off = checkImport(iid, kTypes, sizek, j - 1, def), iid, off + 4
-			elseif ktag == C_TBL or ktag == C_TBLC then
-				local withC = ktag == C_TBLC
-				t0, off = rvi(buf, size, off)
-				guard(t0 * (if withC then 5 else 1) <= size - off, EOF)
-				local keys = table.create(t0) :: { number }
-				local consts: { number }? = if withC then table.create(t0) :: { number } else nil
-				for m = 1, t0 do
-					t1, off = rvi(buf, size, off)
-					local cidx: number? = nil
-					if withC then
-						guard(off + 4 <= size, EOF)
-						cidx, off = buffer.readi32(buf, off), off + 4
-						(consts :: { number })[m] = cidx :: number
-					end
-					keys[m] = checkTblKeyVal(kTypes, kValues, t1, cidx, j - 2)
-				end
-				local cs = if withC then frzIf(consts, frz) else nil
-				kValues[j] = frzIf({ keys = frzIf(keys, frz), constants = cs, length = t0 }, frz)
-			elseif ktag == C_CLOS then
-				t0, off = rvi(buf, size, off)
-				guard(t0 < pid, "invalid closure constant proto id")
-				kValues[j] = t0
-			elseif ktag == C_BOOL then
-				t0, off = r8(buf, size, off)
-				kValues[j] = t0 ~= 0
-			elseif ktag == C_VEC or ktag == C_VECD then
-				local st = if ktag == C_VECD then 8 else 4
-				guard(off + st * 4 <= size, EOF)
-				local rf: (buffer, number) -> number = if st == 8 then buffer.readf64 else buffer.readf32
-				local v = { rf(buf, off), rf(buf, off + st), rf(buf, off + st * 2), rf(buf, off + st * 3) }
-				kValues[j], off = frzIf(v, frz), off + st * 4
-			elseif ktag == C_CLS then
-				t0, off = rvi(buf, size, off)
-				def = deferStr(def, t0, sizek)
-				guard(off + 2 <= size, EOF)
-				local nPI, nPS = buffer.readu8(buf, off), buffer.readu8(buf, off + 1)
-				t1, off = rvi(buf, size, off + 2)
-				t2, off = rvi(buf, size, off)
-				guard(t1 >= nPI and t2 >= nPS, "invalid class shape private member count")
-				local c1, c2 = t1 - nPI, t2 - nPS
-				guard(c1 + c2 <= size - off, EOF)
-				local lists: { { number } } = {}
-				for li = 1, 2 do
-					local n = if li == 1 then c1 else c2
-					local dst = table.create(n) :: { number }
-					for m = 1, n do
-						t3, off = rvi(buf, size, off)
-						def, dst[m] = deferStr(def, t3, sizek), t3
-					end
-					lists[li] = frzIf(dst, frz)
-				end
-				local cls: any = { className = t0, numPrivateInstanceProps = nPI, numPrivateStaticProps = nPS }
-				cls.propertyNames, cls.methodNames = lists[1], lists[2]
-				kValues[j] = frzIf(cls, frz)
-			elseif ktag ~= C_NIL then
-				error("Unexpected constant kind: " .. tostring(ktag), 0)
-			end
-		end
-		if def then
-			for _, id in def do
-				guard(kTypes[id + 1] == C_STR, "expected string constant reference")
-			end
-		end
+		local kTypes, kValues: { any }
+		kTypes, kValues, off = readProtoConstants(buf, size, off, strs, strN, pid, frz)
 		t0, off = rvi(buf, size, off)
 		guard(t0 <= size - off, EOF)
 		local p = table.create(t0) :: { number }
@@ -389,62 +473,44 @@ local function deserializeInternal(data: string | buffer, dec: Types.BytecodeDec
 		linedef, off = rvi(buf, size, off)
 		t0, off = rvi(buf, size, off)
 		local debugname = optStr(strs, strN, t0)
-		local lineData: string?, linegap: number?, locvars: any, upvalues: { string? }? = nil, nil, nil, nil
-		t0 = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
-		off += 1
-		if t0 ~= 0 then
-			t1 = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
-			off += 1
-			local nb = sizecode + (if sizecode > 0 then bit32.rshift(sizecode - 1, t1) + 1 else 0) * 4
-			if t1 > 31 or nb > size - off then
-				error(if t1 > 31 then "invalid lineinfo gap" else EOF, 0)
-			end
-			linegap, lineData, off = t1, buffer.readstring(buf, off, nb), off + nb
-		end
-		t0 = if off < size then buffer.readu8(buf, off) else error(EOF, 0)
-		off += 1
-		if t0 ~= 0 then
-			t0, off = rvi(buf, size, off)
-			guard(t0 * 4 <= size - off, EOF)
-			local lvars: { any } = table.create(t0)
-			for j = 1, t0 do
-				t1, off = rvi(buf, size, off)
-				t2, off = rvi(buf, size, off)
-				t3, off = rvi(buf, size, off)
-				reg, off = r8(buf, size, off)
-				lvars[j] = frzIf({ varname = optStr(strs, strN, t1), startpc = t2, endpc = t3, reg = reg }, frz)
-			end
-			locvars = frzIf(lvars, frz)
-			t0, off = rvi(buf, size, off)
-			local okU = t0 == 0 or t0 == nu
-			guard(okU and t0 <= size - off, if okU then EOF else "invalid upvalue count")
-			if t0 > 0 or nu == 0 then
-				local uvals = table.create(t0) :: { string? }
-				for j = 1, t0 do
-					t1, off = rvi(buf, size, off)
-					uvals[j] = optStr(strs, strN, t1)
-				end
-				upvalues = frzIf(uvals, frz)
-			end
-		end
+		local lineData: string?, linegap: number?, locvars: any, upvalues: { string? }?
+		lineData, linegap, locvars, upvalues, off = readProtoDebugInfo(buf, size, off, strs, strN, sizecode, nu, frz)
 		guard(ver < 12 or pStart + pSize >= off, "invalid proto size")
+		local feedback: { { kind: number, data: number } }? = nil
+		local costModelLo: number?, costModelHi: number? = nil, nil
 		if ver >= 11 then
 			t0, off = rvi(buf, size, off)
-			guard(t0 <= size - off, EOF)
-			for _ = 1, t0 do
-				t1, off = r8(buf, size, off)
-				guard(t1 == LFT_CALL or t1 == LFT_CTOR, "invalid feedback slot type")
-				t2, off = rvi(buf, size, off)
+			guard(t0 * 2 <= size - off, EOF)
+			if t0 > 0 then
+				local fb = table.create(t0) :: { { kind: number, data: number } }
+				for j = 1, t0 do
+					t1, off = r8(buf, size, off)
+					guard(t1 == LFT_CALL or t1 == LFT_CTOR, "invalid feedback slot type")
+					local fbVal: number
+					fbVal, off = rvi(buf, size, off)
+					fb[j] = frzIf({ kind = t1, data = fbVal }, frz)
+				end
+				feedback = frzIf(fb, frz)
 			end
 		end
 		if ver >= 12 then
 			if bit32.btest(flags, LPF_INLINABLE) then
-				local i = 0
+				local lo, hi, i = 0, 0, 0
 				repeat
-					i += 1
 					t0, off = r8(buf, size, off)
-					guard(i < 10 or (i == 10 and t0 <= 1), "invalid varint")
+					guard(i < 9 or (i == 9 and t0 <= 1), "invalid varint")
+					local bits, shift = bit32.band(t0, 127), i * 7
+					if shift < 32 then
+						lo = bit32.bor(lo, bit32.lshift(bits, shift))
+						if shift + 7 > 32 then
+							hi = bit32.bor(hi, bit32.rshift(bits, 32 - shift))
+						end
+					else
+						hi = bit32.bor(hi, bit32.lshift(bits, shift - 32))
+					end
+					i += 1
 				until t0 < 128
+				costModelLo, costModelHi = lo, hi
 			end
 			local pEnd = pStart + pSize
 			guard(pEnd >= off and pEnd <= size, if pEnd < off then "invalid proto size" else EOF)
@@ -474,6 +540,9 @@ local function deserializeInternal(data: string | buffer, dec: Types.BytecodeDec
 			locvars = locvars,
 			upvalues = upvalues,
 			typeinfo = typeinfo,
+			feedback = feedback,
+			costModelLo = costModelLo,
+			costModelHi = costModelHi,
 		}
 		protos[pi] = if frz then table.freeze(proto) else proto
 	end
@@ -573,6 +642,138 @@ local function packModuleBytes(h: { number }, s: { string }, b: buffer, po: { nu
 	end
 	return buffer.readstring(out, 0, wvi(out, pos, mainid))
 end
+local function writeProtoConstants(
+	w: any,
+	buf: buffer,
+	cap: number,
+	pos: number,
+	kTypes: { number },
+	kValues: { any },
+	sizek: number,
+	pid: number,
+	strMap: { [string]: number },
+	intern: (string) -> number
+): (buffer, number, number)
+	pos = wvi(buf, pos, sizek)
+	for j = 1, sizek do
+		if pos + 36 > cap then
+			buf, cap = ensureBuf(w, pos, 36)
+		end
+		local ktag, kval = kTypes[j], kValues[j]
+		if type(ktag) == "number" then
+			buffer.writeu8(buf, pos, ktag)
+		end
+		pos += 1
+		if ktag == C_STR then
+			local kstr = if type(kval) == "string" then kval else error("invalid string constant", 0)
+			pos = wvi(buf, pos, strMap[kstr] or intern(kstr))
+		elseif ktag == C_NUM then
+			buffer.writef64(buf, pos, if type(kval) == "number" then kval else error("invalid number constant", 0))
+			pos += 8
+		elseif ktag == C_BOOL then
+			guard(type(kval) == "boolean", "invalid boolean constant")
+			buffer.writeu8(buf, pos, if kval then 1 else 0)
+			pos += 1
+		elseif ktag == C_IMP then
+			local iid = checkU(kval, 0xffffffff, "invalid import constant")
+			checkImport(iid, kTypes, sizek, sizek, nil)
+			buffer.writeu32(buf, pos, iid)
+			pos += 4
+		elseif ktag == C_CLOS then
+			pos = wvi(buf, pos, checkU(kval, pid - 1, "invalid closure constant proto id"))
+		elseif ktag == C_VEC or ktag == C_VECD then
+			local st = if ktag == C_VECD then 8 else 4
+			guard(isPlain(kval), "invalid vector constant")
+			local wf: (buffer, number, number) -> () = if st == 8 then buffer.writef64 else buffer.writef32
+			for k = 0, 3 do
+				local c = if k == 3 and kval[4] == nil then 0 else kval[k + 1]
+				guard(type(c) == "number", "invalid vector component")
+				wf(buf, pos + k * st, c)
+			end
+			pos += st * 4
+		elseif ktag == C_TBL or ktag == C_TBLC then
+			local withC = ktag == C_TBLC
+			local okT = isPlain(kval) and isPlain(kval.keys) and (not withC or isPlain(kval.constants))
+			guard(okT, "invalid table constant")
+			local keys, consts = kval.keys, kval.constants
+			local maxL, rawL = if withC then math.min(#keys, #consts) else #keys, kval.length
+			local len = checkU(if rawL == nil then maxL else rawL, maxL, "invalid table constant length")
+			buf, cap = ensureBuf(w, pos, 5 + len * (if withC then 9 else 5))
+			pos = wvi(buf, pos, len)
+			for m = 1, len do
+				local cidx = if withC then consts[m] else nil
+				pos = wvi(buf, pos, checkTblKeyVal(kTypes, kValues, keys[m], cidx, j - 2, withC))
+				if withC then
+					buffer.writei32(buf, pos, cidx)
+					pos += 4
+				end
+			end
+		elseif ktag == C_CLS then
+			local okC = isPlain(kval) and isPlain(kval.propertyNames) and isPlain(kval.methodNames)
+			guard(okC, "invalid class shape constant")
+			local cnid = checkU(kval.className, sizek - 1, "invalid class name ref")
+			guard(kTypes[cnid + 1] == C_STR, "expected string constant reference")
+			local nPI = checkU(kval.numPrivateInstanceProps or 0, 255, "invalid private prop count")
+			local nPS = checkU(kval.numPrivateStaticProps or 0, 255, "invalid private static count")
+			local props, methods = kval.propertyNames, kval.methodNames
+			buf, cap = ensureBuf(w, pos, 17 + (#props + #methods) * 5)
+			pos = wvi(buf, pos, cnid)
+			buffer.writeu16(buf, pos, bit32.bor(nPI, bit32.lshift(nPS, 8)))
+			pos = wvi(buf, wvi(buf, pos + 2, #props + nPI), #methods + nPS)
+			for _, list in { props, methods } do
+				for m = 1, #list do
+					local id = checkU(list[m], sizek - 1, "invalid class member ref")
+					guard(kTypes[id + 1] == C_STR, "expected string constant reference")
+					pos = wvi(buf, pos, id)
+				end
+			end
+		elseif ktag ~= C_NIL then
+			error("Unexpected constant kind: " .. tostring(ktag), 0)
+		end
+	end
+	return buf, cap, pos
+end
+
+local function writeProtoDebugInfo(
+	w: any,
+	buf: buffer,
+	cap: number,
+	pos: number,
+	locvars: any,
+	upvalues: any,
+	nu: number,
+	internOpt: (any, string) -> number
+): (buffer, number, number)
+	if locvars == nil and upvalues == nil then
+		buffer.writeu8(buf, pos, 0)
+		return buf, cap, pos + 1
+	end
+	guard((locvars == nil or isPlain(locvars)) and (upvalues == nil or isPlain(upvalues)), "invalid debug info")
+	local nloc, nup = if locvars then #locvars else 0, if upvalues then nu else 0
+	if upvalues then
+		for k, v in upvalues :: { [any]: any } do
+			guard(isU(k, nu) and k >= 1 and type(v) == "string", "invalid upvalue")
+		end
+	end
+	buf, cap = ensureBuf(w, pos, 16 + nloc * 16 + nup * 5)
+	buffer.writeu8(buf, pos, 1)
+	pos = wvi(buf, pos + 1, nloc)
+	for j = 1, nloc do
+		local lv = (locvars :: { any })[j]
+		guard(isPlain(lv), "invalid locvar entry")
+		pos = wvi(buf, pos, internOpt(lv.varname, "invalid locvar name"))
+		pos = wvi(buf, pos, checkU(lv.startpc, 0xffffffff, "invalid locvar startpc"))
+		pos = wvi(buf, pos, checkU(lv.endpc, 0xffffffff, "invalid locvar endpc"))
+		buffer.writeu8(buf, pos, checkU(lv.reg, 255, "invalid locvar reg"))
+		pos += 1
+	end
+	pos = wvi(buf, pos, nup)
+	for j = 1, nup do
+		pos = wvi(buf, pos, internOpt((upvalues :: { any })[j], "invalid upvalue name"))
+	end
+	return buf, cap, pos
+end
+
 local function serializeInternal(mod: Types.ProtoModule, enc: Types.BytecodeEncoder?): string
 	guard(isPlain(mod), "invalid proto module: metatables are not allowed")
 	guard(isValidHook(enc, "encode"), "invalid bytecode encoder")
@@ -666,83 +867,7 @@ local function serializeInternal(mod: Types.ProtoModule, enc: Types.BytecodeEnco
 			buffer.writeu32(buf, pos, if okI then insn else error("invalid instruction in Proto.code", 0))
 			pos += 4
 		end
-		pos = wvi(buf, pos, sizek)
-		for j = 1, sizek do
-			if pos + 36 > cap then
-				buf, cap = ensureBuf(w, pos, 36)
-			end
-			local ktag, kval = kTypes[j], kValues[j]
-			if type(ktag) == "number" then
-				buffer.writeu8(buf, pos, ktag)
-			end
-			pos += 1
-			if ktag == C_STR then
-				local kstr = if type(kval) == "string" then kval else error("invalid string constant", 0)
-				pos = wvi(buf, pos, strMap[kstr] or intern(kstr))
-			elseif ktag == C_NUM then
-				buffer.writef64(buf, pos, if type(kval) == "number" then kval else error("invalid number constant", 0))
-				pos += 8
-			elseif ktag == C_BOOL then
-				guard(type(kval) == "boolean", "invalid boolean constant")
-				buffer.writeu8(buf, pos, if kval then 1 else 0)
-				pos += 1
-			elseif ktag == C_IMP then
-				local iid = checkU(kval, 0xffffffff, "invalid import constant")
-				checkImport(iid, kTypes, sizek, sizek, nil)
-				buffer.writeu32(buf, pos, iid)
-				pos += 4
-			elseif ktag == C_CLOS then
-				pos = wvi(buf, pos, checkU(kval, pid - 1, "invalid closure constant proto id"))
-			elseif ktag == C_VEC or ktag == C_VECD then
-				local st = if ktag == C_VECD then 8 else 4
-				guard(isPlain(kval), "invalid vector constant")
-				local wf: (buffer, number, number) -> () = if st == 8 then buffer.writef64 else buffer.writef32
-				for k = 0, 3 do
-					local c = if k == 3 and kval[4] == nil then 0 else kval[k + 1]
-					guard(type(c) == "number", "invalid vector component")
-					wf(buf, pos + k * st, c)
-				end
-				pos += st * 4
-			elseif ktag == C_TBL or ktag == C_TBLC then
-				local withC = ktag == C_TBLC
-				local okT = isPlain(kval) and isPlain(kval.keys) and (not withC or isPlain(kval.constants))
-				guard(okT, "invalid table constant")
-				local keys, consts = kval.keys, kval.constants
-				local maxL, rawL = if withC then math.min(#keys, #consts) else #keys, kval.length
-				local len = checkU(if rawL == nil then maxL else rawL, maxL, "invalid table constant length")
-				buf, cap = ensureBuf(w, pos, 5 + len * (if withC then 9 else 5))
-				pos = wvi(buf, pos, len)
-				for m = 1, len do
-					local cidx = if withC then consts[m] else nil
-					pos = wvi(buf, pos, checkTblKeyVal(kTypes, kValues, keys[m], cidx, j - 2))
-					if withC then
-						buffer.writei32(buf, pos, cidx)
-						pos += 4
-					end
-				end
-			elseif ktag == C_CLS then
-				local okC = isPlain(kval) and isPlain(kval.propertyNames) and isPlain(kval.methodNames)
-				guard(okC, "invalid class shape constant")
-				local cnid = checkU(kval.className, sizek - 1, "invalid class name ref")
-				guard(kTypes[cnid + 1] == C_STR, "expected string constant reference")
-				local nPI = checkU(kval.numPrivateInstanceProps or 0, 255, "invalid private prop count")
-				local nPS = checkU(kval.numPrivateStaticProps or 0, 255, "invalid private static count")
-				local props, methods = kval.propertyNames, kval.methodNames
-				buf, cap = ensureBuf(w, pos, 17 + (#props + #methods) * 5)
-				pos = wvi(buf, pos, cnid)
-				buffer.writeu16(buf, pos, bit32.bor(nPI, bit32.lshift(nPS, 8)))
-				pos = wvi(buf, wvi(buf, pos + 2, #props + nPI), #methods + nPS)
-				for _, list in { props, methods } do
-					for m = 1, #list do
-						local id = checkU(list[m], sizek - 1, "invalid class member ref")
-						guard(kTypes[id + 1] == C_STR, "expected string constant reference")
-						pos = wvi(buf, pos, id)
-					end
-				end
-			elseif ktag ~= C_NIL then
-				error("Unexpected constant kind: " .. tostring(ktag), 0)
-			end
-		end
+		buf, cap, pos = writeProtoConstants(w, buf, cap, pos, kTypes, kValues, sizek, pid, strMap, intern)
 		local p: any, lineData, gap = proto.p, proto.lineData, proto.linegaplog2
 		if type(p) ~= "table" or getmetatable(p) ~= nil then
 			error("invalid child proto table", 0)
@@ -778,38 +903,41 @@ local function serializeInternal(mod: Types.ProtoModule, enc: Types.BytecodeEnco
 			buffer.writeu8(buf, pos, 0)
 			pos += 1
 		end
-		local locvars, upvalues = proto.locvars, proto.upvalues
-		if locvars ~= nil or upvalues ~= nil then
-			guard((locvars == nil or isPlain(locvars)) and (upvalues == nil or isPlain(upvalues)), "invalid debug info")
-			local nloc, nup = if locvars then #locvars else 0, if upvalues then nu else 0
-			if upvalues then
-				for k, v in upvalues :: { [any]: any } do
-					guard(isU(k, nu) and k >= 1 and type(v) == "string", "invalid upvalue")
+		buf, cap, pos = writeProtoDebugInfo(w, buf, cap, pos, proto.locvars, proto.upvalues, nu, internOpt)
+		if ver >= 11 then
+			local fb: any = proto.feedback
+			local fbN = 0
+			if fb ~= nil then
+				guard(isPlain(fb), "invalid feedback table")
+				fbN = #fb
+				local count = 0
+				for _ in fb do
+					count += 1
 				end
+				guard(count == fbN, "invalid feedback table")
 			end
-			buf, cap = ensureBuf(w, pos, 16 + nloc * 16 + nup * 5)
-			buffer.writeu8(buf, pos, 1)
-			pos = wvi(buf, pos + 1, nloc)
-			for j = 1, nloc do
-				local lv = (locvars :: { any })[j]
-				guard(isPlain(lv), "invalid locvar entry")
-				pos = wvi(buf, pos, internOpt(lv.varname, "invalid locvar name"))
-				pos = wvi(buf, pos, checkU(lv.startpc, 0xffffffff, "invalid locvar startpc"))
-				pos = wvi(buf, pos, checkU(lv.endpc, 0xffffffff, "invalid locvar endpc"))
-				buffer.writeu8(buf, pos, checkU(lv.reg, 255, "invalid locvar reg"))
-				pos += 1
+			local inlinable = ver >= 12 and bit32.btest(flags, LPF_INLINABLE)
+			local tailNeed = 5 + fbN * 6 + if inlinable then 10 else 0
+			if pos + tailNeed > cap then
+				buf, cap = ensureBuf(w, pos, tailNeed)
 			end
-			pos = wvi(buf, pos, nup)
-			for j = 1, nup do
-				pos = wvi(buf, pos, internOpt((upvalues :: { any })[j], "invalid upvalue name"))
+			pos = wvi(buf, pos, fbN)
+			for j = 1, fbN do
+				local slot = fb[j]
+				guard(isPlain(slot), "invalid feedback slot")
+				local kind = slot.kind
+				guard(kind == LFT_CALL or kind == LFT_CTOR, "invalid feedback slot type")
+				local data = checkU(slot.data, 0xffffffff, "invalid feedback slot data")
+				buffer.writeu8(buf, pos, kind)
+				pos = wvi(buf, pos + 1, data)
 			end
-		else
-			buffer.writeu8(buf, pos, 0)
-			pos += 1
+			if inlinable then
+				local rawLo, rawHi = proto.costModelLo, proto.costModelHi
+				local lo = if rawLo == nil then 0 else checkU(rawLo, 0xffffffff, "invalid costModelLo")
+				local hi = if rawHi == nil then 0 else checkU(rawHi, 0xffffffff, "invalid costModelHi")
+				pos = M.writeVarInt64ToBuf(buf, pos, lo, hi)
+			end
 		end
-		local z = (if ver >= 11 then 1 else 0) + (if ver >= 12 and bit32.btest(flags, LPF_INLINABLE) then 1 else 0)
-		buffer.fill(buf, pos, 0, z)
-		pos += z
 		pOffs[pi], pLens[pi] = startOff, pos - startOff
 	end
 	w.offset = pos

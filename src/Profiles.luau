@@ -22,11 +22,22 @@ for name in experimental do
 end
 table.freeze(experimental)
 
-local profiles: { [string]: Types.ResolvedFlags } = table.freeze({
-	upstream = upstream,
-	studio = studio :: Types.ResolvedFlags,
-	experimental = experimental :: Types.ResolvedFlags,
-} :: { [string]: Types.ResolvedFlags })
+local profiles: {
+	[Types.ProfileName]: Types.ResolvedFlags,
+	upstream: Types.ResolvedFlags,
+	studio: Types.ResolvedFlags,
+	experimental: Types.ResolvedFlags,
+} =
+	table.freeze({
+		upstream = upstream,
+		studio = studio :: Types.ResolvedFlags,
+		experimental = experimental :: Types.ResolvedFlags,
+	}) :: {
+		[Types.ProfileName]: Types.ResolvedFlags,
+		upstream: Types.ResolvedFlags,
+		studio: Types.ResolvedFlags,
+		experimental: Types.ResolvedFlags,
+	}
 
 local Profiles = {
 	--[[ Frozen map of built-in parser profiles keyed by name (`"upstream"`, `"studio"`, `"experimental"`). [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles) ]]
@@ -34,12 +45,12 @@ local Profiles = {
 }
 
 --[[ Resolves a built-in profile name or validates a custom `GrammarFlags` table against upstream Luau 0.749 defaults (defaults to `"upstream"` when `value` is `nil`). [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles) ]]
-function Profiles.resolve(value: (string | Types.GrammarFlags)?): Types.ResolvedFlags
+function Profiles.resolve(value: (Types.ProfileName | Types.GrammarFlags)?): Types.ResolvedFlags
 	if value == nil then
 		return upstream
 	elseif type(value) == "string" then
-		return profiles[value]
-			or CallerError.throw("Unknown parser profile: " .. value .. Suggest.hint(value, profiles), 2)
+		return ((profiles :: any) :: { [string]: Types.ResolvedFlags })[value]
+			or CallerError.throw("Unknown parser profile: " .. value .. Suggest.hint(value, profiles :: any), 2)
 	elseif type(value) ~= "table" then
 		CallerError.throw("profile must be a name or flag table", 2)
 	elseif getmetatable(value :: any) ~= nil then

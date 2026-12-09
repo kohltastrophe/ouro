@@ -33,6 +33,36 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = Ouro.BindingId
 --[[
+Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
+]]
+export type ProfileName = Ouro.ProfileName
+--[[
+Allowed standard library module name accepted by `EnvironmentOptions.libraries`, `SandboxOptions.libraries`, and `RunOptions.libraries` (opt-in helper union; those option fields remain `{ string }?` so inline arrays typecheck cleanly under both Luau solvers).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
+]]
+export type StandardLibrary = Ouro.StandardLibrary
+--[[
+Structured error category returned by `Ouro.VM.classifyError`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+]]
+export type ErrorKind = Ouro.ErrorKind
+--[[
+Chunk input accepted by `Ouro.load`, `Ouro.run`, `Sandbox:load`, and `Sandbox:run` (source text, binary bytecode string or `buffer`, `ProtoModule`, or `ParseResult`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm)
+]]
+export type ChunkInput = Ouro.ChunkInput
+--[[
+Optional table configuration accepted as the second argument to `Ouro.Bytecode.disassemble`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly)
+]]
+export type DisassembleOptions = Ouro.DisassembleOptions
+--[[
 Partial map of Luau 0.749 parser grammar flag names to boolean overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
@@ -237,13 +267,13 @@ Configuration options for `Ouro.sandbox` and `Sandbox:fork`.
 ]]
 export type SandboxOptions = Ouro.SandboxOptions
 --[[
-Per-chunk override options for `Sandbox:load`.
+Per-chunk override options for `Sandbox:load`, `Sandbox:run`, and `Sandbox:eval`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 ]]
 export type SandboxLoadOptions = Ouro.SandboxLoadOptions
 --[[
-Configuration options for one-shot safe execution via `Ouro.run`.
+Configuration options for one-shot safe execution via `Ouro.run` and `Ouro.eval`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]

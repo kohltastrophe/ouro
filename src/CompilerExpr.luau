@@ -50,8 +50,6 @@ table.freeze(BIN_ARITH)
 table.freeze(BIN_ARITHK)
 table.freeze(JUMP_CMP_POS)
 table.freeze(JUMP_CMP_NEG)
-export type AssignScratch = any
-export type InlineFrame = any
 export type CompilerCtx = any
 type Ctx = CompilerCtx
 local D: any = nil

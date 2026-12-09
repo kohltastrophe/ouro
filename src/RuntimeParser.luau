@@ -1024,7 +1024,7 @@ function statement(s: any): number
 			s.loopDepth += 1
 			local bd, b = loopBodyEnd(s, doS, doK, mark)
 			local n: any = { kind = K.AstStatWhile, start = a, finish = b, condition = c, body = bd, hasDo = hd }
-			n.conditionLocal, n.conditionIsConst = if hb then cl else nil, if hb then bc else nil
+			n.conditionLocal, n.conditionIsConst = cl, hb and bc
 			return addNode(s, n)
 		elseif k == T_Fn then
 			return functionStatement(s)

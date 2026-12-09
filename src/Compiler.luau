@@ -18,13 +18,14 @@ assert(#bytecode > 0)
 -- Upstream Luau is MIT licensed; see ../LICENSE.md and ../UPSTREAM.json.
 local Arena = require("./Arena")
 local BytecodeBuilder = require("./BytecodeBuilder")
-local BytecodeCodec = require("./BytecodeCodec")
 local BytecodeDefs = require("./BytecodeDefs")
 local CallerError = require("./CallerError")
 local CompilerBuiltins = require("./CompilerBuiltins")
 local CompilerExpr = require("./CompilerExpr")
 local CompilerFolding = require("./CompilerFolding")
+local Diagnostics = require("./Diagnostics")
 local Profiles = require("./Profiles")
+local Suggest = require("./Suggest")
 local PublicTypes = require("./Types")
 
 CallerError.registerSource()
@@ -157,17 +158,7 @@ local function pushPool(pool: { any }, v: any)
 	table.clear(v)
 	pool[#pool + 1] = v
 end
-local function findLineIdx(starts: { number }, lo: number, hi: number, offset: number): number
-	while lo <= hi do
-		local mid = bit32.rshift(lo + hi, 1)
-		if starts[mid] <= offset then
-			lo = mid + 1
-		else
-			hi = mid - 1
-		end
-	end
-	return if hi > 1 then hi else 1
-end
+local findLineIdx = Diagnostics.findLine
 local function getLine0(ctx: Ctx, off: number): number
 	if off >= ctx.lastLineStart and off < ctx.lastLineEnd then
 		return ctx.lastLineNum - 1
@@ -1373,13 +1364,13 @@ local function compileFunction(ctx: Ctx, funcId: number, protoflags: number, nod
 			end
 		end
 	end
+	popLocals(ctx, 0)
 	if ctx.optimizationLevel >= 1 then
 		cBc:foldJumps()
 	end
 	if cBc:expandJumps() then
 		raiseCompileError(ctx, func.start, func.finish, JUMP_LIM)
 	end
-	popLocals(ctx, 0)
 	if cBc.insnCount > kMaxInsn then
 		local msg = "Exceeded function instruction limit; split the function into parts to compile"
 		raiseCompileError(ctx, func.start, func.finish, msg)
@@ -1472,21 +1463,29 @@ local function validateCompileOptions(opts: CompileOptions?)
 	for k, v in opts :: { [any]: any } do
 		local sp = OPT_SPEC[k]
 		if sp == nil then
-			CallerError.throw("Unknown CompileOptions key: " .. tostring(k), 2)
+			CallerError.throw("Unknown CompileOptions key: " .. tostring(k) .. Suggest.hint(k, OPT_SPEC), 2)
 		elseif type(sp) == "number" then
 			if not isFiniteInt(v, 0, sp) then
 				badOpt(k, "expected integer in 0.." .. sp)
 			end
 		elseif sp == "strlist" then
 			local ok = type(v) == "table"
+			local count, n = 0, if ok then #v else 0
 			for idx, item in (if ok then v else EMPTY_NUM_MAP) do
-				if not isFiniteInt(idx, 1) or type(item) ~= "string" then
+				if not isFiniteInt(idx, 1, n) or type(item) ~= "string" then
 					ok = false
 					break
 				end
+				count += 1
 			end
-			if not ok then
+			if not ok or count ~= n then
 				badOpt(k, "expected array of strings")
+			elseif k == "userdataTypes" then
+				for i = 1, n do
+					if #(v[i] :: string) == 0 then
+						badOpt(k, "expected non-empty userdata type names")
+					end
+				end
 			end
 		elseif sp == "uint" or sp == "posint" then
 			local pos = sp == "posint"
@@ -1504,7 +1503,10 @@ local function validateCompileOptions(opts: CompileOptions?)
 			for fk, fv in v do
 				local dv = (CompilerFlags :: { [string]: any })[fk]
 				if dv == nil then
-					CallerError.throw("Unknown compiler flag: " .. tostring(fk), 2)
+					CallerError.throw(
+						"Unknown compiler flag: " .. tostring(fk) .. Suggest.hint(fk, CompilerFlags :: any),
+						2
+					)
 				elseif type(fv) ~= type(dv) or (type(fv) == "number" and not isFiniteInt(fv, 0)) then
 					CallerError.throw("Invalid compiler flag value for " .. tostring(fk), 2)
 				end
@@ -1912,30 +1914,86 @@ local function compile(srcOrPr: string | PublicTypes.ParseResult, opts: CompileO
 	bcbBusy = if isPooled then false else bcbBusy
 	return bc, nil
 end
+local function formatCompileDiagnostic(self: any, diagnostic: PublicTypes.Diagnostic): string
+	if type(self) ~= "table" then
+		CallerError.throw("CompileResult:formatDiagnostic expects a CompileResult", 2)
+	end
+	local pr: any = self.parseResult
+	if type(pr) == "table" and type(pr.formatDiagnostic) == "function" then
+		return (pr.formatDiagnostic :: (any, PublicTypes.Diagnostic) -> string)(pr, diagnostic)
+	end
+	if type(diagnostic) ~= "table" or type(diagnostic.message) ~= "string" then
+		CallerError.throw("formatDiagnostic expects a Diagnostic table", 2)
+	end
+	return diagnostic.message
+end
+local function formatCompileDiagnostics(self: any): string
+	if type(self) ~= "table" then
+		CallerError.throw("CompileResult:formatDiagnostics expects a CompileResult", 2)
+	end
+	local diags = self.diagnostics
+	if type(diags) ~= "table" or #diags == 0 then
+		return ""
+	end
+	local parts = table.create(#diags)
+	for i = 1, #diags do
+		parts[i] = formatCompileDiagnostic(self, diags[i])
+	end
+	return table.concat(parts, "\n\n")
+end
+local COMPILE_RESULT_MT = table.freeze({
+	__index = table.freeze({
+		formatDiagnostic = formatCompileDiagnostic,
+		formatDiagnostics = formatCompileDiagnostics,
+	}),
+})
 local function compileResult(srcOrPr: string | PublicTypes.ParseResult, opts: CompileOptions?): CompileResult
 	local bOpts = if opts ~= nil and opts.encoder ~= nil then RESULT_ENC_OPTS else RESULT_BCB_OPTS
 	local ok, bcb, errObj, pr = compileWith(srcOrPr, opts, bOpts)
 	if not ok then
 		local errMsg, isParse = string.format(":%d: %s", errObj.line, errObj.message), errObj.status == "parseError"
 		local code: "compile" | "limit" | "syntax" = if not isParse
-			then "compile"
+			then (if errObj.limit then "limit" else "compile")
 			elseif type(pr) == "table" and pr.status == "limit" then "limit"
 			else "syntax"
 		local hasD = isParse and type(pr) == "table" and type(pr.diagnostics) == "table" and #pr.diagnostics > 0
-		local d0: PublicTypes.Diagnostic =
-			{ start = errObj.start, finish = errObj.finish, message = errObj.message, code = code }
+		local rawS, rawF = errObj.start, errObj.finish
+		local dStart: number, dFinish: number
+		if type(rawS) == "number" and type(rawF) == "number" then
+			dStart, dFinish = rawS, rawF
+		else
+			local srcLen = if type(pr) == "table" and type(pr.source) == "string" then #pr.source else 0
+			local lineIdx = math.max(1, if type(errObj.line) == "number" then math.floor(errObj.line) else 1)
+			local lineStart = if type(pr) == "table" and type(pr.lineStarts) == "table"
+				then pr.lineStarts[lineIdx]
+				else nil
+			local fallback = math.clamp(if type(lineStart) == "number" then lineStart else 0, 0, srcLen)
+			dStart = if type(rawS) == "number" then rawS else fallback
+			dFinish = if type(rawF) == "number" then rawF else dStart
+		end
+		local d0: PublicTypes.Diagnostic = { start = dStart, finish = dFinish, message = errObj.message, code = code }
 		local diags: { PublicTypes.Diagnostic } = if hasD then pr.diagnostics else { d0 }
 		local st: "parseError" | "compileError" = if isParse then "parseError" else "compileError"
-		return {
-			status = st,
-			bytecode = BytecodeCodec.encodeError(errMsg),
-			error = errMsg,
-			diagnostics = diags,
-			parseResult = pr,
-		}
+		return (
+			setmetatable({
+				status = st,
+				bytecode = nil,
+				error = errMsg,
+				diagnostics = diags,
+				parseResult = pr,
+			}, COMPILE_RESULT_MT) :: any
+		) :: CompileResult
 	end
 	local bdr = (bcb :: unknown) :: PublicTypes.BytecodeBuilder
-	return { status = "ok", bytecode = bcb:getBytecode(), builder = bdr, diagnostics = {}, parseResult = pr }
+	return (
+		setmetatable({
+			status = "ok",
+			bytecode = bcb:getBytecode(),
+			builder = bdr,
+			diagnostics = {},
+			parseResult = pr,
+		}, COMPILE_RESULT_MT) :: any
+	) :: CompileResult
 end
 local function compileProto(
 	srcOrPr: string | PublicTypes.ParseResult,
@@ -1943,9 +2001,9 @@ local function compileProto(
 ): (PublicTypes.ProtoModule?, string?)
 	validateInput(srcOrPr, opts)
 	if opts ~= nil and opts.encoder ~= nil then
-		error(
+		CallerError.throw(
 			"Invalid CompileOptions.encoder: compileProto returns canonical ProtoModule IR; use compile() for encoded binary bytecode",
-			0
+			2
 		)
 	end
 	local ok, bcb, errObj, _, isPooled = compileWith(srcOrPr, opts, PROTO_BCB_OPTS, true, true)

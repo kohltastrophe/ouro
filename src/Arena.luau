@@ -6,27 +6,145 @@ local Types = require("./Types")
 local tc, rshift = table.create, bit32.rshift
 local Arena = {}
 Arena.__index = Arena
-local kindNames: { string } = table.freeze(
-	string.split(
-		"AstAttr AstExprGroup AstExprConstantNil AstExprConstantBool AstExprConstantNumber AstExprConstantString"
-			.. " AstExprLocal AstExprGlobal AstExprVarargs AstExprCall AstExprIndexName AstExprIndexExpr AstExprFunction"
-			.. " AstExprTable AstExprUnary AstExprBinary AstExprTypeAssertion AstExprIfElse AstExprInterpString"
-			.. " AstExprError AstExprInstantiate AstStatBlock AstStatIf AstStatWhile AstStatRepeat AstStatBreak"
-			.. " AstStatContinue AstStatReturn AstStatExpr AstStatLocal AstStatFor AstStatForIn AstStatAssign"
-			.. " AstStatCompoundAssign AstStatFunction AstStatLocalFunction AstStatTypeAlias AstStatTypeFunction"
-			.. " AstStatDeclareGlobal AstStatDeclareFunction AstStatDeclareExternType AstStatClass AstStatError"
-			.. " AstGenericType AstGenericTypePack AstTypeReference AstTypeTable AstTypeFunction AstTypeTypeof"
-			.. " AstTypeOptional AstTypeUnion AstTypeIntersection AstTypeError AstTypeSingletonBool"
-			.. " AstTypeSingletonString AstTypeGroup AstTypePackExplicit AstTypePackVariadic AstTypePackGeneric"
-			.. " AstTableProp AstTableIndexer AstArgumentName AstDeclaredExternTypeProperty AstClassProperty AstClassMethod",
-		" "
-	)
-)
-local Kinds: { [string]: number } = {}
-for i, name in kindNames do
-	Kinds[name] = i
+export type KindMap = {
+	AstAttr: number,
+	AstExprGroup: number,
+	AstExprConstantNil: number,
+	AstExprConstantBool: number,
+	AstExprConstantNumber: number,
+	AstExprConstantString: number,
+	AstExprLocal: number,
+	AstExprGlobal: number,
+	AstExprVarargs: number,
+	AstExprCall: number,
+	AstExprIndexName: number,
+	AstExprIndexExpr: number,
+	AstExprFunction: number,
+	AstExprTable: number,
+	AstExprUnary: number,
+	AstExprBinary: number,
+	AstExprTypeAssertion: number,
+	AstExprIfElse: number,
+	AstExprInterpString: number,
+	AstExprError: number,
+	AstExprInstantiate: number,
+	AstStatBlock: number,
+	AstStatIf: number,
+	AstStatWhile: number,
+	AstStatRepeat: number,
+	AstStatBreak: number,
+	AstStatContinue: number,
+	AstStatReturn: number,
+	AstStatExpr: number,
+	AstStatLocal: number,
+	AstStatFor: number,
+	AstStatForIn: number,
+	AstStatAssign: number,
+	AstStatCompoundAssign: number,
+	AstStatFunction: number,
+	AstStatLocalFunction: number,
+	AstStatTypeAlias: number,
+	AstStatTypeFunction: number,
+	AstStatDeclareGlobal: number,
+	AstStatDeclareFunction: number,
+	AstStatDeclareExternType: number,
+	AstStatClass: number,
+	AstStatError: number,
+	AstGenericType: number,
+	AstGenericTypePack: number,
+	AstTypeReference: number,
+	AstTypeTable: number,
+	AstTypeFunction: number,
+	AstTypeTypeof: number,
+	AstTypeOptional: number,
+	AstTypeUnion: number,
+	AstTypeIntersection: number,
+	AstTypeError: number,
+	AstTypeSingletonBool: number,
+	AstTypeSingletonString: number,
+	AstTypeGroup: number,
+	AstTypePackExplicit: number,
+	AstTypePackVariadic: number,
+	AstTypePackGeneric: number,
+	AstTableProp: number,
+	AstTableIndexer: number,
+	AstArgumentName: number,
+	AstDeclaredExternTypeProperty: number,
+	AstClassProperty: number,
+	AstClassMethod: number,
+}
+local Kinds: KindMap = table.freeze({
+	AstAttr = 1,
+	AstExprGroup = 2,
+	AstExprConstantNil = 3,
+	AstExprConstantBool = 4,
+	AstExprConstantNumber = 5,
+	AstExprConstantString = 6,
+	AstExprLocal = 7,
+	AstExprGlobal = 8,
+	AstExprVarargs = 9,
+	AstExprCall = 10,
+	AstExprIndexName = 11,
+	AstExprIndexExpr = 12,
+	AstExprFunction = 13,
+	AstExprTable = 14,
+	AstExprUnary = 15,
+	AstExprBinary = 16,
+	AstExprTypeAssertion = 17,
+	AstExprIfElse = 18,
+	AstExprInterpString = 19,
+	AstExprError = 20,
+	AstExprInstantiate = 21,
+	AstStatBlock = 22,
+	AstStatIf = 23,
+	AstStatWhile = 24,
+	AstStatRepeat = 25,
+	AstStatBreak = 26,
+	AstStatContinue = 27,
+	AstStatReturn = 28,
+	AstStatExpr = 29,
+	AstStatLocal = 30,
+	AstStatFor = 31,
+	AstStatForIn = 32,
+	AstStatAssign = 33,
+	AstStatCompoundAssign = 34,
+	AstStatFunction = 35,
+	AstStatLocalFunction = 36,
+	AstStatTypeAlias = 37,
+	AstStatTypeFunction = 38,
+	AstStatDeclareGlobal = 39,
+	AstStatDeclareFunction = 40,
+	AstStatDeclareExternType = 41,
+	AstStatClass = 42,
+	AstStatError = 43,
+	AstGenericType = 44,
+	AstGenericTypePack = 45,
+	AstTypeReference = 46,
+	AstTypeTable = 47,
+	AstTypeFunction = 48,
+	AstTypeTypeof = 49,
+	AstTypeOptional = 50,
+	AstTypeUnion = 51,
+	AstTypeIntersection = 52,
+	AstTypeError = 53,
+	AstTypeSingletonBool = 54,
+	AstTypeSingletonString = 55,
+	AstTypeGroup = 56,
+	AstTypePackExplicit = 57,
+	AstTypePackVariadic = 58,
+	AstTypePackGeneric = 59,
+	AstTableProp = 60,
+	AstTableIndexer = 61,
+	AstArgumentName = 62,
+	AstDeclaredExternTypeProperty = 63,
+	AstClassProperty = 64,
+	AstClassMethod = 65,
+}) :: KindMap
+local kindNames: { string } = tc(65, "")
+for name, id in (Kinds :: any) :: { [string]: number } do
+	kindNames[id] = name
 end
-table.freeze(Kinds)
+table.freeze(kindNames)
 export type ArenaImpl = Types.Arena & {
 	nodeCount: number,
 	numLists: number,
@@ -39,7 +157,9 @@ export type ArenaImpl = Types.Arena & {
 	listFromRange: (self: ArenaImpl, scratch: { any }, startIdx: number, count: number) -> number,
 	listHasProp: (self: ArenaImpl, id: number, prop: string, expected: any) -> boolean,
 }
-Arena.Kinds, Arena.kindNames, Arena.kindIds = Kinds :: any, kindNames, Kinds :: any
+Arena.Kinds = Kinds
+Arena.kindNames = kindNames
+Arena.kindIds = (Kinds :: any) :: { [string]: number }
 function Arena.new(symbols: { string }?, sourceBytes: number?, symbolMap: { [string]: number }?): ArenaImpl
 	local est = if sourceBytes and sourceBytes > 256 then math.min(131072, math.ceil(sourceBytes * 0.3)) else 32
 	local estLists = math.max(16, rshift(est, 1))
