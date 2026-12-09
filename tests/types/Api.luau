@@ -64,7 +64,21 @@ local formattedSingleDiag: string = if firstDiag ~= nil then result:formatDiagno
 local firstComment: Ouro.Comment? = comments[1]
 local firstHot: Ouro.HotComment? = hotcomments[1]
 
+local arena: Ouro.Arena = result.arena
+local firstNode: Ouro.Node = arena.nodes[root]
+local arenaKind: number = arena:kind(root)
+local arenaKindName: string = arena:kindName(root)
+local listId: Ouro.ListId = firstNode.body or 0
+local arenaListCount: number = arena:listCount(listId)
+local arenaListFirst: any = arena:listAt(listId, 1)
+local arenaListItems: { any } = arena:listItems(listId)
+local firstBinding: Ouro.Binding? = arena.bindings[1]
+local firstBindingId: Ouro.BindingId = if firstBinding ~= nil then 1 else 0
+local firstSymbolId: Ouro.SymbolId = if firstBinding ~= nil then firstBinding.name else 0
+local tape: Ouro.TokenTape? = result.tape
+local resultProfile: Ouro.ProfileName | "custom" = result.profile
 local context: Ouro.ParserContext = Ouro.newContext({ profile = flags })
+local chunkResult: Ouro.ParseResult = context:parse("return 1")
 local exprResult: Ouro.ParseResult = context:parseExpression("1 + 2")
 local typeResult: Ouro.ParseResult = context:parseType("number")
 local isBusy: boolean = context.busy
@@ -84,6 +98,17 @@ assert(
 		and topExpr.status == "ok"
 		and topType.status == "ok"
 		and studioFlags.LuauSolverV2 == true
+		and studioFlags.LuauNoInline == false
+		and arenaKind == kind
+		and arenaKindName == "AstStatBlock"
+		and arenaListCount >= 1
+		and arenaListFirst ~= nil
+		and #arenaListItems == arenaListCount
+		and firstBindingId == 1
+		and firstSymbolId >= 1
+		and tape ~= nil
+		and resultProfile == "studio"
+		and chunkResult.status == "ok"
 		and exprResult.status == "ok"
 		and typeResult.status == "ok"
 		and finishOffset >= startOffset
@@ -94,6 +119,19 @@ assert(
 )
 
 local constTag: Ouro.CompileConstant = { type = "number", value = 1 }
+local compilerFlags: Ouro.CompilerFlags = {
+	LuauOptimizeExportTable = true,
+	LuauCompileInlineDepth = 3,
+}
+local encoderFn: Ouro.BytecodeEncoder = function(op: number): number
+	return op
+end
+local encoderTbl: Ouro.BytecodeEncoder = {
+	encode = function(_self: any, _code: { number }) end,
+}
+local decoderTbl: Ouro.BytecodeDecoder = {
+	decode = function(_self: any, _code: { number }) end,
+}
 local compileOptions: Ouro.CompileOptions = {
 	optimizationLevel = 2,
 	debugLevel = 2,
@@ -106,20 +144,73 @@ local compileOptions: Ouro.CompileOptions = {
 	libraryMemberConstantCb = function(_lib: string, _member: string): Ouro.CompileConstant?
 		return constTag
 	end,
+	flags = compilerFlags,
 	parseOptions = options,
 	maxInstructions = 2_000_000,
 	allowDirectives = false,
 }
+local inlineFlagParse: Ouro.ParseResult = Ouro.parse("return 1", { profile = { LuauNoInline = true } })
+assert(inlineFlagParse.status == "ok")
+local inlineDepthBc, inlineDepthErr = Ouro.compile("return 1", { flags = { LuauCompileInlineDepth = 3 } })
+local inlineExportBc, inlineExportErr = Ouro.compile("return 1", { flags = { LuauOptimizeExportTable = true } })
+assert(assert(inlineDepthBc, inlineDepthErr) ~= "" and assert(inlineExportBc, inlineExportErr) ~= "")
+local _defaultInlineDepth: number = Ouro.Compiler.CompilerFlags.LuauCompileInlineDepth
+local _encBc, _encErr = Ouro.compile("return 1", { encoder = encoderFn })
+local _encTblBc, _encTblErr = Ouro.compile("return 1", { encoder = encoderTbl })
+local _decTblMod, _decTblErr = Ouro.Bytecode.deserialize(assert(_encTblBc, _encTblErr), decoderTbl)
+assert(assert(_encBc, _encErr) ~= "" and assert(_decTblMod, _decTblErr) ~= nil)
 local maybeBytecode, compileErr = Ouro.compile("local x: number = 1 + 2; return x", compileOptions)
 local bytecode = assert(maybeBytecode, compileErr)
 local maybeFromAst, astCompileErr = Ouro.compile(result, compileOptions)
 local bytecodeFromAst = assert(maybeFromAst, astCompileErr)
 local compileRes: Ouro.CompileResult = Ouro.compileResult("return 40 + 2", compileOptions)
+local directCompRes: Ouro.CompileResult = Ouro.Compiler.compileResult("return 1")
+local directCompBc, directCompErr = Ouro.Compiler.compile("return 1")
+assert(directCompRes.status == "ok" and assert(directCompBc, directCompErr) ~= "")
 local compiledProtoMod, compiledProtoErr = Ouro.Compiler.compileProto(result, { optimizationLevel = 1 })
 local builder: Ouro.BytecodeBuilder? = compileRes.builder
 local errBc: string = Ouro.Bytecode.encodeError(":1: test error")
 local decodedErr: string? = Ouro.Bytecode.decodeError(errBc)
+local decodedBufErr: string? = Ouro.Bytecode.decodeError(buffer.fromstring(errBc))
 local opNum: number = Ouro.Bytecode.insnOp(0x01020304)
+local _opA: number = Ouro.Bytecode.insnA(0x01020304)
+local _opB: number = Ouro.Bytecode.insnB(0x01020304)
+local _opC: number = Ouro.Bytecode.insnC(0x01020304)
+local _opD: number = Ouro.Bytecode.insnD(0x01020304)
+local _opE: number = Ouro.Bytecode.insnE(0x01020304)
+local _opName: string = Ouro.Bytecode.opcodeNames[Ouro.Bytecode.Opcodes.LOP_RETURN]
+local _opLen: number = Ouro.Bytecode.opLengths[Ouro.Bytecode.Opcodes.LOP_RETURN]
+local _builtinName: string = Ouro.Bytecode.builtinNames[Ouro.Bytecode.Builtins.LBF_MATH_ABS]
+local _tagVer: number = Ouro.Bytecode.Tags.LBC_VERSION_MAX
+local _typeNum: number = Ouro.Bytecode.Types.LBC_TYPE_NUMBER
+local _capVal: number = Ouro.Bytecode.Captures.LCT_VAL
+local _protoNative: number = Ouro.Bytecode.ProtoFlags.LPF_NATIVE_FUNCTION
+local _fbCall: number = Ouro.Bytecode.FeedbackTypes.LFT_CALLTARGET
+assert(
+	decodedBufErr == ":1: test error"
+		and _opA >= 0
+		and _opB >= 0
+		and _opC >= 0
+		and _opD ~= nil
+		and _opE ~= nil
+		and _opName == "RETURN"
+		and _opLen == 1
+		and _builtinName == "LBF_MATH_ABS"
+		and _tagVer >= 3
+		and _typeNum >= 0
+		and _capVal >= 0
+		and _protoNative >= 0
+		and _fbCall >= 0
+)
+local _protoTableConst: Ouro.ProtoTableConstant = { keys = { 1 }, constants = { 1 }, length = 1 }
+local _protoClassConst: Ouro.ProtoClassConstant = {
+	className = 1,
+	numPrivateInstanceProps = 0,
+	numPrivateStaticProps = 0,
+	propertyNames = {},
+	methodNames = {},
+}
+assert(_protoTableConst.length == 1 and _protoClassConst.className == 1)
 local importId: number = Ouro.Bytecode.getImportId(1, 2)
 local impCount: number, imp0: number = Ouro.Bytecode.decomposeImportId(importId)
 local _hashVal: number = Ouro.Bytecode.getStringHash("math")
@@ -187,8 +278,9 @@ local sb: Ouro.Sandbox = Ouro.sandbox(sandboxOpts)
 local sbRunOk: boolean, sbRunRes: any = sb:run("return answer + 2")
 local sbEvalOk: boolean, sbEvalRes: any = sb:eval("answer + 2")
 local sbLoadOpts: Ouro.SandboxLoadOptions = { name = "=sb_api", instructionLimit = false }
+local sbEvalOpts: Ouro.SandboxEvalOptions = { name = "=sb_eval_api", mode = "text", instructionLimit = false }
 local sbRunArgsOk: boolean, sbRunArgsVal: any = sb:run("local a, b = ...; return a + b", sbLoadOpts, 1, 2)
-local sbEvalArgsOk: boolean, sbEvalArgsVal: any = sb:eval("1 + ...", sbLoadOpts, 1)
+local sbEvalArgsOk: boolean, sbEvalArgsVal: any = sb:eval("1 + ...", sbEvalOpts, 1)
 local parsedChunk: Ouro.ChunkInput = result
 local bufChunk: Ouro.ChunkInput = buffer.fromstring(bytecode)
 local sbRunParsedOk: boolean = sb:run(parsedChunk, sbLoadOpts)
@@ -206,12 +298,58 @@ local runOpts: Ouro.RunOptions = {
 	globals = { x = 21 },
 	name = "=run_api",
 }
+local evalOpts: Ouro.EvalOptions = {
+	preset = "strict",
+	globals = { x = 21 },
+	name = "=eval_api",
+	mode = "auto",
+}
 local runOk: boolean, runVal: any = Ouro.run("return x * 2", runOpts)
-local evalOk: boolean, evalVal: any = Ouro.eval("x * 2", runOpts)
+local evalOk: boolean, evalVal: any = Ouro.eval("x * 2", evalOpts)
+local vmRunOk: boolean, vmRunVal: any = Ouro.VM.run("return x * 2", runOpts)
+local vmEvalOk: boolean, vmEvalVal: any = Ouro.VM.eval("x * 2", evalOpts)
+local vmBox: Ouro.Sandbox = Ouro.VM.sandbox(sandboxOpts)
+local vmLoadedFn, vmLoadErr = Ouro.VM.load("return 42")
+assert(
+	vmRunOk
+		and vmRunVal == 42
+		and vmEvalOk
+		and vmEvalVal == 42
+		and vmBox.preset == "balanced"
+		and assert(vmLoadedFn, vmLoadErr)() == 42
+)
 local errKind: Ouro.ErrorKind = Ouro.VM.classifyError("instruction limit exceeded")
+assert(
+	Ouro.VM.classifyError("Parse cancelled") == "cancelled"
+		and Ouro.VM.classifyError("Exceeded allowed recursion depth") == "syntax"
+		and Ouro.VM.classifyError("Reached error limit") == "syntax"
+		and Ouro.VM.classifyError("Out of local registers") == "compile"
+		and Ouro.VM.classifyError("Out of upvalue registers") == "compile"
+		and Ouro.VM.classifyError("Out of registers") == "compile"
+		and Ouro.VM.classifyError("Exceeded closure limit") == "compile"
+		and Ouro.VM.classifyError("Exceeded userdata type limit in the compilation options") == "compile"
+)
 local disOpts: Ouro.DisassembleOptions = { flags = Ouro.Bytecode.DumpFlags.Code }
 local disOptOut, disOptErr = Ouro.Bytecode.disassemble(assert(compileRes.bytecode), disOpts)
 local _formattedCompileDiags: string = compileRes:formatDiagnostics()
+local errCompileRes: Ouro.CompileResult = Ouro.compileResult("local =")
+local _formattedCompileDiag: string = if errCompileRes.diagnostics[1] ~= nil
+	then errCompileRes:formatDiagnostic(errCompileRes.diagnostics[1])
+	else ""
+assert(#_formattedCompileDiag > 0)
+if builder ~= nil then
+	builder:setDumpSource("return 40 + 2")
+	local _fnDump: string = builder:dumpFunction(0)
+	local _allDump: string = builder:dumpEverything()
+	local _remarks: string = builder:dumpSourceRemarks()
+	local _tinfo: string = builder:dumpTypeInfo()
+	assert(
+		type(_fnDump) == "string"
+			and type(_allDump) == "string"
+			and type(_remarks) == "string"
+			and type(_tinfo) == "string"
+	)
+end
 assert(
 	presetCfg.allowDirectives == false
 		and strictPresetCfg.allowDirectives == false
@@ -310,7 +448,12 @@ assert(
 	"expected ok compile and load"
 )
 assert(checkedFn(41) == 42, "expected VM execution to return 42")
+local traceEmpty: string = Ouro.VM.traceback()
 local traceText: string = Ouro.VM.traceback("check")
+local traceLevel: string = Ouro.VM.traceback("check", 2)
+local traceCo: string = Ouro.VM.traceback(coroutine.running())
+local traceCoFull: string = Ouro.VM.traceback(coroutine.running(), "check", 2)
+assert(#traceEmpty >= 0 and #traceText > 0 and #traceLevel > 0 and #traceCo >= 0 and #traceCoFull > 0)
 
 return {
 	status = status,

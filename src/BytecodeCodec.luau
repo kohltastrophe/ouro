@@ -52,21 +52,23 @@ local function guard(cond: any, msg: string)
 		error(msg, 0)
 	end
 end
-function M.encodeError(msg: string): string
-	if type(msg) ~= "string" then
+function M.encodeError(message: string): string
+	if type(message) ~= "string" then
 		CallerError.throw("encodeError message must be a string", 2)
 	end
-	return "\0" .. msg
+	return "\0" .. message
 end
-function M.decodeError(bc: string | buffer): string?
-	if type(bc) == "buffer" then
-		local n = buffer.len(bc)
-		return if n >= 1 and buffer.readu8(bc, 0) == 0 then buffer.readstring(bc, 1, n - 1) else nil
+function M.decodeError(bytecode: string | buffer): string?
+	if type(bytecode) == "buffer" then
+		local n = buffer.len(bytecode)
+		return if n >= 1 and buffer.readu8(bytecode, 0) == 0 then buffer.readstring(bytecode, 1, n - 1) else nil
 	end
-	if type(bc) ~= "string" then
+	if type(bytecode) ~= "string" then
 		CallerError.throw("expected bytecode string or buffer", 2)
 	end
-	return if #(bc :: string) >= 1 and string.byte(bc :: string, 1) == 0 then string.sub(bc :: string, 2) else nil
+	return if #(bytecode :: string) >= 1 and string.byte(bytecode :: string, 1) == 0
+		then string.sub(bytecode :: string, 2)
+		else nil
 end
 local function isPlain(v: any): boolean
 	return type(v) == "table" and getmetatable(v) == nil
@@ -947,25 +949,28 @@ local function callCodec<A, B, R>(fn: (A, B, any) -> R, a: A, b: B, c: any): (R?
 	local ok, res = pcall(fn, a, b, c)
 	return if ok then res :: R else nil, if ok then nil else tostring(res)
 end
-function M.deserialize(data: string | buffer, decoder: Types.BytecodeDecoder?): (Types.ProtoModule?, string?)
-	local dt = type(data)
+function M.deserialize(bytecode: string | buffer, decoder: Types.BytecodeDecoder?): (Types.ProtoModule?, string?)
+	local dt = type(bytecode)
 	if dt ~= "string" and dt ~= "buffer" then
 		CallerError.throw("bad argument #1 to 'deserialize' (string or buffer expected, got " .. dt .. ")", 2)
 	elseif not isValidHook(decoder, "decode") then
 		CallerError.throw("invalid bytecode decoder", 2)
 	end
-	return callCodec(deserializeInternal, data, decoder, true)
+	return callCodec(deserializeInternal, bytecode, decoder, true)
 end
-function M.deserializeMutable(data: string | buffer, decoder: Types.BytecodeDecoder?): (Types.ProtoModule?, string?)
-	return callCodec(deserializeInternal, data, decoder, false)
+function M.deserializeMutable(bytecode: string | buffer, decoder: Types.BytecodeDecoder?): (Types.ProtoModule?, string?)
+	return callCodec(deserializeInternal, bytecode, decoder, false)
 end
-function M.serialize(mod: Types.ProtoModule, encoder: Types.BytecodeEncoder?): (string?, string?)
-	if type(mod) ~= "table" then
-		CallerError.throw("bad argument #1 to 'serialize' (ProtoModule table expected, got " .. type(mod) .. ")", 2)
+function M.serialize(protoModule: Types.ProtoModule, encoder: Types.BytecodeEncoder?): (string?, string?)
+	if type(protoModule) ~= "table" then
+		CallerError.throw(
+			"bad argument #1 to 'serialize' (ProtoModule table expected, got " .. type(protoModule) .. ")",
+			2
+		)
 	elseif not isValidHook(encoder, "encode") then
 		CallerError.throw("invalid bytecode encoder", 2)
 	end
-	return callCodec(serializeInternal, mod, encoder, nil)
+	return callCodec(serializeInternal, protoModule, encoder, nil)
 end
 M.varIntSize, M.writeVarIntToBuf, M.readVarInt = varIntSize, wvi, rvi
 M.applyCodeHook, M.newWriter, M.ensureBuf, M.packModuleBytes = applyCodeHook, newWriter, ensureBuf, packModuleBytes

@@ -1441,7 +1441,7 @@ describe("Compiler", function()
 		)
 		sert.eq(exportRes.status, "ok")
 
-		local expNoClassProfile = table.clone(Parser.Profiles.resolve("experimental"))
+		local expNoClassProfile: Parser.GrammarFlags = table.clone(Parser.Profiles.resolve("experimental")) :: any
 		expNoClassProfile.DebugLuauUserDefinedClasses = false
 
 		-- Experimental table constructor call and while local/const compile & execute cleanly
@@ -1759,7 +1759,7 @@ describe("Compiler", function()
 			sert.eq(fvx, 2)
 
 			-- 6. Experimental if-local false branch
-			local ifNoClassProfile = table.clone(Parser.Profiles.resolve("experimental"))
+			local ifNoClassProfile: Parser.GrammarFlags = table.clone(Parser.Profiles.resolve("experimental")) :: any
 			ifNoClassProfile.DebugLuauUserDefinedClasses = false
 			local ifLocFalseBc = assert(Compiler.compile("if local x = false then return 1 else return 2 end", {
 				optimizationLevel = 2,

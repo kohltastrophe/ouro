@@ -1,9 +1,10 @@
 --!strict
 --!optimize 2
 --[[
-Optional lossless AST table materialization (`Ouro.Ast`).
+Optional AST table materialization (`Ouro.Ast`).
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 ]]
+
 local Arena = require("./Arena")
 local CallerError = require("./CallerError")
 local Schema = require("./Schema")

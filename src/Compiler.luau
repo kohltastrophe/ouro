@@ -116,9 +116,9 @@ local getCompilerClass: () -> any
 local loadCompilerInline: () -> any
 local compileStat: (Ctx, number) -> ()
 
-local function copyInto(dst: { [string]: any }, src: { [string]: any }?)
+local function copyInto(dst: { [string]: any }, src: any?)
 	if src then
-		for k, v in src do
+		for k, v in src :: { [string]: any } do
 			dst[k] = v
 		end
 	end
@@ -1873,7 +1873,7 @@ local function compileWith(
 		bcb.flags = if pr.flags == upstreamPF then defUpstreamF else defStudioF
 	else
 		local bf = table.clone(CompilerFlags :: { [string]: any })
-		copyInto(bf, pr.flags :: { [string]: any }?)
+		copyInto(bf, pr.flags)
 		if customKeys ~= nil then
 			for k in customKeys do
 				bf[k] = origF[k]
@@ -1905,8 +1905,8 @@ local function compileWith(
 	end
 	return true, bcb, nil, pr, isPooled
 end
-local function compile(srcOrPr: string | PublicTypes.ParseResult, opts: CompileOptions?): (string?, string?)
-	local ok, bcb, errObj, _, isPooled = compileWith(srcOrPr, opts, nil, nil, true)
+local function compile(source: string | PublicTypes.ParseResult, options: CompileOptions?): (string?, string?)
+	local ok, bcb, errObj, _, isPooled = compileWith(source, options, nil, nil, true)
 	if not ok then
 		return nil, string.format(":%d: %s", errObj.line, errObj.message)
 	end
@@ -1947,9 +1947,9 @@ local COMPILE_RESULT_MT = table.freeze({
 		formatDiagnostics = formatCompileDiagnostics,
 	}),
 })
-local function compileResult(srcOrPr: string | PublicTypes.ParseResult, opts: CompileOptions?): CompileResult
-	local bOpts = if opts ~= nil and opts.encoder ~= nil then RESULT_ENC_OPTS else RESULT_BCB_OPTS
-	local ok, bcb, errObj, pr = compileWith(srcOrPr, opts, bOpts)
+local function compileResult(source: string | PublicTypes.ParseResult, options: CompileOptions?): CompileResult
+	local bOpts = if options ~= nil and options.encoder ~= nil then RESULT_ENC_OPTS else RESULT_BCB_OPTS
+	local ok, bcb, errObj, pr = compileWith(source, options, bOpts)
 	if not ok then
 		local errMsg, isParse = string.format(":%d: %s", errObj.line, errObj.message), errObj.status == "parseError"
 		local code: "compile" | "limit" | "syntax" = if not isParse
@@ -1996,17 +1996,17 @@ local function compileResult(srcOrPr: string | PublicTypes.ParseResult, opts: Co
 	) :: CompileResult
 end
 local function compileProto(
-	srcOrPr: string | PublicTypes.ParseResult,
-	opts: CompileOptions?
+	source: string | PublicTypes.ParseResult,
+	options: CompileOptions?
 ): (PublicTypes.ProtoModule?, string?)
-	validateInput(srcOrPr, opts)
-	if opts ~= nil and opts.encoder ~= nil then
+	validateInput(source, options)
+	if options ~= nil and options.encoder ~= nil then
 		CallerError.throw(
 			"Invalid CompileOptions.encoder: compileProto returns canonical ProtoModule IR; use compile() for encoded binary bytecode",
 			2
 		)
 	end
-	local ok, bcb, errObj, _, isPooled = compileWith(srcOrPr, opts, PROTO_BCB_OPTS, true, true)
+	local ok, bcb, errObj, _, isPooled = compileWith(source, options, PROTO_BCB_OPTS, true, true)
 	if not ok then
 		return nil, string.format(":%d: %s", errObj.line, errObj.message)
 	end

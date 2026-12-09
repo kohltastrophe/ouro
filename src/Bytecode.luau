@@ -1,6 +1,6 @@
 --!strict
 --[[
-Bytecode codec, static verifier, disassembler, opcode tables, and instruction helpers for Luau `v3`–`v14` bytecode (`Ouro.Bytecode`).
+Bytecode codec, static verifier, disassembler, opcode tables, and instruction helpers for Luau `v3`–`v14` and `v100` bytecode (`Ouro.Bytecode`).
 
 ```luau
 local Ouro = require("./ouro")
@@ -92,11 +92,11 @@ local Bytecode = {
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly)
 	]]
 	serialize = BytecodeCodec.serialize,
-	--[[ Unpacks delta-encoded line numbers and per-proto baseline offsets for `proto`, returning `(lineInfo, absInfo)` or `(nil, nil)` when stripped. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly) ]]
+	--[[ Unpacks delta-encoded line numbers and per-proto baseline offsets for `proto`, returning `(lineInfo, absInfo)` or `(nil, nil)` when stripped. Throws a caller-framed error if `proto` is not a table, or errors if `proto.code` or line-info bounds are malformed. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly) ]]
 	decodeLineInfo = BytecodeCodec.decodeLineInfo,
 	--[[ Formats a compiler or parser error message as a status-zero binary bytecode payload (`"\0" .. message`). [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly) ]]
 	encodeError = BytecodeCodec.encodeError,
-	--[[ Extracts the error message from a status-zero bytecode payload, returning `nil` for valid or empty bytecode. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly) ]]
+	--[[ Extracts the error message from a status-zero `string` or `buffer` bytecode payload, returning `nil` for valid or empty bytecode. Throws a caller-framed error if `bytecode` is not a `string` or `buffer`. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly) ]]
 	decodeError = BytecodeCodec.decodeError,
 	--[[ Computes the Luau bytecode string hash for an identifier or string constant. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly) ]]
 	getStringHash = BytecodeBuilder.getStringHash,

@@ -594,7 +594,7 @@ return table.freeze({
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 	]]
-	eval = function(expression: string, options: Types.RunOptions?, ...: any): (boolean, ...any)
+	eval = function(expression: string, options: Types.EvalOptions?, ...: any): (boolean, ...any)
 		return getSandboxMod().eval(expression, options, ...)
 	end,
 	--[[

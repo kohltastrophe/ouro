@@ -41,8 +41,24 @@ local badSbRunOpts = sb:run("return 1", 123) -- expect-error
 local badSbRunField = sb:run("return 1", { timeout = "bad" }) -- expect-error
 local badSbEvalField = sb:eval("1 + 1", { mode = "invalid" }) -- expect-error
 local badKind = Ouro.Kinds.DoesNotExist -- expect-error
+local badToken = Ouro.Tokens.DoesNotExist -- expect-error
 local badVmHelper = Ouro.VM.getUpvalues("not_fn") -- expect-error
 local badVmReset = Ouro.VM.resetBudget(123) -- expect-error
+local dummyFn: (...any) -> ...any = function() end
+local badCloneNonNil: (...any) -> ...any = Ouro.VM.cloneFunction(dummyFn) -- expect-error
+local badTraceback = Ouro.VM.traceback({}) -- expect-error
+local badFlagRead = Ouro.Compiler.CompilerFlags.UnknownCompilerFlag -- expect-error
+local badFlagVal: Ouro.CompilerFlags = { LuauOptimizeExportTable = 123 } -- expect-error
+local badFlagType: Ouro.CompileOptions = { flags = { LuauCompileInlineDepth = "deep" } } -- expect-error
+local badGrammarRead = Ouro.Profiles.named.studio.UnknownGrammarFlag -- expect-error
+local badGrammarVal: Ouro.GrammarFlags = { LuauSolverV2 = "yes" } -- expect-error
+local badEvalBinary = Ouro.eval("1", { mode = "binary" }) -- expect-error
+local badSbEvalBinary = sb:eval("1", { mode = "binary" }) -- expect-error
+local badSetUpv = Ouro.VM.setUpvalue("not_fn", 1, 2) -- expect-error
+local badGetCov = Ouro.VM.getCoverage(123) -- expect-error
+local badLoadProto = Ouro.VM.loadProto("not_proto") -- expect-error
+local badCreateEnv = Ouro.VM.createEnvironment(nil, { readOnly = "yes" }) -- expect-error
+local badForkEnv = Ouro.VM.forkEnvironment(123) -- expect-error
 
 return {
 	badOptions = badOptions,
@@ -76,6 +92,21 @@ return {
 	badSbRunField = badSbRunField,
 	badSbEvalField = badSbEvalField,
 	badKind = badKind,
+	badToken = badToken,
 	badVmHelper = badVmHelper,
 	badVmReset = badVmReset,
+	badCloneNonNil = badCloneNonNil,
+	badTraceback = badTraceback,
+	badFlagRead = badFlagRead,
+	badFlagVal = badFlagVal,
+	badFlagType = badFlagType,
+	badGrammarRead = badGrammarRead,
+	badGrammarVal = badGrammarVal,
+	badEvalBinary = badEvalBinary,
+	badSbEvalBinary = badSbEvalBinary,
+	badSetUpv = badSetUpv,
+	badGetCov = badGetCov,
+	badLoadProto = badLoadProto,
+	badCreateEnv = badCreateEnv,
+	badForkEnv = badForkEnv,
 }

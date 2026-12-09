@@ -3,6 +3,7 @@
 Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.749 (`Ouro.Profiles`).
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
+
 local CallerError = require("./CallerError")
 local Grammar = require("./Grammar")
 local Suggest = require("./Suggest")
@@ -10,7 +11,7 @@ local Types = require("./Types")
 CallerError.registerSource()
 
 local defaults = table.clone(Grammar.defaults) :: { [string]: boolean }
-local upstream = table.freeze(table.clone(defaults)) :: Types.ResolvedFlags
+local upstream = (table.freeze(table.clone(defaults)) :: any) :: Types.ResolvedFlags
 local studio = table.clone(defaults)
 studio.LuauSolverV2 = true
 studio.LuauSingleTypeOptionalPackReturnsAttributeParens = true
@@ -30,8 +31,8 @@ local profiles: {
 } =
 	table.freeze({
 		upstream = upstream,
-		studio = studio :: Types.ResolvedFlags,
-		experimental = experimental :: Types.ResolvedFlags,
+		studio = (studio :: any) :: Types.ResolvedFlags,
+		experimental = (experimental :: any) :: Types.ResolvedFlags,
 	}) :: {
 		[Types.ProfileName]: Types.ResolvedFlags,
 		upstream: Types.ResolvedFlags,
@@ -57,7 +58,7 @@ function Profiles.resolve(value: (Types.ProfileName | Types.GrammarFlags)?): Typ
 		CallerError.throw("profile flags table must not have a metatable", 2)
 	end
 	local result = table.clone(defaults)
-	for key, flag in next, value :: { [string]: any } do
+	for key, flag in next, (value :: any) :: { [string]: any } do
 		if defaults[key] == nil then
 			CallerError.throw("Unknown grammar flag: " .. tostring(key) .. Suggest.hint(key, defaults), 2)
 		elseif type(flag) ~= "boolean" then
@@ -65,7 +66,7 @@ function Profiles.resolve(value: (Types.ProfileName | Types.GrammarFlags)?): Typ
 		end
 		result[key] = flag
 	end
-	return table.freeze(result) :: Types.ResolvedFlags
+	return (table.freeze(result) :: any) :: Types.ResolvedFlags
 end
 
 return table.freeze(Profiles)
