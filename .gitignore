@@ -3,6 +3,7 @@
 /docs/benchmarks/chart.svg
 /docs/benchmarks/chart-small.svg
 /docs/benchmarks/chart-interp.svg
+/docs/benchmarks/chart-small-codegen.svg
 
 build/
 reports/

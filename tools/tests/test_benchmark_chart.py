@@ -26,8 +26,8 @@ def _contrast_against_white(hex_color: str) -> float:
 def _sample_results() -> dict:
     return {
         "meta": {
-            "luau_version": "0.749",
-            "ouro_version": "0.1.1",
+            "luau_version": "0.750",
+            "ouro_version": "0.3.0",
             "finu_ref": "7ff8432",
             "luauception_version": "0.654",
             "cpu": "AMD Ryzen 7 5800X 8-Core Processor",
@@ -176,8 +176,8 @@ class BenchmarkChartTests(unittest.TestCase):
     def test_standalone_footer_omits_luauception_and_finu_notes(self) -> None:
         standalone = {
             "meta": {
-                "luau_version": "0.749",
-                "ouro_version": "0.1.1",
+                "luau_version": "0.750",
+                "ouro_version": "0.3.0",
                 "cpu": "Test CPU",
                 "footprint": {"ouro": {"files": 38, "bytes": 920000}},
             },
@@ -214,10 +214,24 @@ class BenchmarkChartTests(unittest.TestCase):
         self.assertIn("-20.0%", report)
 
     def test_fetch_pinned_deps_downloads_exact_urls(self) -> None:
+        import io
+        import tarfile
         import tempfile
         from unittest import mock
 
         downloads: list[tuple[str, pathlib.Path]] = []
+        tar_urls: list[str] = []
+
+        def fake_download_bytes(url: str) -> bytes:
+            tar_urls.append(url)
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for rel in ("Source/init.luau", "Source/BakedVM/init.luau"):
+                    data = b"-- stub\n"
+                    ti = tarfile.TarInfo(name=f"LuauCompila-{bench.PINNED_LUAUCOMPILA_SHA}/{rel}")
+                    ti.size = len(data)
+                    tf.addfile(ti, io.BytesIO(data))
+            return buf.getvalue()
 
         def fake_download(url: str, dest: pathlib.Path) -> None:
             downloads.append((url, dest))
@@ -226,12 +240,22 @@ class BenchmarkChartTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = pathlib.Path(tmp)
-            with mock.patch.object(bench, "_download_file", side_effect=fake_download):
-                finu_path, lc_dir = bench.fetch_pinned_deps(cache_dir)
+            with (
+                mock.patch.object(bench, "_download_bytes", side_effect=fake_download_bytes),
+                mock.patch.object(bench, "_download_file", side_effect=fake_download),
+            ):
+                compila_src, finu_path, lc_dir = bench.fetch_pinned_deps(cache_dir)
 
+            self.assertEqual(compila_src, cache_dir / "luaucompila" / "Source")
+            self.assertTrue((compila_src / "init.luau").is_file())
+            self.assertTrue((compila_src / "BakedVM" / "init.luau").is_file())
             self.assertEqual(finu_path, cache_dir / "fin" / "Finu" / "Source.luau")
             self.assertEqual(lc_dir, cache_dir / "luauception")
 
+            self.assertEqual(
+                tar_urls,
+                [f"https://codeload.github.com/vantoanvh/LuauCompila/tar.gz/{bench.PINNED_LUAUCOMPILA_SHA}"],
+            )
             expected_urls = [
                 f"https://raw.githubusercontent.com/SovereignSatellite/Fin/{bench.PINNED_FIN_SHA}/Finu/Source.luau",
                 f"https://github.com/RadiatedExodus/LuauCeption/releases/download/{bench.PINNED_LC_VERSION}/Luau.LuauCeption.Full.{bench.PINNED_LC_VERSION}.luau",
@@ -249,12 +273,156 @@ class BenchmarkChartTests(unittest.TestCase):
 
         def fake_run(cmd, *, cwd=None, **_kwargs):
             seen_cwds.append(cwd)
-            return mock.Mock(returncode=0, stdout='{"status":"ok","checked":{"vm":13}}\n', stderr="")
+            return mock.Mock(returncode=0, stdout='{"status":"ok","checked":{"vm":186}}\n', stderr="")
 
-        with mock.patch.object(bench.subprocess, "run", side_effect=fake_run):
-            bench.verify_suite(None, None)
+        with (
+            mock.patch.object(bench, "_stage_bench_inputs"),
+            mock.patch.object(bench.subprocess, "run", side_effect=fake_run),
+        ):
+            bench.verify_suite(None, None, None)
 
         self.assertEqual(seen_cwds, [bench.ROOT, bench.ROOT])
+
+    def test_category_rollups_luaucompila_and_anti_game_cliff_validator(self) -> None:
+        rows = []
+        for cat in ("calls", "tables", "loops"):
+            for i in range(8):
+                rows.append(
+                    {
+                        "name": f"{cat}/w{i}",
+                        "category": cat,
+                        "host": {"status": "ok", "p50Ms": 0.1},
+                        "ouro": {"status": "ok", "p50Ms": 0.8},
+                        "luaucompila_vm": {"status": "ok", "p50Ms": 0.9},
+                        "luaucompila_baked": {"status": "ok", "p50Ms": 0.6},
+                    }
+                )
+        sample = {
+            "meta": {
+                "luau_version": "0.750",
+                "ouro_version": "0.3.0",
+                "luaucompila_ref": "7bdfafc",
+                "cpu": "Test CPU",
+                "footprint": {
+                    "ouro": {"files": 41, "bytes": 1100000},
+                    "luaucompila_vm": {"files": 19, "bytes": 576481},
+                    "luaucompila_baked": {"files": 138, "bytes": 10698795},
+                },
+            },
+            "modes": {
+                "interp": {
+                    "categories": ["calls", "tables", "loops"],
+                    "vm": rows,
+                    "compile": [
+                        {
+                            "name": "src/Internal/Parser.luau",
+                            "ouro": {"status": "ok", "p50Ms": 8.0},
+                            "luaucompila": {"status": "ok", "p50Ms": 7.0},
+                        }
+                    ],
+                    "cold_load_run": {
+                        "name": "cold-load-run",
+                        "ouro": {"status": "ok", "p50Ms": 0.08},
+                        "luaucompila_vm": {"status": "ok", "p50Ms": 0.12},
+                    },
+                }
+            },
+        }
+        full_svg, small_svg, _, _ = chart.render_mode_svgs(sample, mode="interp")
+        self.assertTrue(ET.fromstring(full_svg).tag.endswith("svg"))
+        self.assertTrue(ET.fromstring(small_svg).tag.endswith("svg"))
+        self.assertIn("VM execution (by category)", full_svg)
+        self.assertIn("Ouro vs LuauCompila", small_svg)
+        self.assertIn("Headless Luau 0.750", small_svg)
+        self.assertIn("10.20 MiB", full_svg)
+        self.assertNotIn("—", full_svg)
+        self.assertNotIn("—", small_svg)
+        for text_el in ET.fromstring(full_svg).iter():
+            if text_el.tag.endswith("text") and text_el.attrib.get("class") == "tm s95":
+                self.assertLessEqual(len("".join(text_el.itertext())), 150)
+        self.assertGreaterEqual(_contrast_against_white(chart.PARTICIPANT_COLORS["luaucompila_baked"]), 4.5)
+
+        valid_pairs = [{"id": f"perturb/p{i}", "ratio": 1.4} for i in range(18)]
+        valid_guarded = [{"id": f"perturb/p{i}", "ratio": 1.9} for i in range(18)]
+        bench.check_anti_game_payload(
+            {"status": "ok", "expectedCount": 18, "pairs": valid_pairs, "guardedPairs": valid_guarded}
+        )
+        # Empty / incomplete payloads must fail (BENCH-02)
+        with self.assertRaises(RuntimeError):
+            bench.check_anti_game_payload({"status": "ok", "pairs": [], "guardedPairs": []})
+        with self.assertRaises(RuntimeError):
+            bench.check_anti_game_payload(
+                {
+                    "status": "ok",
+                    "expectedCount": 18,
+                    "pairs": valid_pairs,
+                    "guardedPairs": [{"id": "perturb/cliff", "ratio": 3.1}] + valid_guarded[1:],
+                }
+            )
+        # _aggregate_rounds joins by ID, preserves failures, and takes min of minMs (BENCH-01)
+        agg = bench._aggregate_rounds(
+            [
+                {
+                    "categories": ["calls"],
+                    "vm": [
+                        {"name": "b", "category": "calls", "ouro": {"status": "ok", "p50Ms": 2.0, "minMs": 1.8}},
+                        {"name": "a", "category": "calls", "ouro": {"status": "error", "error": "boom"}},
+                    ],
+                },
+                {
+                    "categories": ["calls"],
+                    "vm": [
+                        {"name": "a", "category": "calls", "ouro": {"status": "ok", "p50Ms": 1.0, "minMs": 0.9}},
+                        {"name": "b", "category": "calls", "ouro": {"status": "ok", "p50Ms": 3.0, "minMs": 2.5}},
+                    ],
+                },
+            ]
+        )
+        by_name = {row["name"]: row for row in agg["vm"]}
+        self.assertEqual(by_name["b"]["ouro"]["minMs"], 1.8)
+        self.assertNotEqual(by_name["a"]["ouro"]["status"], "ok")
+
+        # F21: REAL_COMPILE_CORPORA compiles internal src/Internal/Compiler.luau (not thin facade)
+        self.assertIn("src/Internal/Compiler.luau", [rel for rel, _ in bench.REAL_COMPILE_CORPORA])
+        # F22: _aggregate_rounds aggregates cold_load_run, deserialize, and sandbox_cold + format_comparison tolerates DNF
+        agg_all = bench._aggregate_rounds(
+            [
+                {
+                    "categories": [],
+                    "vm": [{"name": "x", "ouro": {"status": "error", "error": "fail"}, "ouro_guarded": {"status": "ok", "p50Ms": 2.0}}],
+                    "deserialize": [{"name": "r10", "deserialize": {"status": "ok", "p50Ms": 4.0, "minMs": 3.5}}],
+                    "cold_load_run": {"ouro": {"status": "ok", "p50Ms": 1.0, "minMs": 0.9}},
+                    "sandbox_cold": {"ouro_run_source": {"status": "ok", "p50Ms": 2.0, "minMs": 1.8}},
+                },
+                {
+                    "categories": [],
+                    "vm": [{"name": "x", "ouro": {"status": "ok", "p50Ms": 1.0}, "ouro_guarded": {"status": "ok", "p50Ms": 4.0}}],
+                    "deserialize": [{"name": "r10", "deserialize": {"status": "ok", "p50Ms": 6.0, "minMs": 3.2}}],
+                    "cold_load_run": {"ouro": {"status": "ok", "p50Ms": 3.0, "minMs": 0.7}},
+                    "sandbox_cold": {"ouro_run_source": {"status": "ok", "p50Ms": 4.0, "minMs": 1.5}},
+                },
+            ]
+        )
+        self.assertAlmostEqual(agg_all["deserialize"][0]["deserialize"]["p50Ms"], 5.0)
+        self.assertAlmostEqual(agg_all["deserialize"][0]["deserialize"]["minMs"], 3.2)
+        self.assertAlmostEqual(agg_all["cold_load_run"]["ouro"]["p50Ms"], 2.0)
+        self.assertAlmostEqual(agg_all["cold_load_run"]["ouro"]["minMs"], 0.7)
+        self.assertAlmostEqual(agg_all["sandbox_cold"]["ouro_run_source"]["p50Ms"], 3.0)
+        dnf_report = bench.format_comparison(
+            {"modes": {"interp": {"vm": [{"name": "x", "ouro": {"status": "error", "error": "e"}, "ouro_guarded": {"status": "ok", "p50Ms": 2.0}}]}}},
+            {"modes": {"interp": {"vm": [{"name": "x", "ouro": {"status": "ok", "p50Ms": 1.0}, "ouro_guarded": {"status": "ok", "p50Ms": 2.0}}]}}},
+        )
+        self.assertIn("DNF", dnf_report)
+        # Q03: check_anti_game_payload enforces host-normalized normRatio <= 2.0x
+        with self.assertRaises(RuntimeError):
+            bench.check_anti_game_payload(
+                {
+                    "status": "ok",
+                    "expectedCount": 18,
+                    "pairs": [{"id": "perturb/norm_cliff", "ratio": 2.1, "normRatio": 2.2}] + valid_pairs[1:],
+                    "guardedPairs": valid_guarded,
+                }
+            )
 
 
 if __name__ == "__main__":

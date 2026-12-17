@@ -1,8 +1,12 @@
 --!optimize 2
--- Portable comparative benchmark suite for Ouro (pipeline, O2 compilation, cold startup,
--- and 13 warm VM workloads across Host Luau, Ouro unbounded, Ouro guarded, and optional Finu / LuauCeption).
--- Run directly with `luau --codegen -O2 docs/benchmarks/run.luau` for human tables,
--- or pass `--json` (used by `docs/benchmarks/bench.py`) for structured JSON output.
+-- Portable comparative benchmark suite for Ouro:
+-- 9 categories (~186 workloads), 18 anti-gaming semantic perturbation pairs,
+-- real-source + synthetic O2 compilation (with byte-parity vs luau-compile 0.750),
+-- bytecode deserialize/load, and cold startup across:
+--   Host Luau, Ouro, Ouro (guarded), LuauCompila VM, LuauCompila BakedVM, Finu, and LuauCeption.
+--
+-- Run directly with `luau -O2 docs/benchmarks/run.luau` for human tables,
+-- or invoke via `docs/benchmarks/bench.py` (`--verify`, `--anti-game`, `--quick`, `--json`).
 
 local function tryRequire(mod: string): (boolean, any)
 	return pcall(require, mod)
@@ -15,36 +19,62 @@ end
 
 local VM = Ouro.VM
 local Compiler = Ouro.Compiler
-local LexerOk, Lexer = tryRequire("@ouro/src/Lexer")
-local ParserOk, Parser = tryRequire("@ouro/src/Parser")
-local CodecOk, BytecodeCodec = tryRequire("@ouro/src/BytecodeCodec")
-local DefsOk, BytecodeDefs = tryRequire("@ouro/src/BytecodeDefs")
+local LexerOk, Lexer = tryRequire("@ouro/src/Internal/Lexer")
+local ParserOk, Parser = tryRequire("@ouro/src/Internal/Parser")
+local CodecOk, BytecodeCodec = tryRequire("@ouro/src/Internal/BytecodeCodec")
+local DefsOk, BytecodeDefs = tryRequire("@ouro/src/Internal/BytecodeDefs")
 if not LexerOk then
-	Lexer = require("../../src/Lexer")
+	Lexer = require("../../src/Internal/Lexer")
 end
 if not ParserOk then
-	Parser = require("../../src/Parser")
+	Parser = require("../../src/Internal/Parser")
 end
 if not CodecOk then
-	BytecodeCodec = require("../../src/BytecodeCodec")
+	BytecodeCodec = require("../../src/Internal/BytecodeCodec")
 end
 if not DefsOk then
-	BytecodeDefs = require("../../src/BytecodeDefs")
+	BytecodeDefs = require("../../src/Internal/BytecodeDefs")
 end
 
-local okLc, LC: any = tryRequire("@lc/Full")
+local Workloads = require("./workloads")
+local okInputs, StagedInputs: any = tryRequire("./_bench_inputs")
+local okCompila, Compila: any = tryRequire("@luaucompila")
+local okCompilaBaked, CompilaBaked: any = tryRequire("@luaucompila_baked")
 local okFinu, Finu: any = tryRequire("@finu")
+local okLc, LC: any = tryRequire("@lc/Full")
+local coldSrc = "local s = 0; for i = 1, 1000 do s += i end; return s"
+local precompiledLcColdBc: string? = if okLc then select(2, pcall(LC.luau_compile, coldSrc, 2, 1, 0, 0)) else nil
+if type(precompiledLcColdBc) ~= "string" then
+	precompiledLcColdBc = nil
+end
 
 local cliArgs = { ... }
 local jsonMode = false
 local verifyMode = false
+local antiGameMode = false
+local quickMode = false
+local skipBaked = false
 for _, a in cliArgs do
 	if a == "--json" then
 		jsonMode = true
 	elseif a == "--verify" then
 		verifyMode = true
+	elseif a == "--anti-game" then
+		antiGameMode = true
+	elseif a == "--quick" then
+		quickMode = true
+	elseif a == "--no-baked" then
+		skipBaked = true
 	end
 end
+if skipBaked then
+	okCompilaBaked = false
+	CompilaBaked = nil
+end
+
+local refBytecodes: { [string]: string } = if okInputs and type(StagedInputs.refBytecodes) == "table"
+	then StagedInputs.refBytecodes
+	else {}
 
 local function nowMs(): number
 	return os.clock() * 1000
@@ -84,225 +114,8 @@ local function firstLine(err: any): string
 	return string.match(s, "[^\r\n]+") or s
 end
 
-local runtimeUnit = "do local x=1; local function f(y) return x+y end; x=f(x); if x>1 then x+=1 end end\n"
-local typesUnit = "type Item<T,U...> = {value:T,call:(T,U...)->(T,U...)}\n"
-
--- 1. O2 Compilation (5 corpora) + Ouro pipeline breakdown
-local compileCases = {
-	{
-		name = "tiny-120B",
-		desc = "small loop chunk",
-		iters = 7,
-		src = "local s = 0; for i = 1, 100 do s += i * 2 end; return s\n",
-	},
-	{
-		name = "runtime-10KiB",
-		desc = "10 KiB runtime code",
-		iters = 7,
-		src = makeCorpus(runtimeUnit, 10 * 1024),
-	},
-	{
-		name = "runtime-50KiB",
-		desc = "50 KiB runtime code",
-		iters = 7,
-		src = makeCorpus(runtimeUnit, 50 * 1024),
-	},
-	{
-		name = "runtime-250KiB",
-		desc = "250 KiB runtime code",
-		iters = 5,
-		src = makeCorpus(runtimeUnit, 250 * 1024),
-	},
-	{
-		name = "types-50KiB",
-		desc = "50 KiB generics & types",
-		iters = 7,
-		src = makeCorpus(typesUnit, 50 * 1024),
-	},
-}
-
-local compileResults = {}
-for _, c in compileCases do
-	local bcCheck = assert(Ouro.compile(c.src, { optimizationLevel = 2, debugLevel = 1 }))
-	assert(string.byte(bcCheck, 1) ~= 0, "Ouro compile failed on " .. c.name)
-
-	local ouroP50, ouroMin = bench(c.iters, 2, function()
-		Ouro.compile(c.src, { optimizationLevel = 2, debugLevel = 1 })
-	end)
-	local lexP50 = bench(c.iters, 1, function()
-		local l = Lexer.new(c.src)
-		local tok = l:next()
-		while tok ~= 0 do
-			tok = l:next()
-		end
-	end)
-	local parseP50 = bench(c.iters, 1, function()
-		Parser.parse(c.src)
-	end)
-	local ast = Parser.parse(c.src)
-	local compileOnlyO2P50 = bench(c.iters, 1, function()
-		Compiler.compile(ast, { optimizationLevel = 2, debugLevel = 1 })
-	end)
-
-	local row: { [string]: any } = {
-		name = c.name,
-		desc = c.desc,
-		bytes = #c.src,
-		bytecodeBytes = #bcCheck,
-		lex_p50_ms = lexP50,
-		parse_p50_ms = parseP50,
-		compile_only_o2_p50_ms = compileOnlyO2P50,
-		ouro = { status = "ok", p50Ms = ouroP50, minMs = ouroMin },
-	}
-	if okLc then
-		local lbcCheck = LC.luau_compile(c.src, 2, 1, 0, 0)
-		assert(string.byte(lbcCheck, 1) ~= 0, "LC compile failed on " .. c.name)
-		local lcP50, lcMin = bench(c.iters, 1, function()
-			LC.luau_compile(c.src, 2, 1, 0, 0)
-		end)
-		row.luauception = { status = "ok", p50Ms = lcP50, minMs = lcMin }
-	end
-	table.insert(compileResults, row)
-end
-
--- 2. Bytecode deserialize & loadBytecode
-local deserializeResults = {}
-for _, kib in { 10, 50, 250 } do
-	local src = makeCorpus(runtimeUnit, kib * 1024)
-	local bc = assert(Ouro.compile(src, { optimizationLevel = 2, debugLevel = 1 }))
-	local iters = if kib >= 250 then 5 else 9
-	local deserP50, deserMin = bench(iters, 2, function()
-		local pm = assert(BytecodeCodec.deserialize(bc))
-		assert(#pm.protos > 0, "deserialize protos empty")
-	end)
-	local loadP50, loadMin = bench(iters, 2, function()
-		local fn = assert(VM.loadBytecode(bc))
-		assert(type(fn) == "function", "loadBytecode did not return function")
-	end)
-	table.insert(deserializeResults, {
-		name = "runtime-" .. tostring(kib) .. "KiB",
-		bytecodeBytes = #bc,
-		deserialize = { status = "ok", p50Ms = deserP50, minMs = deserMin },
-		loadBytecode = { status = "ok", p50Ms = loadP50, minMs = loadMin },
-	})
-end
-
--- 3. Warm VM Execution (13 workloads)
-local vmWorkloads = {
-	{
-		name = "vm-suite",
-		desc = "mixed loop/fib/meta/co",
-		iters = 7,
-		src = [[
-return function()
-	local function sumLoop(n) local s = 0 for i = 1, n do s += (i * 3 - 1) % 97 end return s end
-	local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
-	local function closures(n)
-		local total = 0
-		for i = 1, n do
-			local x = i
-			local f = function(y) x += y return x end
-			total += f(2) + f(3)
-		end
-		return total
-	end
-	local function tablesAndMeta(n)
-		local mt = { __add = function(a, b) return setmetatable({ v = a.v + b.v }, getmetatable(a)) end }
-		local acc = setmetatable({ v = 0 }, mt)
-		for i = 1, n do acc = acc + setmetatable({ v = i }, mt) end
-		return acc.v
-	end
-	local function coroutines(n)
-		local co = coroutine.create(function() for i = 1, n do coroutine.yield(i * 2) end return 999 end)
-		local s = 0
-		while true do
-			local ok, v = coroutine.resume(co)
-			if not ok then error(v) end
-			s += v
-			if coroutine.status(co) == "dead" then break end
-		end
-		return s
-	end
-	return sumLoop(20000) + fib(18) + closures(2000) + tablesAndMeta(1000) + coroutines(500)
-end
-]],
-	},
-	{
-		name = "arith-100k",
-		desc = "100k arithmetic loop",
-		iters = 7,
-		src = [[ return function() local s = 0 for i = 1, 100000 do s = s + (i * 3 - 1) % 97 end return s end ]],
-	},
-	{
-		name = "fib-24",
-		desc = "recursive fib(24)",
-		iters = 5,
-		src = [[ return function() local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end return fib(24) end ]],
-	},
-	{
-		name = "closures-20k",
-		desc = "20k upvalue closures",
-		iters = 7,
-		src = [[ return function() local total = 0 for i = 1, 20000 do local x = i local function add(y) x += y return x end total += add(2) + add(3) end return total end ]],
-	},
-	{
-		name = "tables-meta-5k",
-		desc = "5k metatable & method ops",
-		iters = 7,
-		src = [[ return function() local mt = {} mt.__index = mt function mt:add(v) return setmetatable({ v = self.v + v }, mt) end mt.__add = function(a, b) return setmetatable({ v = a.v + b.v }, mt) end local acc = setmetatable({ v = 0 }, mt) for i = 1, 5000 do acc = (acc + setmetatable({ v = i }, mt)):add(1) end return acc.v end ]],
-	},
-	{
-		name = "imports-20k",
-		desc = "20k math builtins & imports",
-		iters = 7,
-		src = [[ return function() local s = 0 for i = 1, 20000 do s += math.floor(math.abs(math.sin(i)) * 100) + math.max(i % 7, 3) end return s end ]],
-	},
-	{
-		name = "globals-20k",
-		desc = "20k global reads & writes",
-		iters = 7,
-		src = [[ return function() g = 0 for i = 1, 20000 do g = g + i end return g end ]],
-	},
-	{
-		name = "pcall-2k",
-		desc = "2k protected calls (25% throw)",
-		iters = 7,
-		src = [[ return function() local function f(i) if i % 4 == 0 then error("boom") end return i * 2 end local okc, sum = 0, 0 for i = 1, 2000 do local ok, r = pcall(f, i) if ok then okc += 1 sum += r end end return okc * 1000000 + sum end ]],
-	},
-	{
-		name = "forin-gen-20k",
-		desc = "20k ipairs table scans",
-		iters = 7,
-		src = [[ return function() local t = table.create(200) for i = 1, 200 do t[i] = i end local s = 0 for _ = 1, 100 do for i, v in ipairs(t) do s += i + v end end return s end ]],
-	},
-	{
-		name = "quicksort-2k",
-		desc = "quicksort 2,000 numbers",
-		iters = 7,
-		src = [[ return function() local a = table.create(2000) local x = 12345 for i = 1, 2000 do x = (x * 1103515245 + 12345) % 2147483648 a[i] = x end local function qs(lo, hi) if lo >= hi then return end local p = a[(lo + hi) // 2] local i, j = lo, hi while i <= j do while a[i] < p do i += 1 end while a[j] > p do j -= 1 end if i <= j then a[i], a[j] = a[j], a[i] i += 1 j -= 1 end end if lo < j then qs(lo, j) end if i < hi then qs(i, hi) end end qs(1, 2000) return a[1] + a[1000] + a[2000] end ]],
-	},
-	{
-		name = "string-ops-10k",
-		desc = "10k concat & string calls",
-		iters = 7,
-		src = [[ return function() local s = 0 for i = 1, 10000 do local str = "item_" .. tostring(i) .. "_val" s += #str + (string.byte(str, 6) or 0) + #string.sub(str, 1, 7) end return s end ]],
-	},
-	{
-		name = "varargs-10k",
-		desc = "10k vararg select loops",
-		iters = 7,
-		src = [[ return function() local function sum(...) local n = select("#", ...) local s = 0 for i = 1, n do s += select(i, ...) end return s end local t = 0 for i = 1, 10000 do t += sum(i, i + 1, i + 2, i + 3) end return t end ]],
-	},
-	{
-		name = "table-dict-20k",
-		desc = "20k dictionary field ops",
-		iters = 7,
-		src = [[ return function() local t = { a = 1, b = 2, c = 3, d = 4 } local s = 0 for i = 1, 20000 do t.a = (t.b + i) % 1000 t.b = (t.c + t.a) % 1000 t.c = (t.d + t.b) % 1000 t.d = (t.a + t.c) % 1000 s += t.d end return s end ]],
-	},
-}
-
 local function makeStdEnv(): { [string]: any }
-	return {
+	local env: { [string]: any } = {
 		assert = assert,
 		error = error,
 		getmetatable = getmetatable,
@@ -319,6 +132,7 @@ local function makeStdEnv(): { [string]: any }
 		tonumber = tonumber,
 		tostring = tostring,
 		type = type,
+		typeof = typeof,
 		unpack = table.unpack,
 		xpcall = xpcall,
 		bit32 = bit32,
@@ -330,17 +144,22 @@ local function makeStdEnv(): { [string]: any }
 		utf8 = utf8,
 		vector = vector,
 	}
+	env._G = env
+	return env
 end
 
 local LOP_NOP = BytecodeDefs.Opcodes.LOP_NOP
 local LOP_CALL = BytecodeDefs.Opcodes.LOP_CALL
 local LOP_CALLFB = BytecodeDefs.Opcodes.LOP_CALLFB
 local LOP_FASTPCALL = BytecodeDefs.Opcodes.LOP_FASTPCALL
+local LOP_FASTCALL = BytecodeDefs.Opcodes.LOP_FASTCALL
+local LOP_FASTCALL1 = BytecodeDefs.Opcodes.LOP_FASTCALL1
+local LOP_FASTCALL2 = BytecodeDefs.Opcodes.LOP_FASTCALL2
+local LOP_FASTCALL2K = BytecodeDefs.Opcodes.LOP_FASTCALL2K
+local LOP_FASTCALL3 = BytecodeDefs.Opcodes.LOP_FASTCALL3
 local OP_LENGTHS = BytecodeDefs.opLengths
 
--- Lower Ouro's v14 bytecode to Luau v9 for Finu (`BYTECODE_VERSION = 9`, `TYPE_VERSION = 3`).
--- Replaces v11+ CALLFB (+aux) and v13+ FASTPCALL with CALL + NOP and NOP so instruction offsets
--- stay unchanged and Finu elides the NOPs during translation with zero runtime overhead.
+-- Lower 0.750 v14 bytecode to Luau v9 for Finu (`BYTECODE_VERSION = 9`, `TYPE_VERSION = 3`).
 local function toFinuBuffer(bc: string): buffer
 	local pm = assert(BytecodeCodec.deserialize(bc))
 	local v9Protos = table.create(#pm.protos)
@@ -357,6 +176,20 @@ local function toFinuBuffer(bc: string): buffer
 				code[i + 1] = LOP_NOP
 			elseif op == LOP_FASTPCALL then
 				code[i] = LOP_NOP
+			elseif
+				(
+					op == LOP_FASTCALL
+					or op == LOP_FASTCALL1
+					or op == LOP_FASTCALL2
+					or op == LOP_FASTCALL2K
+					or op == LOP_FASTCALL3
+				) and bit32.band(bit32.rshift(word, 8), 0xff) > 93
+			then
+				-- NOP post-v9 builtin fastcalls (e.g. LBF_TABLE_CREATE=133, LBF_TABLE_CLEAR=134) so execution falls through to standard CALL.
+				code[i] = LOP_NOP
+				if step == 2 then
+					code[i + 1] = LOP_NOP
+				end
 			end
 			i += step
 		end
@@ -369,6 +202,22 @@ local function toFinuBuffer(bc: string): buffer
 	v9Mod.protos = v9Protos
 	local v9Bc = assert(BytecodeCodec.serialize(v9Mod))
 	return buffer.fromstring(v9Bc)
+end
+
+local function loadCompilaMachine(machine: any, bc: string): () -> any
+	local settings = machine.NewSettings()
+	settings.VectorCtor = vector.create
+	settings.VectorSize = 3
+	local main = machine.Load(bc, makeStdEnv(), settings)
+	return main()
+end
+
+local function getWorkloadBytecode(id: string, src: string): string
+	local ref = refBytecodes[id]
+	if type(ref) == "string" and #ref > 0 then
+		return ref
+	end
+	return assert(Ouro.compile(src, { optimizationLevel = 2, debugLevel = 1 }))
 end
 
 local function encodeJson(val: any): string
@@ -429,189 +278,748 @@ local function encodeJson(val: any): string
 	return "null"
 end
 
-if verifyMode then
-	for _, c in compileCases do
-		local bc = assert(Ouro.compile(c.src, { optimizationLevel = 2, debugLevel = 1 }))
-		assert(string.byte(bc, 1) ~= 0, "Ouro compile failed on " .. c.name)
-		if okLc then
-			local lbc = LC.luau_compile(c.src, 2, 1, 0, 0)
-			assert(string.byte(lbc, 1) ~= 0, "LC compile failed on " .. c.name)
+-- Build active workload list (full 186 workloads or 18-workload --quick subset)
+local activeWorkloads = {}
+if quickMode then
+	local perCat: { [string]: number } = {}
+	for _, w in Workloads.workloads do
+		local c = perCat[w.category] or 0
+		if c < 2 then
+			perCat[w.category] = c + 1
+			table.insert(activeWorkloads, w)
 		end
 	end
+else
+	activeWorkloads = Workloads.workloads
+end
 
-	local rt10Src = makeCorpus(runtimeUnit, 10 * 1024)
-	local rt10Bc = assert(Ouro.compile(rt10Src, { optimizationLevel = 2, debugLevel = 1 }))
-	local pm = assert(BytecodeCodec.deserialize(rt10Bc))
-	assert(#pm.protos > 0, "deserialize protos empty")
-	local rtFn = assert(VM.loadBytecode(rt10Bc))
-	assert(type(rtFn) == "function", "loadBytecode did not return function")
+-- Build compilation corpora (real Ouro source files + synthetic stress corpora)
+local runtimeUnit = "do local x=1; local function f(y) return x+y end; x=f(x); if x>1 then x+=1 end end\n"
+local typesUnit = "type Item<T,U...> = {value:T,call:(T,U...)->(T,U...)}\n"
+local compileCases: { { name: string, desc: string, iters: number, src: string, refBc: string? } } = {}
+if okInputs and type(StagedInputs.realCorpora) == "table" then
+	for _, rc in StagedInputs.realCorpora do
+		table.insert(compileCases, {
+			name = rc.name,
+			desc = rc.desc,
+			iters = if quickMode then 3 else 5,
+			src = rc.src,
+			refBc = rc.refBc,
+		})
+	end
+end
+table.insert(compileCases, {
+	name = "tiny-120B",
+	desc = "small loop chunk",
+	iters = if quickMode then 3 else 7,
+	src = "local s = 0; for i = 1, 100 do s += i * 2 end; return s\n",
+	refBc = refBytecodes["compile:tiny-120B"],
+})
+table.insert(compileCases, {
+	name = "runtime-10KiB",
+	desc = "10 KiB runtime code",
+	iters = if quickMode then 3 else 5,
+	src = makeCorpus(runtimeUnit, 10 * 1024),
+	refBc = refBytecodes["compile:runtime-10KiB"],
+})
+table.insert(compileCases, {
+	name = "runtime-50KiB",
+	desc = "50 KiB runtime code",
+	iters = if quickMode then 3 else 5,
+	src = makeCorpus(runtimeUnit, 50 * 1024),
+	refBc = refBytecodes["compile:runtime-50KiB"],
+})
+table.insert(compileCases, {
+	name = "types-50KiB",
+	desc = "50 KiB generics & types",
+	iters = if quickMode then 3 else 5,
+	src = makeCorpus(typesUnit, 50 * 1024),
+	refBc = refBytecodes["compile:types-50KiB"],
+})
 
-	local lcExpectedDNF = 0
-	for _, w in vmWorkloads do
-		local bc = assert(Ouro.compile(w.src, { optimizationLevel = 2 }))
-		local hostLoader = (loadstring :: any) :: (string, string?) -> () -> () -> any
-		local hostFn = hostLoader(w.src, "=" .. w.name)()
-		local expected = hostFn()
+local hostLoader = (loadstring :: any) :: (string, string?) -> () -> () -> any
+local function loadHostFn(id: string, src: string): () -> any
+	local chunk = hostLoader(src, "=" .. id)
+	if string.find(id, "global", 1, true) then
+		setfenv(chunk :: any, makeStdEnv())
+	end
+	return chunk()
+end
+local ouroCompileOpts = table.freeze({ optimizationLevel = 2, debugLevel = 1 })
+local compilaCompileOpts = { optimizationLevel = 2, debugLevel = 1 }
 
-		local ouroChunk = assert(VM.loadBytecode(bc, { name = "=" .. w.name }))
-		local ouroFn = (ouroChunk :: any)()
-		assert(ouroFn() == expected, w.name .. " Ouro mismatch")
-
-		local guardChunk = assert(VM.loadBytecode(bc, {
-			name = "=" .. w.name .. "_guarded",
-			instructionLimit = 50_000_000,
-		}))
-		local guardFn = (guardChunk :: any)()
-		assert(guardFn() == expected, w.name .. " Ouro guarded mismatch")
-
-		local isSafe = w.name ~= "globals-20k"
-		if okFinu then
-			local finuBuf = toFinuBuffer(bc)
-			local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
-			local finuFn = finuChunk()
-			assert(finuFn() == expected, w.name .. " Finu mismatch")
+local function runLuauCeptionOnce(src: string, name: string, isSafe: boolean): (boolean, any)
+	return pcall(function()
+		local lbc = LC.luau_compile(src, 2, 1, 0, 0)
+		assert(string.byte(lbc, 1) ~= 0, "LC compile failed")
+		local cfns = LC.wasm.cfns
+		local macros = LC.macros
+		local cstr = LC.wasm.cstr
+		local L = cfns.luaL_newstate()
+		cfns.luaL_openlibs(L)
+		if isSafe then
+			cfns.luaL_sandbox(L)
 		end
+		local bPtr, cPtr = cstr(lbc), cstr("=" .. name)
+		local loadRc = cfns.luau_load(L, cPtr, bPtr, #lbc, 0)
+		cfns.free(bPtr)
+		cfns.free(cPtr)
+		if loadRc ~= 0 then
+			cfns.lua_close(L)
+			error("LC luau_load failed")
+		end
+		if cfns.lua_pcall(L, 0, 1, 0) ~= 0 then
+			cfns.lua_close(L)
+			error("LC chunk init failed")
+		end
+		cfns.lua_pushvalue(L, 1)
+		if cfns.lua_pcall(L, 0, 1, 0) ~= 0 then
+			cfns.lua_close(L)
+			error("LC workload call failed")
+		end
+		local v = macros.lua_tonumberx(L, -1)
+		macros.lua_pop(L, 1)
+		cfns.lua_close(L)
+		return v
+	end)
+end
 
-		if okLc then
-			local okRun, lcErr = pcall(function()
-				local lbc = LC.luau_compile(w.src, 2, 1, 0, 0)
-				local cfns = LC.wasm.cfns
-				local macros = LC.macros
-				local cstr = LC.wasm.cstr
-				local L = cfns.luaL_newstate()
-				cfns.luaL_openlibs(L)
-				if isSafe then
-					cfns.luaL_sandbox(L)
+-- ---- Mode A: Anti-gaming perturbation cliff verification ----
+if antiGameMode then
+	local maxRatio = 1.0
+	local worstId = ""
+	local maxNormRatio = 1.0
+	local worstNormId = ""
+	local pairsOut = {}
+	local guardedMaxRatio = 1.0
+	local guardedWorstId = ""
+	local guardedMaxNormRatio = 1.0
+	local guardedWorstNormId = ""
+	local guardedPairsOut = {}
+	local failures = {}
+	local threshold = 2.5
+	local normThreshold = 2.0
+	local guardedLimit = 50_000_000
+
+	local function measurePair(baseFn: () -> any, pertFn: () -> any): (number, number, number)
+		for _ = 1, 2 do
+			baseFn()
+			pertFn()
+		end
+		-- Auto-batch sub-2ms pairs so single incremental GC sweeps cannot alias onto one half.
+		local reps = 1
+		local probe0 = nowMs()
+		baseFn()
+		local probeDt = nowMs() - probe0
+		if probeDt < 2.0 then
+			reps = math.min(512, math.max(1, math.ceil(2.0 / math.max(probeDt, 0.004))))
+		end
+		local iters = 7
+		local baseTimes = table.create(iters)
+		local pertTimes = table.create(iters)
+		for i = 1, iters do
+			if i % 2 == 1 then
+				local t0 = nowMs()
+				for _ = 1, reps do
+					baseFn()
 				end
-				local bPtr, cPtr = cstr(lbc), cstr("=" .. w.name)
-				assert(cfns.luau_load(L, cPtr, bPtr, #lbc, 0) == 0, "LC luau_load failed")
-				cfns.free(bPtr)
-				cfns.free(cPtr)
-				assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC chunk init failed")
-				cfns.lua_pushvalue(L, 1)
-				assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC workload call failed")
-				local v = macros.lua_tonumberx(L, -1)
-				macros.lua_pop(L, 1)
-				cfns.lua_close(L)
-				assert(v == expected, w.name .. " LC mismatch")
-			end)
-			if not okRun then
-				if w.name == "pcall-2k" and not string.find(tostring(lcErr), "LC mismatch", 1, true) then
-					lcExpectedDNF += 1
-				else
-					error(tostring(lcErr))
+				baseTimes[i] = (nowMs() - t0) / reps
+				local t1 = nowMs()
+				for _ = 1, reps do
+					pertFn()
 				end
+				pertTimes[i] = (nowMs() - t1) / reps
+			else
+				local t1 = nowMs()
+				for _ = 1, reps do
+					pertFn()
+				end
+				pertTimes[i] = (nowMs() - t1) / reps
+				local t0 = nowMs()
+				for _ = 1, reps do
+					baseFn()
+				end
+				baseTimes[i] = (nowMs() - t0) / reps
 			end
 		end
+		local baseP50 = sampleStats(baseTimes)
+		local pertP50 = sampleStats(pertTimes)
+		local ratio = math.max(pertP50 / math.max(baseP50, 1e-6), baseP50 / math.max(pertP50, 1e-6))
+		return baseP50, pertP50, ratio
 	end
 
-	local coldSrc = "local s = 0; for i = 1, 1000 do s += i end; return s"
-	local coldBc = assert(Ouro.compile(coldSrc, { optimizationLevel = 2 }))
-	local coldBuf = buffer.fromstring(coldBc)
-	local coldOuroFn = assert(VM.loadBytecode(coldBc, { name = "=cold" }))
-	assert((coldOuroFn :: any)() == 500500, "cold-load-run Ouro mismatch")
-	local okRunSrc, runSrcVal = Ouro.run(coldSrc)
-	assert(okRunSrc and runSrcVal == 500500, "cold Ouro.run(src) mismatch")
-	local okRunBin, runBinVal = Ouro.run(coldBuf)
-	assert(okRunBin and runBinVal == 500500, "cold Ouro.run(buf) mismatch")
-	local verifySb = Ouro.sandbox()
-	local verifyFork = verifySb:fork()
-	local okForkBin, forkBinVal = verifyFork:run(coldBuf)
-	assert(okForkBin and forkBinVal == 500500, "cold sandbox:fork():run(buf) mismatch")
-	if okFinu then
-		local coldV9Buf = toFinuBuffer(coldBc)
-		assert(Finu.translate(Finu.deserialize(coldV9Buf), makeStdEnv())() == 500500, "cold Finu mismatch")
-	end
-	if okLc then
-		local coldLbc = LC.luau_compile(coldSrc, 2, 1, 0, 0)
-		assert(LC.luau_run(coldLbc, "=cold", true))
+	local function hostNormalizedRatio(baseMs: number, pertMs: number, hBaseMs: number, hPertMs: number): number
+		-- Excess cliff of the VM beyond native host Luau's own perturbation ratio.
+		-- Never penalizes the VM for being MORE uniform than host (e.g. string:byte vs string.byte).
+		local vmSigned = math.max(pertMs, 1e-6) / math.max(baseMs, 1e-6)
+		local hostSigned = math.max(hPertMs, 1e-6) / math.max(hBaseMs, 1e-6)
+		if (vmSigned >= 1 and hostSigned >= 1) or (vmSigned <= 1 and hostSigned <= 1) then
+			local vmMag = math.max(vmSigned, 1 / vmSigned)
+			local hostMag = math.max(hostSigned, 1 / hostSigned)
+			return math.max(1.0, vmMag / hostMag)
+		end
+		return math.max(vmSigned / hostSigned, hostSigned / vmSigned)
 	end
 
+	for _, pair in Workloads.perturbations do
+		local baseBc = getWorkloadBytecode(pair.id .. ":base", pair.base)
+		local pertBc = getWorkloadBytecode(pair.id .. ":perturbed", pair.perturbed)
+		local hostBase = loadHostFn(pair.id .. ":base", pair.base)
+		local hostPert = loadHostFn(pair.id .. ":perturbed", pair.perturbed)
+		local expBase = hostBase()
+		local expPert = hostPert()
+		assert(
+			expBase == expPert,
+			string.format("%s semantic mismatch: base=%s perturbed=%s", pair.id, tostring(expBase), tostring(expPert))
+		)
+		local hostBaseP50, hostPertP50, hostRatio = measurePair(hostBase, hostPert)
+
+		-- Tier-1 unguarded Ouro
+		local ouroBase = (assert(VM.loadBytecode(baseBc, { name = "=" .. pair.id .. ":base" })) :: any)()
+		local ouroPert = (assert(VM.loadBytecode(pertBc, { name = "=" .. pair.id .. ":perturbed" })) :: any)()
+		assert(ouroBase() == expBase, pair.id .. " Ouro base mismatch")
+		assert(ouroPert() == expPert, pair.id .. " Ouro perturbed mismatch")
+		local baseP50, pertP50, ratio = measurePair(ouroBase, ouroPert)
+		local normRatio = hostNormalizedRatio(baseP50, pertP50, hostBaseP50, hostPertP50)
+		if ratio > maxRatio then
+			maxRatio = ratio
+			worstId = pair.id
+		end
+		if normRatio > maxNormRatio then
+			maxNormRatio = normRatio
+			worstNormId = pair.id
+		end
+		local passed = ratio <= threshold and normRatio <= normThreshold
+		if not passed then
+			table.insert(failures, {
+				id = pair.id,
+				tier = "direct",
+				ratio = ratio,
+				normRatio = normRatio,
+				hostRatio = hostRatio,
+				baseMs = baseP50,
+				perturbedMs = pertP50,
+			})
+		end
+		table.insert(pairsOut, {
+			id = pair.id,
+			desc = pair.desc,
+			baseMs = baseP50,
+			perturbedMs = pertP50,
+			hostBaseMs = hostBaseP50,
+			hostPerturbedMs = hostPertP50,
+			hostRatio = hostRatio,
+			ratio = ratio,
+			normRatio = normRatio,
+			passed = passed,
+		})
+
+		-- Tier-2 guarded Ouro (instructionLimit = 50M)
+		local gBaseChunk =
+			assert(VM.loadBytecode(baseBc, { name = "=" .. pair.id .. ":gbase", instructionLimit = guardedLimit }))
+		local gPertChunk =
+			assert(VM.loadBytecode(pertBc, { name = "=" .. pair.id .. ":gpert", instructionLimit = guardedLimit }))
+		local gBase = (gBaseChunk :: any)()
+		local gPert = (gPertChunk :: any)()
+		assert(gBase() == expBase, pair.id .. " Ouro guarded base mismatch")
+		assert(gPert() == expPert, pair.id .. " Ouro guarded perturbed mismatch")
+		VM.resetBudget(gBaseChunk)
+		VM.resetBudget(gPertChunk)
+		local gBaseP50, gPertP50, gRatio = measurePair(function()
+			VM.resetBudget(gBaseChunk)
+			return gBase()
+		end, function()
+			VM.resetBudget(gPertChunk)
+			return gPert()
+		end)
+		local gNormRatio = hostNormalizedRatio(gBaseP50, gPertP50, hostBaseP50, hostPertP50)
+		if gRatio > guardedMaxRatio then
+			guardedMaxRatio = gRatio
+			guardedWorstId = pair.id
+		end
+		if gNormRatio > guardedMaxNormRatio then
+			guardedMaxNormRatio = gNormRatio
+			guardedWorstNormId = pair.id
+		end
+		local gPassed = gRatio <= threshold and gNormRatio <= normThreshold
+		if not gPassed then
+			table.insert(failures, {
+				id = pair.id,
+				tier = "guarded",
+				ratio = gRatio,
+				normRatio = gNormRatio,
+				hostRatio = hostRatio,
+				baseMs = gBaseP50,
+				perturbedMs = gPertP50,
+			})
+		end
+		table.insert(guardedPairsOut, {
+			id = pair.id,
+			desc = pair.desc,
+			baseMs = gBaseP50,
+			perturbedMs = gPertP50,
+			hostBaseMs = hostBaseP50,
+			hostPerturbedMs = hostPertP50,
+			hostRatio = hostRatio,
+			ratio = gRatio,
+			normRatio = gNormRatio,
+			passed = gPassed,
+		})
+	end
+
+	local status = if #failures == 0
+			and #pairsOut == #Workloads.perturbations
+			and #guardedPairsOut == #Workloads.perturbations
+		then "ok"
+		else "failed"
 	if jsonMode then
 		print(encodeJson({
-			status = "ok",
-			competitors = { finu = okFinu, luauception = okLc },
-			checked = {
-				compile = #compileCases,
-				deserialize = 1,
-				vm = #vmWorkloads,
-				cold = 1,
-				lcExpectedDNF = lcExpectedDNF,
-			},
+			status = status,
+			threshold = threshold,
+			normThreshold = normThreshold,
+			expectedCount = #Workloads.perturbations,
+			count = #pairsOut,
+			maxRatio = maxRatio,
+			worstId = worstId,
+			maxNormRatio = maxNormRatio,
+			worstNormId = worstNormId,
+			guardedCount = #guardedPairsOut,
+			guardedMaxRatio = guardedMaxRatio,
+			guardedWorstId = guardedWorstId,
+			guardedMaxNormRatio = guardedMaxNormRatio,
+			guardedWorstNormId = guardedWorstNormId,
+			failures = failures,
+			pairs = pairsOut,
+			guardedPairs = guardedPairsOut,
 		}))
 	else
 		print(
-			string.format("verify ok (compile=%d, vm=%d, lcExpectedDNF=%d)", #compileCases, #vmWorkloads, lcExpectedDNF)
+			string.format(
+				"=== ANTI-GAME PERTURBATION AUDIT (%d pairs, raw <= %.1fx, host-norm <= %.1fx) ===",
+				#pairsOut,
+				threshold,
+				normThreshold
+			)
+		)
+		for idx, r in pairsOut do
+			local gr = guardedPairsOut[idx]
+			print(
+				string.format(
+					"%-30s | direct %5.2fx / norm %5.2fx (%s) | guarded %5.2fx / norm %5.2fx (%s)",
+					r.id,
+					r.ratio,
+					r.normRatio,
+					if r.passed then "PASS" else "FAIL",
+					gr.ratio,
+					gr.normRatio,
+					if gr.passed then "PASS" else "FAIL"
+				)
+			)
+		end
+		print(
+			string.format(
+				"Max cliff: direct raw %.2fx (%s) norm %.2fx (%s), guarded raw %.2fx (%s) norm %.2fx (%s) -> %s",
+				maxRatio,
+				worstId,
+				maxNormRatio,
+				worstNormId,
+				guardedMaxRatio,
+				guardedWorstId,
+				guardedMaxNormRatio,
+				guardedWorstNormId,
+				status
+			)
+		)
+	end
+	if status ~= "ok" and not jsonMode then
+		error(
+			string.format(
+				"anti-game failed: %d perturbation pair(s) exceeded %.1fx raw / %.1fx host-normalized",
+				#failures,
+				threshold,
+				normThreshold
+			),
+			0
 		)
 	end
 	return
 end
 
-local vmResults = {}
-for _, w in vmWorkloads do
-	local bc = assert(Ouro.compile(w.src, { optimizationLevel = 2 }))
-	local hostLoader = (loadstring :: any) :: (string, string?) -> () -> () -> any
-	local hostFn = hostLoader(w.src, "=" .. w.name)()
-	local expected = hostFn()
+-- ---- Mode B: Parity & correctness verification ----
+if verifyMode then
+	local ouroParityHits = 0
+	local compilaParityHits = 0
+	local refChecked = 0
 
-	local ouroChunk = assert(VM.loadBytecode(bc, { name = "=" .. w.name }))
-	local ouroFn = (ouroChunk :: any)()
-	assert(ouroFn() == expected, w.name .. " Ouro mismatch")
-
-	local guardChunk = assert(VM.loadBytecode(bc, {
-		name = "=" .. w.name .. "_guarded",
-		instructionLimit = 50_000_000,
-	}))
-	local guardFn = (guardChunk :: any)()
-	assert(guardFn() == expected, w.name .. " Ouro guarded mismatch")
-
-	local hostP50, hostMin = bench(w.iters, 2, function()
-		hostFn()
-	end)
-	local ouroP50, ouroMin = bench(w.iters, 2, function()
-		ouroFn()
-	end)
-	for _ = 1, 2 do
-		guardFn()
-	end
-	VM.resetBudget(guardChunk)
-	local guardTimes = table.create(w.iters)
-	for i = 1, w.iters do
-		local t0 = nowMs()
-		guardFn()
-		guardTimes[i] = nowMs() - t0
-	end
-	local guardP50, guardMin = sampleStats(guardTimes)
-
-	local row: { [string]: any } = {
-		name = w.name,
-		desc = w.desc,
-		host = { status = "ok", p50Ms = hostP50, minMs = hostMin },
-		ouro = { status = "ok", p50Ms = ouroP50, minMs = ouroMin },
-		ouro_guarded = { status = "ok", p50Ms = guardP50, minMs = guardMin },
-	}
-
-	local isSafe = w.name ~= "globals-20k"
-	if okFinu then
-		local finuBuf = toFinuBuffer(bc)
-		local okRun, finuP50OrErr, finuMin = pcall(function(): (number, number)
-			local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
-			local finuFn = finuChunk()
-			assert(finuFn() == expected, w.name .. " Finu mismatch")
-			return bench(w.iters, 1, function()
-				finuFn()
+	for _, c in compileCases do
+		local bc = assert(Ouro.compile(c.src, ouroCompileOpts))
+		assert(string.byte(bc, 1) ~= 0, "Ouro compile failed on " .. c.name)
+		if c.refBc ~= nil then
+			refChecked += 1
+			if bc == c.refBc then
+				ouroParityHits += 1
+			end
+		end
+		if okCompila then
+			local cbc = buffer.tostring(Compila.Compile(c.src, compilaCompileOpts))
+			assert(string.byte(cbc, 1) ~= 0, "LuauCompila compile failed on " .. c.name)
+			if c.refBc ~= nil and cbc == c.refBc then
+				compilaParityHits += 1
+			end
+		end
+		if okLc then
+			local okL = pcall(function()
+				local lbc = LC.luau_compile(c.src, 2, 1, 0, 0)
+				assert(string.byte(lbc, 1) ~= 0)
 			end)
-		end)
-		if okRun then
-			row.finu = { status = "ok", p50Ms = finuP50OrErr, minMs = finuMin }
-		else
-			row.finu = { status = "error", error = firstLine(finuP50OrErr) }
+			-- LuauCeption 0.654 may not parse 0.750 syntax in real Ouro modules; only require synthetic corpora
+			if not okL and not string.find(c.name, "^src/") then
+				error("LC compile failed on " .. c.name)
+			end
 		end
 	end
 
+	local rt10Src = makeCorpus(runtimeUnit, 10 * 1024)
+	local rt10Bc = assert(Ouro.compile(rt10Src, ouroCompileOpts))
+	local pm = assert(BytecodeCodec.deserialize(rt10Bc))
+	assert(#pm.protos > 0, "deserialize protos empty")
+	local rtFn = assert(VM.loadBytecode(rt10Bc))
+	assert(type(rtFn) == "function", "loadBytecode did not return function")
+
+	local lcDnf = 0
+	local finuDnf = 0
+	for _, w in activeWorkloads do
+		local bc = getWorkloadBytecode(w.id, w.src)
+		local hostFn = loadHostFn(w.id, w.src)
+		local expected = hostFn()
+
+		local ouroChunk = assert(VM.loadBytecode(bc, { name = "=" .. w.id }))
+		assert((ouroChunk :: any)()() == expected, w.id .. " Ouro mismatch")
+
+		local guardChunk = assert(VM.loadBytecode(bc, {
+			name = "=" .. w.id .. "_guarded",
+			instructionLimit = 50_000_000,
+		}))
+		assert((guardChunk :: any)()() == expected, w.id .. " Ouro guarded mismatch")
+
+		if okCompila then
+			local cFn = loadCompilaMachine(Compila.VM, bc)
+			assert(cFn() == expected, w.id .. " LuauCompila VM mismatch")
+		end
+		if okCompilaBaked then
+			local bFn = loadCompilaMachine(CompilaBaked, bc)
+			assert(bFn() == expected, w.id .. " LuauCompila BakedVM mismatch")
+		end
+		if okFinu then
+			local okF, fRes = pcall(function()
+				local finuBuf = toFinuBuffer(bc)
+				local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
+				return finuChunk()()
+			end)
+			if okF then
+				assert(fRes == expected, w.id .. " Finu mismatch")
+			else
+				finuDnf += 1
+			end
+		end
+		if okLc then
+			local isSafe = not string.find(w.id, "global", 1, true)
+			local okL, lRes = runLuauCeptionOnce(w.src, w.id, isSafe)
+			if okL then
+				assert(lRes == expected, w.id .. " LC mismatch")
+			else
+				lcDnf += 1
+			end
+		end
+	end
+
+	-- Also verify every perturbation pair produces identical results in Host and Ouro
+	for _, pair in Workloads.perturbations do
+		local expBase = loadHostFn(pair.id .. ":base", pair.base)()
+		local expPert = loadHostFn(pair.id .. ":perturbed", pair.perturbed)()
+		assert(expBase == expPert, pair.id .. " base/perturbed host mismatch")
+		local ob = (assert(VM.loadBytecode(getWorkloadBytecode(pair.id .. ":base", pair.base))) :: any)()()
+		local op = (assert(VM.loadBytecode(getWorkloadBytecode(pair.id .. ":perturbed", pair.perturbed))) :: any)()()
+		assert(ob == expBase and op == expPert, pair.id .. " Ouro perturbation mismatch")
+	end
+
+	local coldSrc = "local s = 0; for i = 1, 1000 do s += i end; return s"
+	local coldBc = getWorkloadBytecode("cold-load-run", coldSrc)
+	local coldBuf = buffer.fromstring(coldBc)
+	assert((assert(VM.loadBytecode(coldBc, { name = "=cold" })) :: any)() == 500500, "cold Ouro mismatch")
+	local okRunSrc, runSrcVal = Ouro.run(coldSrc)
+	assert(okRunSrc and runSrcVal == 500500, "cold Ouro.run(src) mismatch")
+	local okRunBin, runBinVal = Ouro.run(coldBuf)
+	assert(okRunBin and runBinVal == 500500, "cold Ouro.run(buf) mismatch")
+	local verifySb = Ouro.sandbox()
+	local okForkBin, forkBinVal = verifySb:fork():run(coldBuf)
+	assert(okForkBin and forkBinVal == 500500, "cold sandbox:fork():run(buf) mismatch")
+	if okCompila then
+		local settings = Compila.VM.NewSettings()
+		settings.VectorCtor = vector.create
+		settings.VectorSize = 3
+		assert(Compila.VM.Load(coldBc, makeStdEnv(), settings)() == 500500, "cold Compila VM mismatch")
+	end
+	if okFinu then
+		assert(Finu.translate(Finu.deserialize(toFinuBuffer(coldBc)), makeStdEnv())() == 500500, "cold Finu mismatch")
+	end
 	if okLc then
-		local okRun, lcP50OrErr, lcMin = pcall(function(): (number, number)
+		assert(LC.luau_run(LC.luau_compile(coldSrc, 2, 1, 0, 0), "=cold", true))
+	end
+
+	if jsonMode then
+		print(encodeJson({
+			status = "ok",
+			competitors = {
+				luaucompila = okCompila,
+				luaucompila_baked = okCompilaBaked,
+				finu = okFinu,
+				luauception = okLc,
+			},
+			checked = {
+				compile = #compileCases,
+				compileRefChecked = refChecked,
+				ouroByteParity = ouroParityHits,
+				luaucompilaByteParity = compilaParityHits,
+				deserialize = 1,
+				vm = #activeWorkloads,
+				perturbations = #Workloads.perturbations,
+				cold = 1,
+				finuDnf = finuDnf,
+				lcDnf = lcDnf,
+			},
+		}))
+	else
+		print(
+			string.format(
+				"verify ok (compile=%d parity=%d/%d, vm=%d, perturbations=%d, finuDnf=%d, lcDnf=%d)",
+				#compileCases,
+				ouroParityHits,
+				refChecked,
+				#activeWorkloads,
+				#Workloads.perturbations,
+				finuDnf,
+				lcDnf
+			)
+		)
+	end
+	return
+end
+
+-- ---- Mode C: Full Benchmark Execution ----
+
+-- 1. O2 Compilation (real Ouro source modules + synthetic corpora)
+local compileResults = {}
+for _, c in compileCases do
+	local bcCheck = assert(Ouro.compile(c.src, ouroCompileOpts))
+	assert(string.byte(bcCheck, 1) ~= 0, "Ouro compile failed on " .. c.name)
+
+	local ouroP50, ouroMin = bench(c.iters, 2, function()
+		Ouro.compile(c.src, ouroCompileOpts)
+	end)
+	local lexP50 = bench(c.iters, 1, function()
+		local l = Lexer.new(c.src)
+		local tok = l:next()
+		while tok ~= 0 do
+			tok = l:next()
+		end
+	end)
+	local parseP50 = bench(c.iters, 1, function()
+		Parser.parse(c.src)
+	end)
+	local ast = Parser.parse(c.src)
+	local compileOnlyO2P50 = bench(c.iters, 1, function()
+		Ouro.compile(ast, ouroCompileOpts)
+	end)
+
+	local row: { [string]: any } = {
+		name = c.name,
+		desc = c.desc,
+		bytes = #c.src,
+		bytecodeBytes = #bcCheck,
+		lex_p50_ms = lexP50,
+		parse_p50_ms = parseP50,
+		compile_only_o2_p50_ms = compileOnlyO2P50,
+		ouro_byte_parity = if c.refBc ~= nil then (bcCheck == c.refBc) else nil,
+		ouro = { status = "ok", p50Ms = ouroP50, minMs = ouroMin },
+	}
+	if okCompila then
+		local okC, cP50OrErr, cMin, cParity = pcall(function(): (number, number, boolean?)
+			local cbc = buffer.tostring(Compila.Compile(c.src, compilaCompileOpts))
+			assert(string.byte(cbc, 1) ~= 0, "LuauCompila compile failed")
+			local p50, mn = bench(c.iters, 2, function()
+				Compila.Compile(c.src, compilaCompileOpts)
+			end)
+			return p50, mn, if c.refBc ~= nil then (cbc == c.refBc) else nil
+		end)
+		if okC then
+			row.luaucompila = { status = "ok", p50Ms = cP50OrErr, minMs = cMin }
+			row.luaucompila_byte_parity = cParity
+		else
+			row.luaucompila = { status = "error", error = firstLine(cP50OrErr) }
+		end
+	end
+	if okLc then
+		local okL, lP50OrErr, lMin = pcall(function(): (number, number)
+			local lbcCheck = LC.luau_compile(c.src, 2, 1, 0, 0)
+			assert(string.byte(lbcCheck, 1) ~= 0, "LC compile failed")
+			return bench(c.iters, 1, function()
+				LC.luau_compile(c.src, 2, 1, 0, 0)
+			end)
+		end)
+		if okL then
+			row.luauception = { status = "ok", p50Ms = lP50OrErr, minMs = lMin }
+		else
+			row.luauception = { status = "error", error = firstLine(lP50OrErr) }
+		end
+	end
+	table.insert(compileResults, row)
+end
+
+-- 2. Bytecode deserialize & loadBytecode
+local deserializeResults = {}
+for _, kib in { 10, 50 } do
+	local src = makeCorpus(runtimeUnit, kib * 1024)
+	local bc = assert(Ouro.compile(src, ouroCompileOpts))
+	local iters = if quickMode then 3 else 7
+	local deserP50, deserMin = bench(iters, 2, function()
+		local pm = assert(BytecodeCodec.deserialize(bc))
+		assert(#pm.protos > 0)
+	end)
+	local loadP50, loadMin = bench(iters, 2, function()
+		local fn = assert(VM.loadBytecode(bc))
+		assert(type(fn) == "function")
+	end)
+	table.insert(deserializeResults, {
+		name = "runtime-" .. tostring(kib) .. "KiB",
+		bytecodeBytes = #bc,
+		deserialize = { status = "ok", p50Ms = deserP50, minMs = deserMin },
+		loadBytecode = { status = "ok", p50Ms = loadP50, minMs = loadMin },
+	})
+end
+
+-- 3. Warm VM Execution across all 9 categories (~186 workloads)
+local vmIters = if quickMode then 3 else 5
+local vmWarmup = if quickMode then 1 else 2
+local lcIters = 3
+local vmResults = {}
+
+for _, w in activeWorkloads do
+	local bc = getWorkloadBytecode(w.id, w.src)
+	local hostFn = loadHostFn(w.id, w.src)
+	local expected = hostFn()
+
+	local ouroChunk = assert(VM.loadBytecode(bc, { name = "=" .. w.id }))
+	local ouroFn = (ouroChunk :: any)()
+	assert(ouroFn() == expected, w.id .. " Ouro mismatch")
+
+	local guardChunk = assert(VM.loadBytecode(bc, {
+		name = "=" .. w.id .. "_guarded",
+		instructionLimit = 50_000_000,
+	}))
+	local guardFn = (guardChunk :: any)()
+	assert(guardFn() == expected, w.id .. " Ouro guarded mismatch")
+
+	local row: { [string]: any } = {
+		name = w.id,
+		category = w.category,
+		desc = w.desc,
+	}
+
+	-- Prepare and verify all in-process runners before timing so trials can be interleaved
+	-- with rotating execution order per iteration (eliminates sequential GC-burst bias).
+	type RunnerSlot = { key: string, fn: () -> any, times: { number }, resetBudget: (() -> ())? }
+	local runners: { RunnerSlot } = {
+		{ key = "host", fn = hostFn, times = table.create(vmIters) },
+		{ key = "ouro", fn = ouroFn, times = table.create(vmIters) },
+		{
+			key = "ouro_guarded",
+			fn = guardFn,
+			times = table.create(vmIters),
+			resetBudget = function()
+				VM.resetBudget(guardChunk)
+			end,
+		},
+	}
+
+	if okCompila then
+		local okC, cFnOrErr = pcall(function(): () -> any
+			local cFn = loadCompilaMachine(Compila.VM, bc)
+			assert(cFn() == expected, w.id .. " LuauCompila VM mismatch")
+			return cFn
+		end)
+		if okC then
+			table.insert(runners, { key = "luaucompila_vm", fn = cFnOrErr :: () -> any, times = table.create(vmIters) })
+		else
+			row.luaucompila_vm = { status = "error", error = firstLine(cFnOrErr) }
+		end
+	end
+
+	if okCompilaBaked then
+		local okB, bFnOrErr = pcall(function(): () -> any
+			local bFn = loadCompilaMachine(CompilaBaked, bc)
+			assert(bFn() == expected, w.id .. " LuauCompila BakedVM mismatch")
+			return bFn
+		end)
+		if okB then
+			table.insert(
+				runners,
+				{ key = "luaucompila_baked", fn = bFnOrErr :: () -> any, times = table.create(vmIters) }
+			)
+		else
+			row.luaucompila_baked = { status = "error", error = firstLine(bFnOrErr) }
+		end
+	end
+
+	if okFinu then
+		local okF, fFnOrErr = pcall(function(): () -> any
+			local finuBuf = toFinuBuffer(bc)
+			local finuChunk = Finu.translate(Finu.deserialize(finuBuf), makeStdEnv())
+			local finuFn = finuChunk()
+			assert(finuFn() == expected, w.id .. " Finu mismatch")
+			return finuFn
+		end)
+		if okF then
+			table.insert(runners, { key = "finu", fn = fFnOrErr :: () -> any, times = table.create(vmIters) })
+		else
+			row.finu = { status = "error", error = firstLine(fFnOrErr) }
+		end
+	end
+
+	local nRunners = #runners
+	for _ = 1, vmWarmup do
+		for rIdx = 1, nRunners do
+			local slot = runners[rIdx]
+			if slot.resetBudget ~= nil then
+				slot.resetBudget()
+			end
+			slot.fn()
+		end
+	end
+	for i = 1, vmIters do
+		local startIdx = ((i - 1) % nRunners) + 1
+		for offset = 0, nRunners - 1 do
+			local rIdx = ((startIdx + offset - 1) % nRunners) + 1
+			local slot = runners[rIdx]
+			if slot.resetBudget ~= nil then
+				slot.resetBudget()
+			end
+			local t0 = nowMs()
+			slot.fn()
+			slot.times[i] = nowMs() - t0
+		end
+	end
+	for rIdx = 1, nRunners do
+		local slot = runners[rIdx]
+		local p50, mn = sampleStats(slot.times)
+		row[slot.key] = { status = "ok", p50Ms = p50, minMs = mn }
+	end
+
+	if okLc then
+		local isSafe = not string.find(w.id, "global", 1, true)
+		local okL, lP50OrErr, lMin = pcall(function(): (number, number)
 			local lbc = LC.luau_compile(w.src, 2, 1, 0, 0)
+			assert(string.byte(lbc, 1) ~= 0, "LC compile failed")
 			local cfns = LC.wasm.cfns
 			local macros = LC.macros
 			local cstr = LC.wasm.cstr
@@ -620,29 +1028,46 @@ for _, w in vmWorkloads do
 			if isSafe then
 				cfns.luaL_sandbox(L)
 			end
-			local bPtr, cPtr = cstr(lbc), cstr("=" .. w.name)
-			assert(cfns.luau_load(L, cPtr, bPtr, #lbc, 0) == 0, "LC luau_load failed")
+			local bPtr, cPtr = cstr(lbc), cstr("=" .. w.id)
+			local rc = cfns.luau_load(L, cPtr, bPtr, #lbc, 0)
 			cfns.free(bPtr)
 			cfns.free(cPtr)
-			assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC chunk init failed")
+			if rc ~= 0 then
+				cfns.lua_close(L)
+				error("LC luau_load failed")
+			end
+			if cfns.lua_pcall(L, 0, 1, 0) ~= 0 then
+				cfns.lua_close(L)
+				error("LC chunk init failed")
+			end
 			local function callLc(): any
 				cfns.lua_pushvalue(L, 1)
-				assert(cfns.lua_pcall(L, 0, 1, 0) == 0, "LC workload call failed")
+				if cfns.lua_pcall(L, 0, 1, 0) ~= 0 then
+					error("LC workload call failed")
+				end
 				local v = macros.lua_tonumberx(L, -1)
 				macros.lua_pop(L, 1)
 				return v
 			end
-			assert(callLc() == expected, w.name .. " LC mismatch")
-			local p50, mn = bench(w.iters, 1, function()
+			local okCall, firstVal = pcall(callLc)
+			if not okCall then
+				cfns.lua_close(L)
+				error(firstVal)
+			end
+			if firstVal ~= expected then
+				cfns.lua_close(L)
+				error(w.id .. " LC mismatch")
+			end
+			local p50, mn = bench(lcIters, 1, function()
 				callLc()
 			end)
 			cfns.lua_close(L)
 			return p50, mn
 		end)
-		if okRun then
-			row.luauception = { status = "ok", p50Ms = lcP50OrErr, minMs = lcMin }
+		if okL then
+			row.luauception = { status = "ok", p50Ms = lP50OrErr, minMs = lMin }
 		else
-			row.luauception = { status = "error", error = firstLine(lcP50OrErr) }
+			row.luauception = { status = "error", error = firstLine(lP50OrErr) }
 		end
 	end
 
@@ -650,8 +1075,7 @@ for _, w in vmWorkloads do
 end
 
 -- 4. Cold Load + Run (fresh environment / state per call, 1k arithmetic loop)
-local coldSrc = "local s = 0; for i = 1, 1000 do s += i end; return s"
-local coldBc = assert(Ouro.compile(coldSrc, { optimizationLevel = 2 }))
+local coldBc = getWorkloadBytecode("cold-load-run", coldSrc)
 local coldBuf = buffer.fromstring(coldBc)
 local coldOuroP50, coldOuroMin = bench(9, 2, function()
 	local fn = assert(VM.loadBytecode(coldBc, { name = "=cold" }))
@@ -662,6 +1086,24 @@ local coldResults: { [string]: any } = {
 	desc = "fresh env + 1k loop",
 	ouro = { status = "ok", p50Ms = coldOuroP50, minMs = coldOuroMin },
 }
+if okCompila then
+	local coldCompilaP50, coldCompilaMin = bench(9, 2, function()
+		local settings = Compila.VM.NewSettings()
+		settings.VectorCtor = vector.create
+		settings.VectorSize = 3
+		assert(Compila.VM.Load(coldBc, makeStdEnv(), settings)() == 500500, "cold Compila VM mismatch")
+	end)
+	coldResults.luaucompila_vm = { status = "ok", p50Ms = coldCompilaP50, minMs = coldCompilaMin }
+end
+if okCompilaBaked then
+	local coldBakedP50, coldBakedMin = bench(9, 2, function()
+		local settings = CompilaBaked.NewSettings()
+		settings.VectorCtor = vector.create
+		settings.VectorSize = 3
+		assert(CompilaBaked.Load(coldBc, makeStdEnv(), settings)() == 500500, "cold Compila BakedVM mismatch")
+	end)
+	coldResults.luaucompila_baked = { status = "ok", p50Ms = coldBakedP50, minMs = coldBakedMin }
+end
 if okFinu then
 	local coldV9Buf = toFinuBuffer(coldBc)
 	local coldFinuP50, coldFinuMin = bench(9, 2, function()
@@ -671,35 +1113,41 @@ if okFinu then
 	coldResults.finu = { status = "ok", p50Ms = coldFinuP50, minMs = coldFinuMin }
 end
 if okLc then
-	local coldLbc = LC.luau_compile(coldSrc, 2, 1, 0, 0)
-	local coldLcP50, coldLcMin = bench(9, 2, function()
-		assert(LC.luau_run(coldLbc, "=cold", true))
+	local okColdL, coldLcP50OrErr, coldLcMin = pcall(function()
+		local coldLbc = precompiledLcColdBc or LC.luau_compile(coldSrc, 2, 1, 0, 0)
+		return bench(5, 1, function()
+			assert(LC.luau_run(coldLbc, "=cold", true))
+		end)
 	end)
-	coldResults.luauception = { status = "ok", p50Ms = coldLcP50, minMs = coldLcMin }
+	if okColdL then
+		coldResults.luauception = { status = "ok", p50Ms = coldLcP50OrErr, minMs = coldLcMin }
+	else
+		coldResults.luauception = { status = "error", error = firstLine(coldLcP50OrErr) }
+	end
 end
 
--- 5. High-level Sandbox Cold Load (`Ouro.run`, `Ouro.sandbox`, `sandbox:fork`)
+-- 5. High-level Sandbox Cold Load
 local runSrcP50, runSrcMin = bench(9, 2, function()
 	local ok, val = Ouro.run(coldSrc)
-	assert(ok and val == 500500, "cold Ouro.run(src) mismatch")
+	assert(ok and val == 500500)
 end)
 local runBinP50, runBinMin = bench(9, 2, function()
 	local ok, val = Ouro.run(coldBuf)
-	assert(ok and val == 500500, "cold Ouro.run(buf) mismatch")
+	assert(ok and val == 500500)
 end)
 local sbNewP50, sbNewMin = bench(9, 2, function()
 	local sb = Ouro.sandbox()
-	assert(sb.preset == "balanced", "unexpected default preset")
+	assert(sb.preset == "balanced")
 end)
 local basePolicy = Ouro.sandbox()
 local sbForkP50, sbForkMin = bench(9, 2, function()
 	local child = basePolicy:fork()
-	assert(child.preset == "balanced", "unexpected forked preset")
+	assert(child.preset == "balanced")
 end)
 local sbForkRunP50, sbForkRunMin = bench(9, 2, function()
 	local child = basePolicy:fork()
 	local ok, val = child:run(coldBuf)
-	assert(ok and val == 500500, "cold sandbox:fork():run(buf) mismatch")
+	assert(ok and val == 500500)
 end)
 local sandboxColdResults = {
 	ouro_run_source = { status = "ok", p50Ms = runSrcP50, minMs = runSrcMin },
@@ -711,7 +1159,13 @@ local sandboxColdResults = {
 
 if jsonMode then
 	print(encodeJson({
-		competitors = { finu = okFinu, luauception = okLc },
+		competitors = {
+			luaucompila = okCompila,
+			luaucompila_baked = okCompilaBaked,
+			finu = okFinu,
+			luauception = okLc,
+		},
+		categories = Workloads.categories,
 		compile = compileResults,
 		deserialize = deserializeResults,
 		vm = vmResults,
@@ -721,79 +1175,55 @@ if jsonMode then
 else
 	print("=== O2 COMPILATION (p50 ms) ===")
 	for _, r in compileResults do
-		local line = string.format(
-			"%-15s | %6d B -> %5d B bc | Lex %5.2f | Parse %5.2f | Ouro FullO2 %6.3f ms",
-			r.name,
-			r.bytes,
-			r.bytecodeBytes,
-			r.lex_p50_ms,
-			r.parse_p50_ms,
-			r.ouro.p50Ms
-		)
-		if r.luauception then
-			line ..= string.format(" | LC %7.3f ms (%.2fx)", r.luauception.p50Ms, r.luauception.p50Ms / r.ouro.p50Ms)
+		local line =
+			string.format("%-24s | %6d B -> %5d B | Ouro %7.3f ms", r.name, r.bytes, r.bytecodeBytes, r.ouro.p50Ms)
+		if r.luaucompila and r.luaucompila.status == "ok" then
+			line ..= string.format(" | Compila %7.3f ms", r.luaucompila.p50Ms)
+		end
+		if r.luauception and r.luauception.status == "ok" then
+			line ..= string.format(" | LC %7.3f ms", r.luauception.p50Ms)
 		end
 		print(line)
 	end
 
-	print("\n=== BYTECODE DESERIALIZE & loadBytecode (p50 ms) ===")
-	for _, r in deserializeResults do
-		print(
-			string.format(
-				"%-15s | %6d B | deserialize %6.3f ms | loadBytecode %6.3f ms",
-				r.name,
-				r.bytecodeBytes,
-				r.deserialize.p50Ms,
-				r.loadBytecode.p50Ms
-			)
-		)
-	end
-
-	print("\n=== WARM VM EXECUTION (p50 ms, O2) ===")
-	for _, r in vmResults do
-		local line = string.format(
-			"%-15s | Host %7.4f | Ouro %7.3f | Guard %7.3f",
-			r.name,
-			r.host.p50Ms,
-			r.ouro.p50Ms,
-			r.ouro_guarded.p50Ms
-		)
-		if r.finu then
-			if r.finu.status == "ok" then
-				line ..= string.format(" | Finu %7.3f", r.finu.p50Ms)
-			else
-				line ..= " | Finu   ERROR"
+	print("\n=== WARM VM GEOMEAN vs HOST BY CATEGORY ===")
+	local function catGeomean(cat: string?, key: string): (number?, number)
+		local sumLog, n = 0, 0
+		for _, r in vmResults do
+			if cat == nil or r.category == cat then
+				local cell = r[key]
+				if type(cell) == "table" and cell.status == "ok" and r.host.p50Ms > 0 then
+					sumLog += math.log(math.max(cell.p50Ms, 1e-6) / math.max(r.host.p50Ms, 1e-6))
+					n += 1
+				end
 			end
 		end
-		if r.luauception then
-			if r.luauception.status == "ok" then
-				line ..= string.format(" | LC %8.3f", r.luauception.p50Ms)
-			else
-				line ..= " | LC    ERROR"
+		return if n > 0 then math.exp(sumLog / n) else nil, n
+	end
+	local keys = { "ouro", "ouro_guarded" }
+	if okCompila then
+		table.insert(keys, "luaucompila_vm")
+	end
+	if okCompilaBaked then
+		table.insert(keys, "luaucompila_baked")
+	end
+	if okFinu then
+		table.insert(keys, "finu")
+	end
+	if okLc then
+		table.insert(keys, "luauception")
+	end
+	local cats = table.clone(Workloads.categories)
+	table.insert(cats, "ALL")
+	for _, cat in cats do
+		local filter = if cat == "ALL" then nil else cat
+		local parts = { string.format("%-12s", cat) }
+		for _, k in keys do
+			local g, n = catGeomean(filter, k)
+			if g then
+				table.insert(parts, string.format("%s=%5.2fx(%d)", k, g, n))
 			end
 		end
-		print(line)
+		print(table.concat(parts, " | "))
 	end
-
-	print("\n=== COLD LOAD + RUN (1k loop, p50 ms) ===")
-	local coldLine = string.format("Ouro %6.3f ms", coldResults.ouro.p50Ms)
-	if coldResults.finu then
-		coldLine ..= string.format(" | Finu %6.3f ms", coldResults.finu.p50Ms)
-	end
-	if coldResults.luauception then
-		coldLine ..= string.format(" | LC %6.3f ms", coldResults.luauception.p50Ms)
-	end
-	print(coldLine)
-
-	print("\n=== SANDBOX COLD LOAD (1k loop, p50 ms) ===")
-	print(
-		string.format(
-			"Ouro.sandbox() %6.4f ms | sandbox:fork() %6.4f ms | fork+run(bc) %6.3f ms | Ouro.run(bc) %6.3f ms | Ouro.run(src) %6.3f ms",
-			sandboxColdResults.ouro_sandbox_new.p50Ms,
-			sandboxColdResults.ouro_sandbox_fork.p50Ms,
-			sandboxColdResults.ouro_sandbox_fork_run.p50Ms,
-			sandboxColdResults.ouro_run_bytecode.p50Ms,
-			sandboxColdResults.ouro_run_source.p50Ms
-		)
-	)
 end
