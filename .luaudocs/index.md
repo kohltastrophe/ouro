@@ -25,7 +25,7 @@ hero:
 
 ## Execute <span>in a sandbox</span>
 
-Run untrusted scripts safely in one call with [`Ouro.run`](/api/Ouro#run), or build a reusable policy with [`Ouro.sandbox`](/api/Ouro#sandbox-1). Built-in `"strict"`, `"balanced"`, and `"trusted"` presets configure library allowlists, instruction/call/time limits, memory and pattern caps, and compiler directive clamping explicitly. See [Sandboxed VM](/guide/pipeline/vm) and [Security & Sandbox](/guide/pipeline/security).
+Run untrusted scripts safely in one call with [`Ouro.run`](/api/Ouro#run), or build a reusable policy with [`Ouro.sandbox`](/api/Ouro#sandbox-1). Built-in `"strict"`, `"balanced"`, and `"trusted"` presets configure library allowlists, instruction/call/time limits, memory and pattern caps, and ignored compiler directives explicitly. See [Sandboxed VM](/guide/pipeline/vm) and [Security & Sandbox](/guide/pipeline/security).
 
 ```luau
 --!strict
@@ -47,7 +47,7 @@ assert(runOk and clamped == 100)
 
 ## Parse <span>without loss</span>
 
-[`Ouro.parse`](/api/Ouro#parse) lowers Luau syntax, type annotations, and `.d.luau` declarations into flat numeric arenas with zero-based byte offsets. Slice node source with `parsed:text(nodeId)`, format caret diagnostics with `parsed:formatDiagnostics()`, enable `lossless = true` for exact `reconstruct()` output, or walk nodes without allocating nested tables. See [Parsing & AST](/guide/pipeline/parsing).
+[`Ouro.parse`](/api/Ouro#parse) lowers Luau syntax, type annotations, and `.d.luau` declarations into flat numeric arenas with zero-based byte offsets. Slice node source with `parsed:text(nodeId)`, format caret diagnostics with `parsed:formatDiagnostics()`, enable `lossless = true` for exact `reconstruct()` output, print modified ASTs with `parsed:print()` / [`Ouro.Ast.print`](/api/Ast#print), or walk nodes without allocating nested tables. See [Parsing & AST](/guide/pipeline/parsing).
 
 ```luau
 --!strict
@@ -82,6 +82,6 @@ assert(#listing > 0)
 
 ## Run fast <span>in pure Luau</span>
 
-A `@native` block-threaded closure VM and general host-loop compiler keep unguarded and budgeted execution fast. Line, breakpoint, and coverage hooks switch lazily to bytecode dispatch, and submodules load on first access. See [Benchmarks](/guide/benchmarks) for `--codegen -O2` and `-O2` breakdowns against Finu and LuauCeption.
+Ouro executes bytecode on a 3-tier `@native` register VM: Tier-1 direct host-frame execution for clean unbounded modules, Tier-2 guarded block-threaded execution for budgets and coverage, and Tier-3 bytecode dispatch for line and breakpoint hooks. Both interpreter and codegen workloads stay fast while submodules load on first access. See [Benchmarks](/guide/benchmarks) for `-O2` and `--codegen -O2` breakdowns against LuauCompila, Finu, and LuauCeption.
 
-<a href="/guide/benchmarks"><img src="https://raw.githubusercontent.com/kohltastrophe/ouro/assets/chart-small.svg" width="100%" alt="Ouro vs Finu vs LuauCeption comparison benchmark"></a>
+<a href="/guide/benchmarks"><img src="https://raw.githubusercontent.com/kohltastrophe/ouro/assets/chart-small.svg" width="100%" alt="Ouro vs LuauCompila vs Finu vs LuauCeption comparison benchmark"></a>

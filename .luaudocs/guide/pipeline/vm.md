@@ -10,7 +10,7 @@ sidebar_position: 3
 Ouro provides two execution surfaces over the same pure-Luau `v3`–`v14` register VM (experimental `v100` class bytecode is rejected cleanly):
 
 - **High-level sandboxes ([`Ouro.run`](/api/Ouro#run), [`Ouro.eval`](/api/Ouro#eval), and [`Ouro.sandbox`](/api/Ouro#sandbox-1)):** Safe by default, backed by explicit named presets (`"strict"`, `"balanced"`, `"trusted"`), reusable policies, `:fork()` per-script isolation, and `pcall`-style `(ok, ...resultsOrErr)` execution.
-- **Low-level loaders ([`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), [`VM.loadProto`](/api/VM#loadproto)):** Uncoupled primitives that isolate environments (`inheritHost = false`) and execute on the `@native` block-threaded closure VM and host-loop compiler without preset limits unless budgets or hooks are explicitly configured.
+- **Low-level loaders ([`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), [`VM.loadProto`](/api/VM#loadproto)):** Uncoupled primitives that isolate environments (`inheritHost = false`) and execute on the 3-tier `@native` register VM without preset limits unless budgets or hooks are explicitly configured.
 
 ```text
 Ouro.run / Ouro.eval / Ouro.sandbox (presets, :fork, :reset) ──┐
@@ -18,9 +18,10 @@ Ouro.run / Ouro.eval / Ouro.sandbox (presets, :fork, :reset) ──┐
 Ouro.load / VM.loadBytecode / VM.loadProto ────▶ Verifier + Predecoder (v3–v14)
                                                                │
                                                                ▼
-                                                 ModuleContext (shouldUseBytecode?)
-                                                   ├── false ─▶ Threaded.luau (+ lazy ThreadedLower / ThreadedCold / LoopKernels)
-                                                   └── true  ─▶ Dispatch.luau + DispatchGuarded.luau (onLine / onBreak / coverage)
+                                                 ModuleContext tier selection
+                                                   ├── Tier 1 ─▶ Direct.luau + DirectBlocks.luau (clean unbounded modules)
+                                                   ├── Tier 2 ─▶ Threaded.luau (+ lazy ThreadedLower / ThreadedCold; budgets, hooks, LOP_COVERAGE)
+                                                   └── Tier 3 ─▶ Dispatch.luau + DispatchGuarded.luau (onLine / onBreak)
 ```
 
 ## High-Level Execution (`Ouro.run` & `Ouro.sandbox`)
@@ -71,12 +72,12 @@ assert(fn(6) == 9)
 
 ### Built-In Safety Presets (`Ouro.PRESETS`)
 
-Every preset definition is frozen and inspectable at runtime via [`Ouro.PRESETS`](/api/VM#presets):
+Every preset definition is frozen and inspectable at runtime via [`Ouro.PRESETS`](/api/Ouro#presets):
 
 | Preset | Libraries | `allowDirectives` | `instructionLimit` | `callLimit` | `timeout` | `maxInstructions` | `resourceLimits` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `"strict"` | `base`, `bit32`, `math`, `string`, `table`, `utf8`, `vector` | `false` | `250,000` | `64` | `0.05s` | `100,000` | `64 KiB` str/buf, `4,096` tbl, `128` pat, `25k` steps, `4 MiB` mem |
-| `"balanced"` (default) | `"strict"` + `buffer`, `coroutine`, `os` | `false` | `1,000,000` | `128` | `0.5s` | `500,000` | `VM.DEFAULT_RESOURCE_LIMITS` (`1 MiB` str/buf, `65,536` tbl, `256` pat, `100k` steps, `16 MiB` mem) |
+| `"balanced"` (default) | `"strict"` + `buffer`, `coroutine`, `os` | `false` | `1,000,000` | `128` | `0.5s` | `500,000` | `Ouro.PRESETS.balanced.resourceLimits` (`1 MiB` str/buf, `65,536` tbl, `256` pat, `100k` steps, `16 MiB` mem) |
 | `"trusted"` | All standard libraries (`nil`) | `true` | Unlimited (`nil`) | VM ceiling (`nil`) | Unlimited (`nil`) | Compiler default (`nil`) | Disabled (`nil`, zero wrapper overhead) |
 
 Pass any individual field in `SandboxOptions` or `RunOptions` to override the preset. Pass `false` for `instructionLimit`, `callLimit`, `timeout`, or `resourceLimits` to disable a preset cap explicitly.
@@ -88,12 +89,12 @@ Pass any individual field in `SandboxOptions` or `RunOptions` to override the pr
 | `sandbox.preset` | Active preset name (`"strict"`, `"balanced"`, or `"trusted"`). |
 | `sandbox.env` | Isolated global environment table owned by this sandbox. |
 | `sandbox.readOnly` | `true` when guest global writes and `sandbox:set` are blocked. |
-| `sandbox.allowDirectives` | `true` when `--!optimize`/`--!native`/`@native` escalation is permitted. |
+| `sandbox.allowDirectives` | `true` when `--!optimize`, `--!native`, and `@native` directives are honored; `false` when they are ignored. |
 | `sandbox:run(chunk, options?, ...args)` | Loads and executes `chunk` (source, binary `buffer`, `ProtoModule`, or `ParseResult`) with optional per-call `SandboxLoadOptions` and `...args`, returning `(ok, ...resultsOrErr)`. |
-| `sandbox:eval(expression, options?, ...args)` | Evaluates a Luau expression string (`return <expression>`) inside `sandbox.env` with optional per-call `SandboxLoadOptions`, returning `(ok, ...resultsOrErr)`. |
+| `sandbox:eval(expression, options?, ...args)` | Evaluates a Luau expression string (`return <expression>`) inside `sandbox.env` with optional per-call `SandboxEvalOptions`, returning `(ok, ...resultsOrErr)`. |
 | `sandbox:load(chunk, options?)` | Loads `chunk` (source, binary `buffer`, `ProtoModule`, or `ParseResult`) into a reusable callable closure `(fn?, err?)` with optional per-chunk overrides (`SandboxLoadOptions`). |
 | `sandbox:compile(source, options?)` | Compiles source or a `ParseResult` under the sandbox's compile policy (`allowDirectives`, `maxInstructions`), returning `(bytecode?, err?)`. |
-| `sandbox:fork(overrides?)` | Creates a child `Sandbox` inheriting this policy and globals, backed by a fresh writable overlay and independent `PCG32` `math.random` state. |
+| `sandbox:fork(overrides?)` | Creates a child `Sandbox` inheriting this policy, globals, and `readOnly` setting, backed by an isolated environment and independent `PCG32` `math.random` state (pass `readOnly = false` to make a writable fork from a read-only parent). |
 | `sandbox:resetBudgets()` | Resets instruction, memory, and timeout budgets on closures loaded through this sandbox handle without clearing `sandbox.env`. |
 | `sandbox:resetEnv()` | Clears mutable guest globals written to `sandbox.env` and reseeds its `PCG32` RNG state while preserving policy and `:set` globals. |
 | `sandbox:reset()` | Resets both execution budgets (`:resetBudgets()`) and mutable guest environment/RNG state (`:resetEnv()`). |
@@ -107,7 +108,7 @@ Use [`Ouro.load`](/api/Ouro#load), [`VM.loadBytecode`](/api/VM#loadbytecode), or
 --!strict
 local Ouro = require("./ouro")
 
--- Load Luau source on the @native block-threaded closure VM (isolated env by default)
+-- Load Luau source on the Tier-1 direct host-frame VM (isolated env by default)
 local runSource = assert(Ouro.load("local n = ...; return n * n"))
 assert(runSource(7) == 49)
 
@@ -120,7 +121,7 @@ assert(runBin() == "from bytecode")
 Low-level loaders have zero hidden coupling:
 
 - **Default `mode`:** Treats `string` inputs as `"text"` and `buffer` inputs as `"binary"`. Pass `mode = "binary"` for binary bytecode strings or `mode = "auto"` to sniff headers.
-- **No implicit wrappers or directive rewriting:** Setting `instructionLimit`, `callLimit`, `timeout`, or `interrupt` on `Ouro.load` enables only the limits you specify. Opt into `resourceLimits` (for example `Ouro.VM.DEFAULT_RESOURCE_LIMITS`) and `compile = { allowDirectives = false }` explicitly, or use `Ouro.run` / `Ouro.sandbox` for curated presets.
+- **No implicit wrappers or directive rewriting:** Setting `instructionLimit`, `callLimit`, `timeout`, or `interrupt` on `Ouro.load` enables only the limits you specify. Opt into `resourceLimits` (for example `Ouro.PRESETS.balanced.resourceLimits`) and `compile = { allowDirectives = false }` explicitly, or use `Ouro.run` / `Ouro.sandbox` for curated presets.
 - **Default safety ceilings:** Even unguarded closures enforce safe recursion and stack ceilings (`20,000` active call frames and `1,000,000` active stack slots).
 
 ## Manual Environments (`VM.createEnvironment` & `VM.forkEnvironment`)
@@ -132,8 +133,7 @@ When `options.env` is omitted, `Ouro.load` creates a fresh pure-Luau `VM.createE
 local Ouro = require("./ouro")
 
 local sharedBase = Ouro.VM.createEnvironment({
-	round = math.round,
-}, {
+	globals = { round = math.round },
 	libraries = { "base", "math", "string", "table" },
 	readOnly = true,
 	resourceLimits = {
@@ -159,6 +159,7 @@ Guest environments include guest-aware `debug.traceback`/`info`, `collectgarbage
 
 | Field | Type | Default / Behavior |
 | :--- | :--- | :--- |
+| `globals` | `{ [string]: any }?` | Optional custom top-level globals merged into the environment. |
 | `inheritHost` | `boolean?` | `false`. Enables non-standard host or Roblox globals (`script` and `loadstring` stay omitted; `_G`, `getfenv`, `setfenv`, `debug`, `error`, and `xpcall` remain sandboxed). |
 | `libraries` | `{ string }?` | `nil` (all libraries). Allowlist any subset of `"base"`, `"bit32"`, `"buffer"`, `"coroutine"`, `"debug"`, `"math"`, `"os"`, `"string"`, `"table"`, `"utf8"`, `"vector"`. |
 | `readOnly` | `boolean?` | `false`. Freezes the table when `inheritHost = false`, or returns a locked read-only proxy when `inheritHost = true`. |
@@ -176,7 +177,7 @@ Configure instruction budgets, call-depth caps, wall-clock deadlines, allocation
 local Ouro = require("./ouro")
 
 local globals: { [string]: any } = { bonus = 2 }
-local env = Ouro.VM.forkEnvironment(Ouro.VM.createEnvironment(nil, { readOnly = true }))
+local env = Ouro.VM.forkEnvironment(Ouro.VM.createEnvironment({ readOnly = true }))
 
 local fn = assert(Ouro.load([[
 	score = 38
@@ -213,7 +214,7 @@ assert(fn() == 42)
 
 Same-context `pcall`, `xpcall`, and `coroutine.resume` cannot catch aborts from `instructionLimit`, `timeout`, `interrupt`, or `maxMemoryBytes`, so a runaway guest script cannot swallow its own cancellation.
 
-Use [`Ouro.VM.classifyError`](/api/VM#classifyerror) to map an error string from `Ouro.run`, `Ouro.eval`, `Ouro.load`, or `pcall` into a structured [`ErrorKind`](/api/Ouro#errorkind) (`"budget"`, `"timeout"`, `"memory"`, `"interrupt"`, `"pattern"`, `"syntax"`, `"compile"`, `"cancelled"`, or `"runtime"`):
+Use [`Ouro.classifyError`](/api/Ouro#classifyerror) to map an error string from `Ouro.run`, `Ouro.eval`, `Ouro.load`, or `pcall` into a structured [`ErrorKind`](/api/Ouro#errorkind) (`"budget"`, `"timeout"`, `"memory"`, `"interrupt"`, `"pattern"`, `"syntax"`, `"compile"`, `"cancelled"`, or `"runtime"`):
 
 ```luau
 --!strict
@@ -223,10 +224,10 @@ local ok, err = Ouro.run("while true do end", {
 	preset = "strict",
 	instructionLimit = 5_000,
 })
-assert(not ok and Ouro.VM.classifyError(err) == "budget")
+assert(not ok and Ouro.classifyError(err) == "budget")
 
 local syntaxOk, syntaxErr = Ouro.run("local =", { preset = "strict" })
-assert(not syntaxOk and Ouro.VM.classifyError(syntaxErr) == "syntax")
+assert(not syntaxOk and Ouro.classifyError(syntaxErr) == "syntax")
 ```
 
 | Field | Type | Behavior |
@@ -252,7 +253,7 @@ assert(not syntaxOk and Ouro.VM.classifyError(syntaxErr) == "syntax")
 
 ## Precompiled Loading, Coverage & Debugging
 
-[`Ouro.VM`](/api/VM) exposes direct loaders that skip the compiler alongside line coverage, debugger callbacks, and closure/upvalue inspection. `VM.cloneFunction(fn, newEnv?, loadOptions?)` merges partial `loadOptions` over the source closure's context and tightens `resourceLimits` against `newEnv`:
+[`Ouro.VM`](/api/VM) exposes direct loaders that skip the compiler alongside line coverage, debugger callbacks, and closure/upvalue inspection. `VM.cloneFunction(fn, options?)` merges partial `LoadOptions` (including `env`) over the source closure's context and tightens `resourceLimits` against `options.env`:
 
 ```luau
 --!strict
@@ -284,7 +285,7 @@ assert(upvals ~= nil and #upvals == 1 and upvals[1].value == 10)
 assert(VM.setUpvalue(addTen, 1, 20))
 assert(addTen(22) == 42)
 
-local cloned = assert(VM.cloneFunction(addTen, VM.createEnvironment()))
+local cloned = assert(VM.cloneFunction(addTen, { env = VM.createEnvironment() }))
 assert(cloned(22) == 42)
 ```
 

@@ -15,10 +15,10 @@ is used only during development and conformance checks.
 
 `tools/generate.py` reads the pinned official C++ source and deterministically emits:
 
-- `src/Grammar.luau`: parser flag defaults and upstream revision.
-- `src/Token.luau`: native token IDs and names, plus lossless tape sentinels.
-- `src/Confusables.luau`: upstream confusable replacements.
-- `src/BytecodeDefs.luau`: upstream bytecode opcodes, operand lengths, builtin IDs, constant/type tags, capture kinds, proto flags, and compiler flags.
+- `src/Internal/Grammar.luau`: parser flag defaults and upstream revision.
+- `src/Tokens.luau`: native token IDs and names, plus lossless tape sentinels.
+- `src/Internal/Confusables.luau`: upstream confusable replacements.
+- `src/Internal/BytecodeDefs.luau`: upstream bytecode opcodes, operand lengths, builtin IDs, constant/type tags, capture kinds, proto flags, and compiler flags.
 - `UPSTREAM.json`: release, immutable commit, license, and source checksums across `Ast`, `Common`, `Bytecode`, `Compiler`, `VM`, and `tests/conformance`.
 
 Upstream differential fixtures (`differential-all-literals.json`) are extracted on demand by `tools/check.py --upstream` or `tools/extract_fixtures.py` and gitignored locally.
@@ -35,7 +35,7 @@ python3 tools/check.py --upstream /tmp/luau-source --report-dir /tmp/ouro-report
 ```
 
 Python 3.12+, CMake 3.20+, Ninja, and a C++17 compiler are required alongside the
-tools pinned in `rokit.toml`. CI and scheduled checks install the pinned `luau@0.749`
+tools pinned in `rokit.toml`. CI and scheduled checks install the pinned `luau@0.750`
 CLI and toolchain via `kohltastrophe/sert/actions/setup` instead of downloading an
 unpinned binary.
 
@@ -43,7 +43,7 @@ unpinned binary.
 
 `.github/workflows/upstream.yml` runs weekly on Thursdays at 13:17 UTC and can be started manually.
 It reads GitHub's latest stable official release, resolves its tag to an immutable
-commit, and downloads that source using the pinned `luau@0.749` runtime.
+commit, and downloads that source using the pinned `luau@0.750` runtime.
 
 When a new release exists, the workflow copies this repository into a candidate and
 regenerates the tracked data above. It then builds and tests the candidate against that release's

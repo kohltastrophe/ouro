@@ -61,7 +61,7 @@ local ok, result = Ouro.run("return string.upper('safe')", {
 assert(ok and result == "SAFE")
 ```
 
-Both `Ouro.run` and `sandbox:run` treat `string` inputs as `mode = "text"` by default, so user-submitted text is never interpreted as binary bytecode even if it begins with bytecode version header bytes. If you accept binary bytecode from an untrusted source, verify it first with [`Ouro.Bytecode.verify`](/api/Bytecode#verify) and pass `mode = "binary"` explicitly (or call [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode)).
+Both `Ouro.run` and `sandbox:run` treat `string` inputs as `mode = "text"` by default, so user-submitted text is never interpreted as binary bytecode even if it begins with bytecode version header bytes. If you accept binary bytecode from an untrusted source, verify it first with [`Ouro.Bytecode.verify`](/api/Bytecode#verify) and execute it under a budgeted sandbox via `sandbox:load(bytecode, { mode = "binary" })` or `Ouro.run(bytecode, { preset = "strict", mode = "binary" })`. Low-level [`Ouro.VM.loadBytecode`](/api/VM#loadbytecode) verifies structure, but it does not apply a sandbox preset unless you configure limits explicitly.
 
 ## Safety Presets Compared
 
@@ -71,7 +71,7 @@ Both `Ouro.run` and `sandbox:run` treat `string` inputs as `mode = "text"` by de
 | `debug` library | Omitted | Omitted | Included (sandbox-scoped) |
 | `getfenv` / `setfenv` | Included (sandbox-scoped) | Included (sandbox-scoped) | Included (sandbox-scoped) |
 | `inheritHost` | `false` | `false` | `false` |
-| `allowDirectives` (`--!optimize`, `--!native`, `@native`) | `false` (clamped) | `false` (clamped) | `true` |
+| `allowDirectives` (`--!optimize`, `--!native`, `@native`) | `false` (ignored) | `false` (ignored) | `true` |
 | `instructionLimit` | `250,000` | `1,000,000` | Unlimited |
 | `callLimit` | `64` | `128` | VM ceiling (`20,000`) |
 | `timeout` | `0.05s` | `0.5s` | Unlimited |
@@ -90,11 +90,11 @@ Low-level [`Ouro.load`](/api/Ouro#load) does not apply a preset automatically; p
 - **Locked Metatables & String Method Blocking:** `getmetatable("")` returns `"The metatable is locked"` on both standalone Luau and Roblox. Writable and forked environments lock `__metatable = "locked"`, and `readOnly = true` freezes the table (or returns a locked proxy under `inheritHost = true`). When `"string"` is omitted from `libraries`, VM dispatch also blocks string indexing and method calls (`("abc"):upper()`, `("").find`).
 - **CPU, Recursion & Memory DoS Controls:** Combine `instructionLimit`, `timeout`, `callLimit`, and `resourceLimits`:
   - Standard-library constructors, formatters, and VM table writes (`string.rep`, `format`, `pack`, `char`, `upper`, `lower`, `reverse`, `sub`, `unpack`, `table.create`, `table.insert`, `table.concat`, `table.move`, `table.clone`, `rawset`, `SETTABLE`, `SETTABLEKS`, `SETTABLEN`, `buffer.create`, `utf8.char`, `os.date`, `newproxy`) pre-check output sizes and enforce `maxTableSize` and `maxMemoryBytes` (`maxTableSize` bounds table constructors, `SETTABLE*` writes, `rawset`, and `table.*` operations, while new key allocations also charge `maxMemoryBytes` at `32` bytes per new key).
-  - Pattern APIs (`string.find`, `match`, `gmatch`, `gsub`) run through a step-budgeted Luau `0.749` matcher (`maxPatternLength`, `maxPatternSteps`) with streaming replacement length checks to stop catastrophic backtracking (ReDoS) and exponential `gsub` bombs.
+  - Pattern APIs (`string.find`, `match`, `gmatch`, `gsub`) run through a step-budgeted Luau `0.750` matcher (`maxPatternLength`, `maxPatternSteps`) with streaming replacement length checks to stop catastrophic backtracking (ReDoS) and exponential `gsub` bombs.
   - Same-context `pcall`, `xpcall`, and `coroutine.resume` cannot swallow `instructionLimit`, `timeout`, `interrupt`, or `maxMemoryBytes` aborts.
   - Compiled host loops enforce chunked instruction budgets with exact OSR bailouts so `instructionLimit`, `timeout`, and `interrupt` cannot be bypassed on hot loop paths.
   - Environment changes or host-wrapper taint increment `policyEpoch` to deoptimize compiled protos cleanly so updated guards take effect immediately.
-  - `allowDirectives = false` prevents guest source from smuggling `--!optimize 2`, `--!native`, or `@native` to bypass compiler budgets, while `CompileOptions.maxInstructions` caps total emitted bytecode words.
+  - `allowDirectives = false` ignores `--!optimize`, `--!native`, and `@native` directives completely so guest source cannot override caller optimization levels or emit native proto flags, while `CompileOptions.maxInstructions` caps total emitted bytecode words.
 - **Hostile Bytecode & IR Hardening:** Binary bytecode (`v3`–`v14`) and in-memory `ProtoModule` tables pass static header, bounds, constant, import, jump-alignment, fastcall-target, upvalue-capture, and child-proto checks before any closure is instantiated. Experimental class bytecode (`v100`) is rejected cleanly. `Verifier`, `BytecodeCodec`, `BytecodeDisassembler`, and `VM.loadProto` reject metatable-tainted `ProtoModule`, proto, code, constant, and debug tables so hostile `__index` metamethods cannot execute during verification or deserialization.
 
 ## Host API Hygiene Checklist
@@ -108,6 +108,6 @@ When exposing host functions in `globals` (especially in Roblox):
 
 ## Supported Versions & Reporting a Vulnerability
 
-Ouro tracks pinned official Luau releases (currently `0.749`). Security fixes target the latest released minor series on `main` and the runtime-only `dist` branch.
+Ouro tracks pinned official Luau releases (currently `0.750`). Security fixes target the latest released minor series on `main` and the runtime-only `dist` branch.
 
 To report a sandbox escape, verifier bypass, or DoS vulnerability, open a private [GitHub Security Advisory](https://github.com/kohltastrophe/ouro/security/advisories/new) with a minimal reproducer, expected behavior, and observed impact instead of filing a public issue.

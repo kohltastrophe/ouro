@@ -76,7 +76,7 @@ assert(fn() == 42)
 ```
 
 > [!NOTE]
-> `ProtoModule` IR always uses unencoded canonical opcodes. `CompileOptions.encoder` only applies during binary bytecode serialization (`Ouro.compile` and `Ouro.compileResult(...).bytecode`), so `Ouro.Compiler.compileProto` rejects `encoder`.
+> `ProtoModule` IR always uses unencoded canonical opcodes. `CompileOptions.encoder` only applies during binary bytecode serialization (`Ouro.compile` and `Ouro.compileResult(...).bytecode`), so `Ouro.Compiler.compileProto` accepts `CompileProtoOptions` and rejects `encoder`.
 
 ## Optimization, Directives & Host Callbacks
 
@@ -124,13 +124,13 @@ assert(#bytecode > 0)
 | `encoder` | Optional `BytecodeEncoder` (`(opcode: number) -> number` or `{ encode: (self, code) -> () }`). |
 | `dumpFlags` | Bitmask of `Ouro.Bytecode.DumpFlags` for disassembly and remarks on `CompileResult.builder`. |
 | `flags` | Optional compiler overrides matching `Ouro.Compiler.CompilerFlags`. |
-| `parseOptions` | Optional `ParseOptions` forwarded when compiling source text. |
+| `parse` | Optional `ParseOptions` forwarded when compiling source text. |
 | `maxInstructions` | Maximum total instruction words emitted across all protos (default `2,000,000`). |
-| `allowDirectives` | Controls whether `--!optimize`, `--!native`, and `@native` can raise settings above caller options (default `true` in `compile` and `load`; `false` in `"strict"` and `"balanced"` sandboxes). |
+| `allowDirectives` | Controls whether `--!optimize`, `--!native`, and `@native` directives are honored; when `false`, all three directives are ignored completely (default `true` in `compile` and `load`; `false` in `"strict"` and `"balanced"` sandboxes). |
 
 ## Bytecode Codec & Disassembly {#bytecode-codec-and-disassembly}
 
-[`Ouro.Bytecode`](/api/Bytecode) works standalone without requiring the compiler module. Use it to verify untrusted `v3`–`v14` payloads, decode or re-encode `ProtoModule` tables, disassemble listings, and apply custom opcode codecs:
+[`Ouro.Bytecode`](/api/Bytecode) works standalone without requiring the compiler module. Use it to verify untrusted `v3`–`v14` payloads, decode or re-encode `ProtoModule` tables, disassemble listings, and apply custom opcode codecs.
 
 ```luau
 --!strict
@@ -149,10 +149,12 @@ assert(valid, verifyErr)
 
 local protoModule = assert(Bytecode.deserialize(encoded, xorOpcode))
 local canonical = assert(Bytecode.serialize(protoModule))
-local listing = assert(Bytecode.disassemble(canonical, Bytecode.DumpFlags.Code + Bytecode.DumpFlags.Constants))
+local listing = assert(Bytecode.disassemble(canonical, {
+	flags = Bytecode.DumpFlags.Code + Bytecode.DumpFlags.Constants,
+}))
 assert(#listing > 0)
 ```
 
-`serialize` encodes canonical binary bytecode with `cost = 0` and empty feedback vectors (`ProtoModule` IR does not carry runtime feedback state). All four codec operations (`verify`, `deserialize`, `serialize`, and `disassemble`) follow the same `(okOrValue?, err?)` return contract on corrupt or malformed input. Invalid caller argument types throw immediately.
+`deserialize` and `serialize` preserve per-proto `feedback` vectors and `costModelLo`/`costModelHi` metadata when present (encoding `cost = 0` and an empty feedback vector when omitted). All four codec operations (`verify`, `deserialize`, `serialize`, and `disassemble`) follow the same `(okOrValue?, err?)` return contract on corrupt or malformed input. Invalid caller argument types throw immediately.
 
 For low-level inspection, `Ouro.Bytecode` also exports instruction decoders (`insnOp`, `insnA`, `insnB`, `insnC`, `insnD`, `insnE`), hash/import helpers (`getStringHash`, `getImportId`, `decomposeImportId`, `decodeLineInfo`, `encodeError`, `decodeError`), and constant tables (`Opcodes`, `opcodeNames`, `opLengths`, `Builtins`, `builtinNames`, `Tags`, `Types`, `Captures`, `ProtoFlags`, `FeedbackTypes`, and `DumpFlags`).

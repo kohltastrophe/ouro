@@ -7,7 +7,7 @@ sidebar_position: 4
 
 # Debugging, Tracing & Coverage
 
-Ouro's VM supports line stepping, call/return tracing, global read/write auditing, upvalue inspection, stack traces, and statement-level coverage without modifying guest code. `onCall` and `onReturn` run directly on the block-threaded VM. Enabling `onLine`, `onBreak`, or `coverageLevel` `1`/`2` switches that module lazily to the bytecode dispatcher so line and coverage hooks add zero overhead when disabled.
+Ouro's VM supports line stepping, call/return tracing, global read/write auditing, upvalue inspection, stack traces, and statement-level coverage without modifying guest code. `onCall`, `onReturn`, and `coverageLevel` `1`/`2` run on Tier-2 threaded execution. Enabling `onLine` or `onBreak` switches that module lazily to the Tier-3 bytecode dispatcher so line and breakpoint hooks add zero overhead when disabled.
 
 ## Tracing Calls, Lines & Global Access
 
@@ -111,9 +111,11 @@ local makeCounter = assert(Ouro.load([[
 	end
 ]], {
 	env = Ouro.VM.createEnvironment({
-		capture = function()
-			capturedTrace = Ouro.VM.traceback("snapshot", 1)
-		end,
+		globals = {
+			capture = function()
+				capturedTrace = Ouro.VM.traceback("snapshot", 1)
+			end,
+		},
 	}),
 	compile = { debugLevel = 2 }, -- preserves local and upvalue names
 }))

@@ -44,9 +44,9 @@ local function makePlayerSandbox(basePolicy: Ouro.Sandbox, playerId: string): Ou
 end
 
 local basePolicy = Ouro.sandbox({
-	preset = "strict", -- 250k insns, 64 calls, 50ms timeout, 4 MiB mem, clamped directives
+	preset = "strict", -- 250k insns, 64 calls, 50ms timeout, 4 MiB mem, ignored directives
 	instructionLimit = 50_000,
-	timeout = 0.02,
+	timeout = 0.05,
 })
 
 local alice = makePlayerSandbox(basePolicy, "alice")
@@ -70,7 +70,7 @@ assert(scores.alice == 25 and scores.bob == 10 and #logs == 1)
 ### Why This Pattern Works
 
 - **Isolated state:** `alice` and `bob` each get a fresh writable overlay table and independent `PCG32` `math.random` generator state, while sharing the frozen standard-library base.
-- **Clamped compiler directives:** Under `"strict"` and `"balanced"`, `allowDirectives = false` blocks guest scripts from escalating `--!optimize 2` or `@native`.
+- **Ignored compiler directives:** Under `"strict"` and `"balanced"`, `allowDirectives = false` ignores `--!optimize`, `--!native`, and `@native` directives completely.
 - **Safe failure containment:** Syntax errors, compile errors, runtime errors, `instructionLimit`, `timeout`, and `maxMemoryBytes` aborts return `false, err` without terminating the host thread.
 
 ## Reusing a Compiled Tick Handler Across Frames
@@ -84,7 +84,7 @@ local Ouro = require("./ouro")
 local sb = Ouro.sandbox({
 	preset = "strict",
 	instructionLimit = 20_000,
-	timeout = 0.01,
+	timeout = 0.05,
 })
 
 local handler, loadErr = sb:load([[

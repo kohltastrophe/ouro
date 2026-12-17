@@ -64,42 +64,106 @@ assert(string.find(formatted, "^", 1, true) ~= nil)
 
 ## Lossless Source Rewriting
 
-Because every node carries exact `[start, finish)` byte offsets, you can apply sorted non-overlapping span edits to `parsed.source` while preserving every comment, blank line, and indentation byte outside the edited spans:
+Because every AST node and `Binding` carries exact `[start, finish)` byte offsets, you can apply sorted non-overlapping span edits to `parsed.source` while preserving every comment, blank line, and indentation byte outside the edited spans. Matching `AstExprLocal["local"]` against a `BindingId` keeps shadowed locals and unrelated identifiers untouched:
 
 ```luau
 --!strict
 local Ouro = require("./ouro")
 local K = Ouro.Kinds
 
-local source = "-- keep header comment\nlocal oldName = 10\nreturn oldName + 32\n"
-local parsed = Ouro.parse(source, { lossless = true })
-assert(parsed.status == "ok" and parsed:reconstruct() == source)
+local source = [[
+-- keep header comment
+local oldName = 10
+local function shadow()
+	local oldName = 99
+	return oldName
+end
+return oldName + shadow()
+]]
 
-type SpanEdit = { start: number, finish: number, replacement: string }
-local edits: { SpanEdit } = {}
+local parsed = Ouro.parse(source)
+assert(parsed.status == "ok", parsed:formatDiagnostics())
 
--- Rename identifier occurrences of `oldName` using lossless lexical tokens
-local tape = parsed.tape
-assert(tape ~= nil)
-local NAME_TOKEN = Ouro.Tokens.Name
-for i = 1, tape.count do
-	if tape.kinds[i] == NAME_TOKEN then
-		local s = tape.starts[i]
-		local f = tape.finishes[i]
-		if string.sub(source, s + 1, f) == "oldName" then
-			table.insert(edits, { start = s, finish = f, replacement = "newName" })
-		end
+local arena = parsed.arena
+local nodes, bindings, symbols = arena.nodes, arena.bindings, arena.symbols
+
+-- Find the top-level `oldName` binding (`functionDepth == 0`)
+local targetBinding = 0
+for bindingId, binding in bindings do
+	if binding.functionDepth == 0 and symbols[binding.name] == "oldName" then
+		targetBinding = bindingId
+		break
 	end
 end
+assert(targetBinding ~= 0)
 
--- Apply edits back-to-front so earlier offsets stay valid
+type SpanEdit = { start: number, finish: number, replacement: string }
+local decl = bindings[targetBinding]
+local edits: { SpanEdit } = {
+	{ start = decl.start, finish = decl.finish, replacement = "newName" },
+}
+
+-- Rename only `AstExprLocal` references resolved to `targetBinding`
+parsed:visit(function(nodeId, kind, _depth)
+	if kind == K.AstExprLocal then
+		local node = nodes[nodeId]
+		if node["local"] == targetBinding then
+			local start, finish = parsed:range(nodeId)
+			table.insert(edits, { start = start, finish = finish, replacement = "newName" })
+		end
+	end
+	return true
+end)
+
+-- Apply edits back-to-front so earlier byte offsets stay valid
+table.sort(edits, function(a: SpanEdit, b: SpanEdit)
+	return a.start > b.start
+end)
 local rewritten = source
-for i = #edits, 1, -1 do
-	local edit = edits[i]
+for _, edit in edits do
 	rewritten = string.sub(rewritten, 1, edit.start) .. edit.replacement .. string.sub(rewritten, edit.finish + 1)
 end
 
-local reparsed = Ouro.parse(rewritten, { lossless = true })
-assert(reparsed.status == "ok" and reparsed:kind(reparsed.root) == K.AstStatBlock)
-assert(rewritten == "-- keep header comment\nlocal newName = 10\nreturn newName + 32\n")
+local expected = [[
+-- keep header comment
+local newName = 10
+local function shadow()
+	local oldName = 99
+	return oldName
+end
+return newName + shadow()
+]]
+assert(rewritten == expected)
+```
+
+This pass does not need `lossless = true` or `parsed.tape`. Reach for `parsed.tape` only when you need raw tokens and trivia in source order (syntax highlighters, whitespace-preserving formatters, or `parsed:reconstruct()` verification). When a rewrite also reads comments or comment-attached directives, pass `captureComments = true` and match `parsed.comments` spans against AST node offsets. See [Lossless Reconstruction](/guide/pipeline/parsing#lossless-reconstruction) for the `tape.kinds` numbering rules.
+
+## Transforming & Printing AST Tables
+
+When you want structural rewrites or code generation without tracking byte offsets, materialize the tree with `Ouro.Ast.toTables`, mutate or insert nodes directly, and emit clean Luau with `Ouro.Ast.print`:
+
+```luau
+--!strict
+local Ouro = require("./ouro")
+
+local parsed = Ouro.parse("local value = 10\nreturn value + 2")
+local tree = assert(Ouro.Ast.toTables(parsed))
+
+-- Replace the initializer `10` with `(10 + 10) * 2`
+tree.body[1].values[1] = {
+	type = "AstExprBinary",
+	op = "Mul",
+	left = {
+		type = "AstExprBinary",
+		op = "Add",
+		left = { type = "AstExprConstantNumber", value = 10 },
+		right = { type = "AstExprConstantNumber", value = 10 },
+	},
+	right = { type = "AstExprConstantNumber", value = 2 },
+}
+
+local printed = Ouro.Ast.print(tree)
+local ok, total = Ouro.run(printed, { preset = "strict" })
+assert(printed == "local value = (10 + 10) * 2\nreturn value + 2")
+assert(ok and total == 42)
 ```

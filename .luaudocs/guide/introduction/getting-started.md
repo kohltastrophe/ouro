@@ -47,7 +47,7 @@ You can also build an `.rbxm` locally with Rojo (`rojo build default.project.jso
 
 ## Run an Untrusted Script Safely
 
-Start with [`Ouro.run`](/api/Ouro#run). It executes Luau source in an isolated environment under the `"balanced"` safety preset by default (`inheritHost = false`, `mode = "text"` for strings, clamped directives, instruction/call/timeout caps, and allocation/pattern limits) and returns a `pcall`-style `(ok, ...resultsOrErr)` tuple:
+Start with [`Ouro.run`](/api/Ouro#run). It executes Luau source in an isolated environment under the `"balanced"` safety preset by default (`inheritHost = false`, `mode = "text"` for strings, ignored directives, instruction/call/timeout caps, and allocation/pattern limits) and returns a `pcall`-style `(ok, ...resultsOrErr)` tuple:
 
 ```luau
 --!strict
@@ -102,7 +102,7 @@ Call `policy:resetBudgets()` to reset instruction, memory, and timeout budgets o
 
 ## Low-Level Fast Loading
 
-When you want direct control over compiled closures without preset overhead, call [`Ouro.load`](/api/Ouro#load). It isolates the global environment (`inheritHost = false`) and executes on the `@native` block-threaded closure VM and host-loop compiler unless you opt into budgets or hooks:
+When you want direct control over compiled closures without preset overhead, call [`Ouro.load`](/api/Ouro#load). It isolates the global environment (`inheritHost = false`) and executes on the Tier-1 direct host-frame VM unless you opt into budgets or hooks:
 
 ```luau
 --!strict

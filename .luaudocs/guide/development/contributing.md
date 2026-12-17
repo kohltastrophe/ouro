@@ -14,7 +14,7 @@ Bug reports and pull requests are welcome. Open an issue before starting large a
 ## Setup
 
 - [Rokit](https://github.com/rojo-rbx/rokit): Run `rokit install` to install the tools pinned in `rokit.toml` (`luau`, `rojo`, `stylua`, `luau-lsp`, `wally`).
-- Python `3.11+`: Run `python3 tools/sert.py fetch` to populate `.sert/` with the pinned [sert](https://github.com/kohltastrophe/sert) test runner and engine definitions locked in `sert.lock`.
+- Python `3.11+` (`3.12+` for upstream sync and `tools/fetch_upstream.py`): Run `python3 tools/sert.py fetch` to populate `.sert/` with the pinned [sert](https://github.com/kohltastrophe/sert) test runner and engine definitions locked in `sert.lock`.
 - Node.js `22.12+`: Needed only if you preview or rebuild the [LuauDocs](https://github.com/kohltastrophe/luaudocs) documentation site.
 
 ## Repository Layout
@@ -23,13 +23,14 @@ Bug reports and pull requests are welcome. Open an issue before starting large a
 init.luau                root standalone entrypoint forwarding `@self/src`
 src/                     Ouro package (Rojo root, --!strict Luau)
   init.luau              public Ouro facade and lazy submodule loader table
+  Ast.luau               lossless AST table materialization and printer entrypoint
   Bytecode.luau          public bytecode codec, disassembler, verifier, and opcode tables
-  Ast.luau               lossless AST table materialization
+  Compiler.luau          low-level IR compiler (`compileProto`) and `CompilerFlags`
   Profiles.luau          built-in upstream, studio, and experimental grammar profiles
-  Compiler.luau          AST-to-bytecode lowering (+ CompilerBuiltinFolding/Builtins/Class/Expr/Folding/Inline/Types)
-  Parser.luau            public parse, parseExpression, parseType, and newContext
-  VM/                    register VM (init, Sandbox, Threaded, ThreadedLower, ThreadedCold, LoopKernels, Dispatch, DispatchGuarded, Fastcalls, Verifier, RuntimeEnv, ResourceLimits, PatternMatch, HostEnv)
-  ...                    lexer, arena, diagnostics, generated defs/tokens/confusables
+  Tokens.luau            generated Luau 0.750 token IDs and reverse name map
+  Types.luau             exported public Luau type definitions
+  Internal/              internal lexer, parser, arena, printer, compiler, and codec modules
+  VM/                    low-level register VM facade (`init.luau`) and `Internal/` 3-tier engine
 tests/                   unit, differential, coverage, fuzz, and Roblox Studio/Cloud specs
   run.luau               headless test entrypoint (`luau tests/run.luau`)
   types/                 compile-time positive and negative (`fail/`) type probes
@@ -41,11 +42,11 @@ docs/
 tools/                   upstream sync, codegen (`generate.py`), C++ oracle build, and `sert.py`
 ```
 
-Files marked as generated in headers (`src/Token.luau`, `src/Confusables.luau`, `src/Grammar.luau`, `src/BytecodeDefs.luau`) are emitted from official Luau sources by `tools/generate.py`. See [Upstream Tracking](/guide/development/upstream) before editing them.
+Files marked as generated in headers (`src/Tokens.luau`, `src/Internal/Confusables.luau`, `src/Internal/Grammar.luau`, `src/Internal/BytecodeDefs.luau`) are emitted from official Luau sources by `tools/generate.py`. See [Upstream Tracking](/guide/development/upstream) before editing them.
 
 ## Verification
 
-Run the full local verification pipeline (formatting, old+new solver analysis, tests, coverage `>= 95%`, codegen, formal invariant proofs, doc audits, and tool tests):
+Run the full local verification pipeline via `tools/verify.py`. It checks formatting, old+new solver analysis, unit tests, and coverage (`>= 95%`). It also runs codegen tests, formal invariant proofs, doc audits, and tool tests:
 
 ```sh
 python3 tools/verify.py
@@ -70,7 +71,7 @@ python3 -m unittest discover -s tools/tests -v
 
 ### C++ Differential, Conformance & Fuzz Oracle
 
-To build the checksum-guarded upstream C++ reference oracle (`Luau 0.749`) and verify parser, compiler, VM, and fuzzer parity:
+To build the checksum-guarded upstream C++ reference oracle (`Luau 0.750`) and verify parser, compiler, VM, and fuzzer parity:
 
 ```sh
 python3 tools/fetch_upstream.py --output /tmp/luau-upstream
@@ -90,16 +91,16 @@ Validate Studio grammar profile flags locally with `tests/studio/profile.luau`.
 
 ## Benchmarks
 
-Verify parity or run the comparative suite locally (`--finu` and `--luauception` are optional):
+Verify parity or run the comparative suite locally (`--fetch-deps` downloads pinned competitors automatically, or pass `--luaucompila`, `--finu`, and `--luauception` manually):
 
 ```sh
-python3 docs/benchmarks/bench.py --verify
+python3 docs/benchmarks/bench.py --fetch-deps --verify --anti-game
 luau --codegen -O2 docs/benchmarks/run.luau
-python3 docs/benchmarks/bench.py --finu /path/to/Fin/Finu/Source.luau --luauception /path/to/luauception
+python3 docs/benchmarks/bench.py --fetch-deps
 python3 docs/benchmarks/chart.py
 ```
 
-The `benchmark` job in [`.github/workflows/ci.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/ci.yml) verifies parity with `--verify` on code changes, and publishes `chart.svg`, `chart-small.svg`, `chart-interp.svg`, and `results.json` to the orphan `assets` branch on releases or manual `workflow_dispatch`. Generated `.json` and `.svg` outputs under `docs/benchmarks/` stay gitignored on `main`; inspect rendered SVGs for text clipping whenever editing `chart.py`. Local ad-hoc benchmarks and Roblox Studio scripts live in `benchmarks/` (gitignored).
+The `benchmark` job in [`.github/workflows/ci.yml`](https://github.com/kohltastrophe/ouro/blob/main/.github/workflows/ci.yml) verifies parity and anti-gaming cliffs with `--verify --anti-game` on code changes. On releases or manual `workflow_dispatch`, it publishes `chart.svg`, `chart-small.svg`, `chart-small-codegen.svg`, `chart-interp.svg`, and `results.json` to the orphan `assets` branch. Generated `.json` and `.svg` outputs under `docs/benchmarks/` stay gitignored on `main`; inspect rendered SVGs for text clipping whenever editing `chart.py`. Local ad-hoc benchmarks and Roblox Studio scripts live in `benchmarks/` (gitignored).
 
 ## Documentation Site & `llms.txt`
 
