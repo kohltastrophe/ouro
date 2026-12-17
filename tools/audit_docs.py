@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import pathlib
 import re
 import sys
@@ -11,7 +12,8 @@ import tomllib
 
 BASE_URL = "https://ouro.kohl.gg"
 DOC_URL_RE = re.compile(r"https://ouro\.kohl\.gg(/[^\s\)\"\>]*)")
-MARKDOWN_API_LINK_RE = re.compile(r"\]\((?:https://ouro\.kohl\.gg)?(/api(?:/[^\s\)\"\>]*)?)\)")
+MARKDOWN_DOC_LINK_RE = re.compile(r"\]\((?:https://ouro\.kohl\.gg)?(/(?:api|guide)(?:/[^\s\)\"\>]*)?)\)")
+MARKDOWN_API_LINK_RE = MARKDOWN_DOC_LINK_RE
 OPEN_DOC_LINK_RE = re.compile(r"\[Open Documentation\]\(https://ouro\.kohl\.gg/[^\s\)]+\)")
 TRIPLE_DASH_DIRECTIVE = re.compile(r"^---\s*@(ignore|private|within|class|param|return|deprecated|tag)\b")
 TRIPLE_DASH_LINE = re.compile(r"^---(?:\s|$)")
@@ -42,11 +44,24 @@ def load_doc_config(repo_root: pathlib.Path) -> tuple[list[str], set[str]]:
     return entries, excludes
 
 
+def _is_excluded(rel: str, excludes: set[str]) -> bool:
+    if rel in excludes:
+        return True
+    for pat in excludes:
+        if pat.endswith("/**"):
+            prefix = pat[:-2]
+            if rel.startswith(prefix):
+                return True
+        elif fnmatch.fnmatch(rel, pat):
+            return True
+    return False
+
+
 def discover_public_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
     entries, excludes = load_doc_config(repo_root)
     files: list[pathlib.Path] = []
     root_init = repo_root / "init.luau"
-    if root_init.is_file() and "init.luau" not in excludes:
+    if root_init.is_file() and not _is_excluded("init.luau", excludes):
         files.append(root_init)
     for entry in entries:
         base = repo_root / entry
@@ -54,7 +69,7 @@ def discover_public_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
             continue
         for luau_path in sorted(base.rglob("*.luau")):
             rel = luau_path.relative_to(repo_root).as_posix()
-            if rel not in excludes:
+            if not _is_excluded(rel, excludes):
                 files.append(luau_path)
     return files
 
@@ -146,7 +161,7 @@ def build_link_index(repo_root: pathlib.Path, excludes: set[str], require_dist: 
             continue
         for luau_path in base.rglob("*.luau"):
             repo_rel = luau_path.relative_to(repo_root).as_posix()
-            if repo_rel in excludes:
+            if _is_excluded(repo_rel, excludes):
                 continue
             rel_sub = luau_path.relative_to(base)
             if rel_sub.as_posix() == "init.luau":
@@ -402,18 +417,72 @@ def audit_markdown_file(
             continue
         if in_fence:
             continue
-        for match in MARKDOWN_API_LINK_RE.finditer(line):
+        for match in MARKDOWN_DOC_LINK_RE.finditer(line):
             path_part = match.group(1)
             route, _, frag = path_part.partition("#")
             if route != "/" and route.endswith("/"):
                 route = route[:-1]
             if route not in link_routes:
-                if has_api_pages:
-                    hits.append(f"{repo_rel}:{i + 1}: broken API doc link route `{path_part}`")
+                if route.startswith("/guide") or has_api_pages:
+                    hits.append(f"{repo_rel}:{i + 1}: broken doc link route `{path_part}`")
             elif frag:
                 anchors = link_routes[route]
-                if (has_dist or anchors) and frag not in anchors:
-                    hits.append(f"{repo_rel}:{i + 1}: broken API doc link anchor `{path_part}`")
+                if (has_dist or route.startswith("/guide") or anchors) and frag not in anchors:
+                    hits.append(f"{repo_rel}:{i + 1}: broken doc link anchor `{path_part}`")
+    return hits
+
+
+def _extract_export_type_docblocks(path: pathlib.Path) -> dict[str, tuple[int, str]]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    docs: dict[str, tuple[int, str]] = {}
+    in_block = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if in_block:
+            if "]]" in line:
+                in_block = False
+            continue
+        if stripped.startswith("--[["):
+            if "]]" not in stripped[4:]:
+                in_block = True
+            continue
+        m = EXPORT_TYPE_DECL.match(line)
+        if not m:
+            continue
+        has_skip, has_blk, blk_text = _preceding_doc_block(lines, i)
+        if has_skip:
+            continue
+        docs[m.group(1)] = (i + 1, blk_text if has_blk else "")
+    return docs
+
+
+def audit_type_docblock_parity(repo_root: pathlib.Path) -> list[str]:
+    canonical_rel = "src/Types.luau"
+    mirror_rels = ("src/init.luau", "init.luau")
+    canonical_path = repo_root / canonical_rel
+    if not canonical_path.is_file():
+        return []
+    existing_mirrors = [rel for rel in mirror_rels if (repo_root / rel).is_file()]
+    if not existing_mirrors:
+        return []
+
+    canonical_docs = _extract_export_type_docblocks(canonical_path)
+    hits: list[str] = []
+    for rel in existing_mirrors:
+        mirror_docs = _extract_export_type_docblocks(repo_root / rel)
+        for name in sorted(set(canonical_docs) - set(mirror_docs)):
+            line_no, _ = canonical_docs[name]
+            hits.append(f"{rel}:1: missing exported type `{name}` declared in `{canonical_rel}:{line_no}`")
+        for name in sorted(set(mirror_docs) - set(canonical_docs)):
+            line_no, _ = mirror_docs[name]
+            hits.append(f"{rel}:{line_no}: extra exported type `{name}` not declared in `{canonical_rel}`")
+        for name in sorted(set(canonical_docs) & set(mirror_docs)):
+            c_line, c_doc = canonical_docs[name]
+            m_line, m_doc = mirror_docs[name]
+            if m_doc != c_doc:
+                hits.append(
+                    f"{rel}:{m_line}: docblock for `export type {name}` drifted from `{canonical_rel}:{c_line}`"
+                )
     return hits
 
 
@@ -423,6 +492,7 @@ def run_audit(repo_root: pathlib.Path, require_dist: bool = False) -> list[str]:
     hits: list[str] = []
     for path in discover_public_files(repo_root):
         hits.extend(audit_file(path, repo_root, has_dist, link_routes, require_dist=require_dist))
+    hits.extend(audit_type_docblock_parity(repo_root))
     for md_path in discover_markdown_files(repo_root):
         hits.extend(audit_markdown_file(md_path, repo_root, has_dist, link_routes))
     return hits

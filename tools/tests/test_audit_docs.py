@@ -208,6 +208,64 @@ class AuditDocsTest(unittest.TestCase):
             self.assertNotIn("`Exposed`", joined)
             self.assertNotIn("`SubMod`", joined)
 
+    def test_detects_triplicated_type_docblock_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "luaudocs.toml").write_text('[source]\nentries = ["src"]\nexclude = []\n', encoding="utf-8")
+            (root / ".luaudocs" / "guide" / "introduction").mkdir(parents=True)
+            (root / ".luaudocs" / "guide" / "introduction" / "index.md").write_text(
+                "# Intro\n\n## Overview\n",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            header = "\n".join(
+                [
+                    "--!strict",
+                    "--[[",
+                    "Module doc.",
+                    "",
+                    "[Open Documentation](https://ouro.kohl.gg/guide/introduction/#overview)",
+                    "]]",
+                    "",
+                ]
+            )
+            canonical_doc = "\n".join(
+                [
+                    "--[[",
+                    "Canonical type doc.",
+                    "",
+                    "[Open Documentation](https://ouro.kohl.gg/guide/introduction/#overview)",
+                    "]]",
+                ]
+            )
+            drifted_doc = "\n".join(
+                [
+                    "--[[",
+                    "Drifted type doc.",
+                    "",
+                    "[Open Documentation](https://ouro.kohl.gg/guide/introduction/#overview)",
+                    "]]",
+                ]
+            )
+            (root / "src" / "Types.luau").write_text(
+                header + canonical_doc + "\nexport type Alpha = number\n" + canonical_doc + "\nexport type Beta = string\nreturn {}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "init.luau").write_text(
+                header + drifted_doc + "\nexport type Alpha = number\nreturn {}\n",
+                encoding="utf-8",
+            )
+            (root / "init.luau").write_text(
+                header + canonical_doc + "\nexport type Alpha = number\n" + canonical_doc + "\nexport type Beta = string\nreturn {}\n",
+                encoding="utf-8",
+            )
+
+            hits = self.mod.audit_type_docblock_parity(root)
+            joined = "\n".join(hits)
+            self.assertIn("src/init.luau:1: missing exported type `Beta`", joined)
+            self.assertIn("docblock for `export type Alpha` drifted from `src/Types.luau:", joined)
+            self.assertFalse(any(h.startswith("init.luau:") for h in hits))
+
 
 if __name__ == "__main__":
     unittest.main()

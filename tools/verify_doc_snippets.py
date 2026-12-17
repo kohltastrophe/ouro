@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import re
 import shutil
@@ -43,6 +44,19 @@ def discover_markdown_files(repo_root: Path) -> list[Path]:
     return files
 
 
+def _is_excluded(rel: str, excludes: set[str]) -> bool:
+    if rel in excludes:
+        return True
+    for pat in excludes:
+        if pat.endswith("/**"):
+            prefix = pat[:-2]
+            if rel.startswith(prefix):
+                return True
+        elif fnmatch.fnmatch(rel, pat):
+            return True
+    return False
+
+
 def discover_luau_doc_files(repo_root: Path) -> list[Path]:
     cfg_path = repo_root / "luaudocs.toml"
     entries = ["src"]
@@ -55,7 +69,7 @@ def discover_luau_doc_files(repo_root: Path) -> list[Path]:
 
     files: list[Path] = []
     root_init = repo_root / "init.luau"
-    if root_init.is_file() and "init.luau" not in excludes:
+    if root_init.is_file() and not _is_excluded("init.luau", excludes):
         files.append(root_init)
     for entry in entries:
         base = repo_root / entry
@@ -63,7 +77,7 @@ def discover_luau_doc_files(repo_root: Path) -> list[Path]:
             continue
         for luau_path in sorted(base.rglob("*.luau")):
             rel = luau_path.relative_to(repo_root).as_posix()
-            if rel not in excludes:
+            if not _is_excluded(rel, excludes):
                 files.append(luau_path)
     return files
 
@@ -156,7 +170,22 @@ def extract_luau_doc_snippets(luau_path: Path) -> list[Snippet]:
 
     if in_fence:
         raise ValueError(f"{luau_path}:{fence_start}: unclosed ```luau code fence in doc comment")
-    return snippets
+    return deduplicate_snippets(snippets)
+
+
+def deduplicate_snippets(snippets: list[Snippet]) -> list[Snippet]:
+    """Deduplicate identical snippets within the same source file, keeping executable copies over parse-only ones."""
+    deduped: list[Snippet] = []
+    seen: dict[tuple[Path, str], int] = {}
+    for snip in snippets:
+        key = (snip.source_file, snip.code)
+        existing_idx = seen.get(key)
+        if existing_idx is None:
+            seen[key] = len(deduped)
+            deduped.append(snip)
+        elif deduped[existing_idx].parse_only and not snip.parse_only:
+            deduped[existing_idx] = snip
+    return deduped
 
 
 def rewrite_snippet_code(code: str) -> str:

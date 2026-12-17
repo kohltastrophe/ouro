@@ -120,7 +120,56 @@ class VerifyDocSnippetsTest(unittest.TestCase):
         self.assertIn("init.luau", rels)
         self.assertIn("src/init.luau", rels)
         self.assertIn("src/Bytecode.luau", rels)
-        self.assertNotIn("src/Arena.luau", rels)
+        self.assertNotIn("src/Internal/Arena.luau", rels)
+
+    def test_deduplicates_identical_luau_doc_snippets_per_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            luau_file = Path(tmp) / "Dup.luau"
+            luau_file.write_text(
+                "\n".join(
+                    [
+                        "--!strict",
+                        "type PublicApi = {",
+                        "\t--[[",
+                        "\tFirst copy (parse-only).",
+                        "",
+                        "\t```luau parse-only",
+                        "\tlocal x = 1 + 1",
+                        "\tassert(x == 2)",
+                        "\t```",
+                        "\t]]",
+                        "\trun: () -> (),",
+                        "}",
+                        "--[[",
+                        "Second copy (executable).",
+                        "",
+                        "```luau",
+                        "local x = 1 + 1",
+                        "assert(x == 2)",
+                        "```",
+                        "]]",
+                        "local function run() end",
+                        "--[[",
+                        "Third copy (exact duplicate).",
+                        "",
+                        "```luau",
+                        "local x = 1 + 1",
+                        "assert(x == 2)",
+                        "```",
+                        "]]",
+                        "return { run = run }",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            snips = self.mod.extract_luau_doc_snippets(luau_file)
+            self.assertEqual(len(snips), 1)
+            self.assertFalse(snips[0].parse_only)
+            self.assertEqual(snips[0].code, "local x = 1 + 1\nassert(x == 2)\n")
+
+        init_snips = self.mod.extract_luau_doc_snippets(REPO_ROOT / "src" / "init.luau")
+        self.assertEqual(len(init_snips), len({s.code for s in init_snips}))
 
 
 if __name__ == "__main__":
