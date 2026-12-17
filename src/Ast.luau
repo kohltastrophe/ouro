@@ -1,18 +1,23 @@
 --!strict
 --!optimize 2
 --[[
-Optional AST table materialization (`Ouro.Ast`).
+Optional AST table materialization and semantic printing (`Ouro.Ast`).
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 ]]
 
-local Arena = require("./Arena")
-local CallerError = require("./CallerError")
-local Schema = require("./Schema")
+local Arena = require("./Internal/Arena")
+local CallerError = require("./Internal/CallerError")
+local Schema = require("./Internal/Schema")
 local Types = require("./Types")
 CallerError.registerSource()
 local K, kindNames = Arena.Kinds, Arena.kindNames
 --- @ignore
 type AstTable = Types.AstTable
+--- @ignore
+type PrintOptions = Types.PrintOptions
+--- @ignore
+type AstPrinterModule = typeof(require("./Internal/AstPrinter"))
+local cachedPrinter: AstPrinterModule? = nil
 local ACCESS_NAMES: { [number]: string } = { [1] = "read", [2] = "write", [3] = "readwrite" }
 local ITEM_KINDS: { [string]: string } = { List = "item", Record = "record", General = "general" }
 local visitNode: (ctx: any, id: number) -> any
@@ -179,5 +184,24 @@ function Ast.toTables(result: Types.ParseResult): AstTable?
 		memo = table.create(#arena.nodes),
 		bindings = table.create(#arena.bindings),
 	}, result.root)
+end
+--[[ Prints an `AstTable` node or `ParseResult` back into valid Luau source code. Throws a caller-framed error on invalid inputs, unknown options, `Ast*Error` nodes, or cyclic trees. [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#printing-ast) ]]
+function Ast.print(input: AstTable | Types.ParseResult, options: PrintOptions?): string
+	local raw: any = input
+	local node: AstTable
+	if type(raw) == "table" and type(raw.arena) == "table" and type(raw.root) == "number" then
+		if raw.root == 0 then
+			CallerError.throw("Ast.print cannot print an empty ParseResult (root == 0)", 2)
+		end
+		node = Ast.toTables(input :: Types.ParseResult) :: AstTable
+	elseif type(raw) == "table" and type(raw.type) == "string" then
+		node = input :: AstTable
+	else
+		CallerError.throw("Ast.print expected an AstTable or ParseResult", 2)
+	end
+	if cachedPrinter == nil then
+		cachedPrinter = require("./Internal/AstPrinter")
+	end
+	return (cachedPrinter :: AstPrinterModule).printNode(node, options)
 end
 return table.freeze(Ast)

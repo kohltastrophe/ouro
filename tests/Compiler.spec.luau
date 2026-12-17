@@ -1,14 +1,15 @@
 --!strict
-local BytecodeBuilder = require("../src/BytecodeBuilder")
-local BytecodeCodec = require("../src/BytecodeCodec")
-local BytecodeDefs = require("../src/BytecodeDefs")
-local BytecodeDisassembler = require("../src/BytecodeDisassembler")
-local Compiler = require("../src/Compiler")
-local CompilerBuiltinFolding = require("../src/CompilerBuiltinFolding")
-local CompilerBuiltins = require("../src/CompilerBuiltins")
-local CompilerFolding = require("../src/CompilerFolding")
+local BytecodeBuilder = require("../src/Internal/BytecodeBuilder")
+local BytecodeCodec = require("../src/Internal/BytecodeCodec")
+local BytecodeDefs = require("../src/Internal/BytecodeDefs")
+local BytecodeDisassembler = require("../src/Internal/BytecodeDisassembler")
+local Compiler = require("../src/Internal/Compiler")
+local CompilerBuiltinFolding = require("../src/Internal/CompilerBuiltinFolding")
+local CompilerBuiltins = require("../src/Internal/CompilerBuiltins")
+local CompilerFolding = require("../src/Internal/CompilerFolding")
 local Helpers = require("./Helpers")
 local Parser = require("../")
+local Ouro = Parser
 local PublicTypes = require("../src/Types")
 local VM = require("../src/VM")
 local sert = require("@sert") :: any
@@ -624,7 +625,7 @@ describe("Compiler", function()
 				optimizationLevel = 2,
 				flags = {
 					LuauCompileTableBuiltinsCreateClear = true,
-					DebugLuauBufferVectorFastcalls = true,
+					LuauBufferVectorFastcalls = true,
 				},
 			}
 		)
@@ -695,7 +696,7 @@ describe("Compiler", function()
 				optimizationLevel = 2,
 				debugLevel = 2,
 				typeInfoLevel = 1,
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 				flags = {
 					LuauOptimizeExportTable = optExport,
 					LuauExportedTypesParticipateInScc = true,
@@ -709,6 +710,17 @@ describe("Compiler", function()
 			local deser = assert(BytecodeCodec.deserialize(assert(resClass.bytecode)))
 			expect(#deser.protos >= 5, "deserializes class and export bytecode")
 		end
+
+		local staticAssignBc, staticAssignErr = Compiler.compile(
+			"class Point\n\tprivate function _helper(self) end\n\tfunction rig(self, f)\n\t\tself._helper = f\n\tend\nend",
+			{ parse = { profile = "experimental" } }
+		)
+		expect(
+			staticAssignBc == nil
+				and staticAssignErr ~= nil
+				and string.find(staticAssignErr, "Attempt to assign static field of a class", 1, true) ~= nil,
+			"assigning static private class field raises Luau 0.750 compile error"
+		)
 
 		-- LuauExportedTypesParticipateInScc sets LPF_USES_EXPORT on top-level unless module returns
 		local expTypeNoRet = assert(
@@ -739,7 +751,7 @@ describe("Compiler", function()
 
 		-- Export + top-level return conflict diagnostic
 		local conflictRes = Compiler.compileResult("export local x = 1\nreturn x", {
-			parseOptions = { profile = "experimental" },
+			parse = { profile = "experimental" },
 		})
 		sert.eq(conflictRes.status, "parseError")
 		expect(
@@ -1030,7 +1042,7 @@ describe("Compiler", function()
 					vectorType = "Vec3",
 					vectorCtor = "vec3",
 					disabledBuiltins = { "assert", "math.abs", "bit32" },
-					parseOptions = { profile = "experimental" },
+					parse = { profile = "experimental" },
 				}
 			)
 			expect(string.find(dumpInl, "COVERAGE", 1, true) ~= nil, "emits COVERAGE instructions")
@@ -1088,7 +1100,7 @@ describe("Compiler", function()
 			expect(string.find(upErr.error or "", "Out of upvalue registers", 1, true) ~= nil, "upvalue limit error")
 
 			local nonTopExport = Compiler.compileResult("do export local x = 1 end", {
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 			})
 			sert.eq(nonTopExport.status, "parseError")
 			expect(string.find(nonTopExport.error or "", "top-level", 1, true) ~= nil, "non-top-level export error")
@@ -1105,7 +1117,7 @@ describe("Compiler", function()
 			]],
 				{
 					optimizationLevel = 2,
-					flags = { DebugLuauBufferVectorFastcalls = true },
+					flags = { LuauBufferVectorFastcalls = true },
 				}
 			)
 			expect(
@@ -1116,11 +1128,13 @@ describe("Compiler", function()
 			local useFenvFactory = assert(VM.loadBytecode(assert(fenvRes.bytecode), {
 				name = "=use_fenv",
 				env = VM.createEnvironment({
-					buffer = {
-						writevectorf32x2 = function() end,
-						readvectorf32x2 = function()
-							return vector.create(1, 2, 0)
-						end,
+					globals = {
+						buffer = {
+							writevectorf32x2 = function() end,
+							readvectorf32x2 = function()
+								return vector.create(1, 2, 0)
+							end,
+						},
 					},
 				}),
 			}))
@@ -1150,7 +1164,7 @@ describe("Compiler", function()
 			]],
 				{
 					optimizationLevel = 2,
-					parseOptions = { profile = "experimental" },
+					parse = { profile = "experimental" },
 				}
 			)
 			expect(string.find(miscDump, "NEWCLASS", 1, true) ~= nil, "compiles PlainBox without explicit __init")
@@ -1215,7 +1229,7 @@ describe("Compiler", function()
 					{
 						optimizationLevel = 2,
 						typeInfoLevel = 1,
-						parseOptions = { profile = "experimental" },
+						parse = { profile = "experimental" },
 						librariesWithKnownMembers = { "CustomLib" },
 						libraryMemberTypeCb = function(lib: string, member: string): number
 							if lib == "CustomLib" then
@@ -1293,7 +1307,11 @@ describe("Compiler", function()
 				"compileResult.builder:toProtoModule()@O" .. tostring(optLevel)
 			)
 
-			local protoOnly, protoErr = Compiler.compileProto(pr, opts)
+			local protoOnly, protoErr = Compiler.compileProto(pr, {
+				optimizationLevel = optLevel,
+				debugLevel = 2,
+				typeInfoLevel = 1,
+			})
 			sert.eq(protoErr, nil)
 			local checkedProto = assert(protoOnly, "compileProto returned ProtoModule")
 			Helpers.assertDeepEqual(checkedProto, deserialized, "compileProto@O" .. tostring(optLevel))
@@ -1435,7 +1453,7 @@ describe("Compiler", function()
 		]],
 			{
 				optimizationLevel = 2,
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 				flags = { LuauOptimizeExportTable = true },
 			}
 		)
@@ -1463,11 +1481,9 @@ describe("Compiler", function()
 		]],
 			{
 				optimizationLevel = 2,
-				parseOptions = { profile = expNoClassProfile },
+				parse = { profile = expNoClassProfile },
 				flags = {
 					LuauCompileRequireNoInline = true,
-					LuauCompileCapturedCallTarget = true,
-					LuauCompileLoopUnrollNegativeZero = true,
 				},
 			}
 		)
@@ -1503,11 +1519,8 @@ describe("Compiler", function()
 			BytecodeCodec.insnOp(assert(BytecodeCodec.deserialize(rawEncoded)).protos[1].code[1]),
 			bit32.bxor(BytecodeCodec.insnOp(canonicalProto.protos[1].code[1]), 0x15)
 		)
-		local okProtoEnc, errProtoEnc = pcall(
-			Compiler.compileProto,
-			"return 40 + 2",
-			{ optimizationLevel = 2, encoder = encoderFn } :: PublicTypes.CompileOptions
-		)
+		local okProtoEnc, errProtoEnc =
+			pcall(Compiler.compileProto, "return 40 + 2", { optimizationLevel = 2, encoder = encoderFn } :: any)
 		sert.eq(okProtoEnc, false)
 		expect(
 			string.find(tostring(errProtoEnc), "Invalid CompileOptions.encoder", 1, true) ~= nil,
@@ -1574,7 +1587,7 @@ describe("Compiler", function()
 		]],
 			{
 				optimizationLevel = 2,
-				parseOptions = { profile = expNoClassProfile },
+				parse = { profile = expNoClassProfile },
 			}
 		)
 		sert.eq(whileAssignRes.status, "ok")
@@ -1587,7 +1600,7 @@ describe("Compiler", function()
 			Compiler.compile("return 1", { flags = { UnknownCompilerFlag = true } })
 		end, "Unknown")
 		sert.throws(function()
-			Compiler.compile("return 1", { flags = { LuauCompileTableFoldFix = "yes" :: any } })
+			Compiler.compile("return 1", { flags = { LuauCompileConstantRecordFix = "yes" :: any } })
 		end, "Invalid compiler flag value")
 	end)
 
@@ -1630,7 +1643,7 @@ describe("Compiler", function()
 			sert.eq(r3, 3)
 
 			-- 3. Unconditional _G mutability across reads at O2
-			local gEnv = VM.createEnvironment({})
+			local gEnv = VM.createEnvironment({ globals = {} })
 			gEnv._G = gEnv
 			gEnv.readG = function()
 				return gEnv._G.foo
@@ -1763,7 +1776,7 @@ describe("Compiler", function()
 			ifNoClassProfile.DebugLuauUserDefinedClasses = false
 			local ifLocFalseBc = assert(Compiler.compile("if local x = false then return 1 else return 2 end", {
 				optimizationLevel = 2,
-				parseOptions = { profile = ifNoClassProfile },
+				parse = { profile = ifNoClassProfile },
 			}))
 			local ifLocFn = assert(VM.loadBytecode(ifLocFalseBc, { name = "=if_loc_false" }))
 			sert.eq(ifLocFn(), 2)
@@ -1841,10 +1854,8 @@ describe("Compiler", function()
 			expect(string.find(assert(fragErr), "AstStatBlock", 1, true) ~= nil, tostring(fragErr))
 			sert.eq(Compiler.compileResult(fragRes).status, "parseError")
 
-			-- 2. Default compiler bugfix flags and O2 -0.0 loop unroll (explicit opt-in overrides)
-			sert.eq(Compiler.CompilerFlags.LuauCompileCapturedCallTarget, false)
-			sert.eq(Compiler.CompilerFlags.LuauCompileLoopUnrollNegativeZero, false)
-			sert.eq(Compiler.CompilerFlags.LuauCompileTableFoldFix, false)
+			-- 2. Default 0.750 compiler behavior (retired flags now permanent: -0.0 loop unroll, captured call target, table fold fix)
+			sert.eq(Compiler.CompilerFlags.LuauBufferVectorFastcalls, false)
 
 			local negZeroLoopSrc = [[
 			local out = {}
@@ -1855,12 +1866,7 @@ describe("Compiler", function()
 		]]
 			local nzFn = assert(
 				VM.loadBytecode(
-					assert(
-						Compiler.compile(
-							negZeroLoopSrc,
-							{ optimizationLevel = 2, flags = { LuauCompileLoopUnrollNegativeZero = true } }
-						)
-					),
+					assert(Compiler.compile(negZeroLoopSrc, { optimizationLevel = 2 })),
 					{ name = "=nz_unroll" }
 				)
 			)
@@ -1875,29 +1881,13 @@ describe("Compiler", function()
 			return f()
 		]]
 			local capCallFn = assert(
-				VM.loadBytecode(
-					assert(
-						Compiler.compile(
-							capCallSrc,
-							{ optimizationLevel = 2, flags = { LuauCompileCapturedCallTarget = true } }
-						)
-					),
-					{ name = "=cap_call" }
-				)
+				VM.loadBytecode(assert(Compiler.compile(capCallSrc, { optimizationLevel = 2 })), { name = "=cap_call" })
 			)
 			sert.eq(capCallFn(), 2)
 
 			local tblFoldSrc = "return ({ x = 1, x = 2 }).x"
 			local tblFoldFn = assert(
-				VM.loadBytecode(
-					assert(
-						Compiler.compile(
-							tblFoldSrc,
-							{ optimizationLevel = 2, flags = { LuauCompileTableFoldFix = true } }
-						)
-					),
-					{ name = "=tbl_fold" }
-				)
+				VM.loadBytecode(assert(Compiler.compile(tblFoldSrc, { optimizationLevel = 2 })), { name = "=tbl_fold" })
 			)
 			sert.eq(tblFoldFn(), 2)
 
@@ -1995,7 +1985,7 @@ describe("Compiler", function()
 			)
 			local constFn = assert(VM.loadBytecode(constBc, {
 				name = "=const_cb",
-				env = VM.createEnvironment({ CustomK = { kTbl = "liveTbl" } }),
+				env = VM.createEnvironment({ globals = { CustomK = { kTbl = "liveTbl" } } }),
 			}))
 			local cNil, cBool, cNum, cStr, cVf, cVd, cTbl = constFn()
 			sert.eq(cNil, true)
@@ -2039,7 +2029,7 @@ describe("Compiler", function()
 			sert.eq(string.byte(tinfo, tPos), BytecodeTypes.LBC_TYPE_NUMBER, "local b inferred as LBC_TYPE_NUMBER")
 			expect(
 				string.find(
-					assert(BytecodeDisassembler.disassemble(btestMod, BytecodeBuilder.DumpFlags.Types)),
+					assert(BytecodeDisassembler.disassemble(btestMod, { flags = BytecodeBuilder.DumpFlags.Types })),
 					"number",
 					1,
 					true
@@ -2112,7 +2102,7 @@ describe("Compiler", function()
 		]],
 				{
 					optimizationLevel = 2,
-					parseOptions = { profile = "experimental" },
+					parse = { profile = "experimental" },
 				}
 			))
 			expect(#siblingMod.protos >= 4, "sibling class methods compile cleanly")
@@ -2169,7 +2159,7 @@ describe("Compiler", function()
 			expect(sawJumpEq, "libraryMemberConstantCb table comparison does not constant-fold")
 			local liveCfgFn = assert(VM.loadProto(libEqMod, {
 				name = "=cfg_eq",
-				env = VM.createEnvironment({ Cfg = { opts = { a = 1 } } }),
+				env = VM.createEnvironment({ globals = { Cfg = { opts = { a = 1 } } } }),
 			}))
 			sert.eq(liveCfgFn(), true)
 
@@ -2181,7 +2171,7 @@ describe("Compiler", function()
 			sert.eq(localTblFn(), true)
 
 			-- 2. tryIndexConstantTable with unknown key + nested vector coercion in libraryMemberConstantCb
-			local unkIdxFn = assert(VM.load("local u; local t = { a = 1 }; return t[u]", { name = "=unk_idx" }))
+			local unkIdxFn = assert(Ouro.load("local u; local t = { a = 1 }; return t[u]", { name = "=unk_idx" }))
 			sert.eq(unkIdxFn(), nil)
 
 			local function compileNestedVec(prec: number): number
@@ -2252,24 +2242,22 @@ describe("Compiler", function()
 				end, tc.match)
 			end
 
-			local nzOffFn = assert(
-				VM.loadBytecode(
-					assert(Compiler.compile(
-						[[
+			local nzOnFn = assert(VM.loadBytecode(
+				assert(Compiler.compile(
+					[[
 					local out = {}
 					for i = -0.0, 0, 1 do
 						out[#out + 1] = 1 / i
 					end
-					return #out, out[1] == math.huge
+					return #out, out[1] == -math.huge
 				]],
-						{ optimizationLevel = 2, flags = { LuauCompileLoopUnrollNegativeZero = false } }
-					)),
-					{ name = "=nz_off" }
-				)
-			)
-			local nzOffLen, nzOffSign = nzOffFn()
-			sert.eq(nzOffLen, 1)
-			sert.eq(nzOffSign, true)
+					{ optimizationLevel = 2 }
+				)),
+				{ name = "=nz_on" }
+			))
+			local nzOnLen, nzOnSign = nzOnFn()
+			sert.eq(nzOnLen, 1)
+			sert.eq(nzOnSign, true)
 
 			sert.throws(function()
 				Compiler.compileResult(123 :: any)
@@ -2311,16 +2299,16 @@ describe("Compiler", function()
 			-- 1. Valid CompilerFlags accepted; removed/unknown flags rejected
 			local flagRes = Compiler.compileResult("local x = true; return x", {
 				flags = {
-					LuauCompileCapturedCallTarget = true,
-					LuauCompileTableFoldFix = true,
+					LuauBufferVectorFastcalls = true,
+					LuauCompileConstantRecordFix = true,
 				},
 			})
 			sert.eq(flagRes.status, "ok")
 			sert.throws(function()
-				Compiler.compileResult("return 1", { flags = { LuauInlinerNamecallSelfFromMove = true } :: any })
+				Compiler.compileResult("return 1", { flags = { LuauCompileCapturedCallTarget = true } :: any })
 			end, "Unknown compiler flag")
 			sert.throws(function()
-				Compiler.compileResult("return 1", { flags = { LuauBytecodeLoadbSkip = true } :: any })
+				Compiler.compileResult("return 1", { flags = { LuauCompileTableFoldFix = true } :: any })
 			end, "Unknown compiler flag")
 
 			-- 2. Aliased and fallback inlined builtins resolve at O2
@@ -2498,7 +2486,7 @@ end
 return walk(-5, 3, true, { [5] = 2 }) + globalFn() + C.new():calc(-2, 4, true, { a = 1 })
 ]]
 			local nativeRes = Compiler.compileResult(builtinAstSrc, {
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 				optimizationLevel = 0,
 				typeInfoLevel = 1,
 			})
@@ -2507,7 +2495,7 @@ return walk(-5, 3, true, { [5] = 2 }) + globalFn() + C.new():calc(-2, 4, true, {
 			expect(string.find(nativeDump, "FASTCALL", 1, true) ~= nil, nativeDump)
 
 			local o1BuiltinsRes = Compiler.compileResult(builtinAstSrc, {
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 				optimizationLevel = 1,
 				typeInfoLevel = 1,
 				disabledBuiltins = { "bit32.*" },
@@ -2657,7 +2645,7 @@ return a, b, c, sum, emptyInterp, fullInterp
 ]]
 			local ifLocalDump, ifLocalRes = disassemble(ifLocalSrc, {
 				optimizationLevel = 2,
-				parseOptions = { profile = { LuauExperimentalIfLocalSyntax = true } },
+				parse = { profile = { LuauExperimentalIfLocalSyntax = true } },
 			})
 			expect(string.find(ifLocalDump, "hello world!", 1, true) ~= nil, "folds constant interp string")
 			local ifLocalFn = assert(VM.loadBytecode(assert(ifLocalRes.bytecode), { name = "=iflocal" }))
@@ -2733,7 +2721,7 @@ end
 local inst = BaseClass { x = 4 }
 return inst
 ]],
-				{ parseOptions = { profile = "experimental" }, optimizationLevel = 1 }
+				{ parse = { profile = "experimental" }, optimizationLevel = 1 }
 			)
 			sert.eq(clsCompileRes.status, "ok")
 
@@ -2746,7 +2734,7 @@ class P
 	end
 end
 ]],
-				{ parseOptions = { profile = "experimental" } }
+				{ parse = { profile = "experimental" } }
 			)
 			sert.eq(undefPrivRes.status, "compileError")
 			expect(string.find(undefPrivRes.error or "", "undefined private field", 1, true) ~= nil, undefPrivRes.error)
@@ -2757,7 +2745,7 @@ end
 			end
 			local nestedClsSrc = table.concat(nestedClsParts) .. string.rep("end ", 514)
 			local nestedClsRes = Compiler.compileResult(nestedClsSrc, {
-				parseOptions = { profile = "experimental", recursionLimit = 2000 },
+				parse = { profile = "experimental", recursionLimit = 2000 },
 			})
 			sert.eq(nestedClsRes.status, "compileError")
 			expect(string.find(nestedClsRes.error or "", "Class nest exceeded", 1, true) ~= nil, nestedClsRes.error)
@@ -2767,7 +2755,7 @@ end
 			expect(string.find(exprParseErr.error or "", "AstStatBlock", 1, true) ~= nil, exprParseErr.error)
 
 			local declCompileRes = Compiler.compileResult("declare foo: number\nreturn 7", {
-				parseOptions = { allowDeclarationSyntax = true },
+				parse = { allowDeclarationSyntax = true },
 			})
 			sert.eq(declCompileRes.status, "ok")
 
@@ -2882,7 +2870,7 @@ end
 return v
 ]],
 				{
-					parseOptions = { profile = "experimental" },
+					parse = { profile = "experimental" },
 					optimizationLevel = 2,
 					dumpFlags = bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Remarks),
 					flags = { LuauCompileInlineThreshold = 1000 },
@@ -2902,7 +2890,7 @@ return v
 			end
 			local cls201Src = table.concat(cls201Parts) .. "return s._p " .. string.rep("end ", 402)
 			local clsMethodUvErr = Compiler.compileResult(cls201Src, {
-				parseOptions = { profile = "experimental", recursionLimit = 2000 },
+				parse = { profile = "experimental", recursionLimit = 2000 },
 			})
 			sert.eq(clsMethodUvErr.status, "compileError")
 			expect(
@@ -2921,7 +2909,7 @@ return v
 			local clsExprUvErr = Compiler.compileResult(
 				uvBase
 					.. `\nclass BigUvExpr\n\tprivate _p: number\n\tfunction m(s)\n\t\treturn s._p + {uvExpr}\n\tend\nend`,
-				{ parseOptions = { profile = "experimental" } }
+				{ parse = { profile = "experimental" } }
 			)
 			sert.eq(clsExprUvErr.status, "compileError")
 			expect(
@@ -2982,7 +2970,7 @@ return optFn
 
 		-- export class without LuauExportValueSyntax error
 		local expClsErr = Compiler.compileResult("export class E\nend", {
-			parseOptions = { profile = { DebugLuauUserDefinedClasses = true, LuauExportValueSyntax = false } },
+			parse = { profile = { DebugLuauUserDefinedClasses = true, LuauExportValueSyntax = false } },
 		})
 		sert.eq(expClsErr.status, "compileError")
 		expect(string.find(expClsErr.error or "", "LuauExportValueSyntax", 1, true) ~= nil, expClsErr.error)
@@ -3038,7 +3026,7 @@ return testIfLocal(5, true), testIfLocal(nil, false), testIfLocalConstTbl()
 ]]
 		local ifLocalRes = Compiler.compileResult(ifLocalTblSrc, {
 			optimizationLevel = 2,
-			parseOptions = { profile = { LuauExperimentalIfLocalSyntax = true } },
+			parse = { profile = { LuauExperimentalIfLocalSyntax = true } },
 		})
 		sert.eq(ifLocalRes.status, "ok")
 
@@ -3104,7 +3092,7 @@ return Point, getPoint
 ]],
 			{
 				optimizationLevel = 1,
-				parseOptions = { profile = { DebugLuauUserDefinedClasses = true } },
+				parse = { profile = { DebugLuauUserDefinedClasses = true } },
 			}
 		)
 		expect(string.find(constClassDump, "DUPCLOSURE", 1, true) ~= nil, constClassDump)
@@ -3708,7 +3696,7 @@ return foo()
 ]]
 			local noinlineMod = assert(Compiler.compileProto(noinlineSrc, {
 				optimizationLevel = 2,
-				parseOptions = { profile = { LuauNoInline = true } },
+				parse = { profile = { LuauNoInline = true } },
 			}))
 			sert.eq(bit32.band(noinlineMod.protos[1].flags, BytecodeDefs.ProtoFlags.LPF_INLINABLE), 0)
 			sert.eq(assert(VM.loadProto(noinlineMod))(), 42)
@@ -3733,7 +3721,7 @@ return t1.a, t2.a, t3.a
 ]]
 			local condLocalBc = assert(Compiler.compile(condLocalSrc, {
 				optimizationLevel = 2,
-				parseOptions = {
+				parse = {
 					profile = { LuauExperimentalIfLocalSyntax = true, LuauExperimentalWhileLocalSyntax = true },
 				},
 				flags = { LuauCompileTableFoldConditionLocals = true },
@@ -3851,10 +3839,11 @@ return a, b, c
 			expect(string.sub(entry, 1, 11) == "AllowedLib.", "unexpected type callback: " .. entry)
 		end
 		expect(#constCalls >= 1, "expected AllowedLib constant callback")
-		local env = VM.createEnvironment({
-			AllowedLib = { answer = 1 },
-			OtherLib = { secret = 7 },
-		})
+		local env =
+			VM.createEnvironment({ globals = {
+				AllowedLib = { answer = 1 },
+				OtherLib = { secret = 7 },
+			} })
 		local a, b, c = assert(VM.loadBytecode(bc, { env = env }))()
 		sert.eq(a, math.pi)
 		sert.eq(b, 42)
@@ -3902,7 +3891,8 @@ return apply(add, 41)
 		local opts: PublicTypes.CompileOptions = { optimizationLevel = 1, debugLevel = 2, typeInfoLevel = 1 }
 		local bc = assert(Compiler.compile(src, opts))
 		local decMod: any = assert(BytecodeCodec.deserialize(bc))
-		local cpMod: any = assert(Compiler.compileProto(src, opts))
+		local cpMod: any =
+			assert(Compiler.compileProto(src, { optimizationLevel = 1, debugLevel = 2, typeInfoLevel = 1 }))
 
 		local sawCallFb, sawInlinable = false, false
 		for _, p in decMod.protos do
@@ -3955,7 +3945,7 @@ return apply(add, 41)
 		local src = "local cond = false\nlocal x: number = 0\nif cond then\n"
 			.. body
 			.. 'end\nlocal after: string = "after_marker"\nreturn x, after\n'
-		local opts: PublicTypes.CompileOptions = { optimizationLevel = 0, debugLevel = 2, typeInfoLevel = 1 }
+		local opts: PublicTypes.CompileProtoOptions = { optimizationLevel = 0, debugLevel = 2, typeInfoLevel = 1 }
 		local mod = assert(Compiler.compileProto(src, opts))
 		local main = mod.protos[mod.mainid + 1]
 
@@ -4032,7 +4022,7 @@ return apply(add, 41)
 		local optAny = bit32.bor(BytecodeTypes.LBC_TYPE_ANY, BytecodeTypes.LBC_TYPE_OPTIONAL_BIT)
 		local optDep = bit32.bor(BytecodeTypes.LBC_TYPE_INTEGER_DEPRECATED, BytecodeTypes.LBC_TYPE_OPTIONAL_BIT)
 		local src = "return MyLib.optUd[1], MyLib.optAny[1], MyLib.optDep[1]"
-		local opts: PublicTypes.CompileOptions = {
+		local opts: PublicTypes.CompileProtoOptions = {
 			typeInfoLevel = 1,
 			userdataTypes = { "CustomUd", "UnusedUd" },
 			librariesWithKnownMembers = { "MyLib" },
@@ -4058,6 +4048,526 @@ return apply(add, 41)
 		expect(string.find(dis, "CustomUd?", 1, true) ~= nil, "expected optional CustomUd? in typeinfo: " .. dis)
 		expect(string.find(dis, "any?", 1, true) == nil, "optional any should be ignored: " .. dis)
 		expect(string.find(dis, "unknown(10)", 1, true) == nil, "optional deprecated int should be ignored: " .. dis)
+	end)
+
+	test("0.750 inlined DUPCLOSURE specialization invalidates shareClosureCache across distinct constants", function()
+		local currySrc = [[
+local function curry(fn)
+	return function(a)
+		return function(b)
+			return function(c)
+				return fn(a, b, c)
+			end
+		end
+	end
+end
+local f1 = curry(function(a, b, c) return a * 100 + b * 10 + c end)
+local f2 = curry(function(a, b, c) return a + b * 10 + c * 100 end)
+return f1(1)(2)(3) + f2(4)(3)(3)
+]]
+		local bc = assert(Compiler.compile(currySrc, { optimizationLevel = 2 }))
+		local fn = assert(VM.loadBytecode(bc))
+		sert.eq(fn(), 457)
+	end)
+
+	test("F09: callback errors and re-entrancy in foldConstants/buildTypeMap never leak pool locks", function()
+		-- Throwing inside libraryMemberConstantCb must clean up fold state cleanly
+		local okFold, errFold = pcall(function()
+			Compiler.compile("return CustomLib.VAL + 1", {
+				optimizationLevel = 2,
+				librariesWithKnownMembers = { "CustomLib" },
+				libraryMemberConstantCb = function()
+					error("boom_const_cb", 0)
+				end,
+			})
+		end)
+		sert.eq(okFold, false)
+		expect(string.find(tostring(errFold), "boom_const_cb", 1, true) ~= nil, tostring(errFold))
+
+		-- Subsequent compiles with & without callbacks work cleanly (and re-entrant compile inside cb works)
+		local reentered = false
+		local bcAfter = assert(Compiler.compile("return CustomLib.VAL + 2", {
+			optimizationLevel = 2,
+			librariesWithKnownMembers = { "CustomLib" },
+			libraryMemberConstantCb = function(lib: string, member: string): any
+				if not reentered then
+					reentered = true
+					local innerBc = assert(Compiler.compile("return 6 * 7", { optimizationLevel = 2 }))
+					sert.eq(assert(VM.loadBytecode(innerBc))(), 42)
+				end
+				if lib == "CustomLib" and member == "VAL" then
+					return { type = "number", value = 40 }
+				end
+				return nil
+			end,
+		}))
+		sert.eq(reentered, true)
+		sert.eq(assert(VM.loadBytecode(bcAfter))(), 42)
+
+		-- Throwing inside libraryMemberTypeCb must clean up buildTypeMap state cleanly
+		local okType, errType = pcall(function()
+			Compiler.compile("return TypeLib.X + 1", {
+				optimizationLevel = 2,
+				typeInfoLevel = 1,
+				librariesWithKnownMembers = { "TypeLib" },
+				libraryMemberTypeCb = function()
+					error("boom_type_cb", 0)
+				end,
+			})
+		end)
+		sert.eq(okType, false)
+		expect(string.find(tostring(errType), "boom_type_cb", 1, true) ~= nil, tostring(errType))
+
+		local modAfter = assert(Compiler.compileProto("local function f(x: number) return x + 1 end; return f(41)", {
+			optimizationLevel = 2,
+			typeInfoLevel = 1,
+		}))
+		sert.eq(assert(VM.loadProto(modAfter))(), 42)
+	end)
+
+	test("F10: iterative getFunctionExpr compiles 21,000-deep local-alias chains without stack overflow", function()
+		-- Place caller() before main compiles so compileFunction(caller) invokes getFunctionExpr across all 21,000 hops!
+		local depth = 21000
+		local chainParts = table.create(depth + 3)
+		chainParts[1] = "local f0 = function() return 42 end"
+		for i = 1, depth do
+			chainParts[i + 1] = "local f" .. tostring(i) .. " = f" .. tostring(i - 1)
+		end
+		chainParts[depth + 2] = "local function caller() return f" .. tostring(depth) .. "() end"
+		chainParts[depth + 3] = "return caller()"
+		local okRes, errRes = Compiler.compile(table.concat(chainParts, "\n"), { optimizationLevel = 2 })
+		-- Main hits the 200-local register limit after caller() already walked all 21,000 hops in getFunctionExpr;
+		-- crucially, no stack overflow occurs!
+		expect(okRes ~= nil or (type(errRes) == "string" and string.find(errRes, "stack overflow", 1, true) == nil))
+
+		-- Also verify an executable 190-deep local-alias chain inlines/compiles and returns 42
+		local execParts = table.create(192)
+		execParts[1] = "local f0 = function() return 42 end"
+		for i = 1, 190 do
+			execParts[i + 1] = "local f" .. tostring(i) .. " = f" .. tostring(i - 1)
+		end
+		execParts[192] = "return f190()"
+		local execBc = assert(Compiler.compile(table.concat(execParts, "\n"), { optimizationLevel = 2 }))
+		sert.eq(assert(VM.loadBytecode(execBc))(), 42)
+	end)
+
+	test("F11: iterative getTypeImpl compiles 21,000-deep type-alias chains and preserves cycle detection", function()
+		local depth = 21000
+		local parts = table.create(depth + 3)
+		parts[1] = "type T0 = number"
+		for i = 1, depth do
+			parts[i + 1] = if i % 10 == 0
+				then "type T" .. tostring(i) .. " = (T" .. tostring(i - 1) .. ")"
+				else "type T" .. tostring(i) .. " = T" .. tostring(i - 1)
+		end
+		parts[depth + 2] = "local function f(x: T" .. tostring(depth) .. ") return x + 1 end; return f(41)"
+		local src = table.concat(parts, "\n")
+		local mod, err = Compiler.compileProto(src, { optimizationLevel = 2, typeInfoLevel = 1 })
+		sert.eq(err, nil)
+		assert(mod ~= nil, "expected deep type-alias chain to compile")
+		local dis = assert(BytecodeDisassembler.disassemble(mod, { flags = BytecodeBuilder.DumpFlags.Types }))
+		expect(string.find(dis, "(number)", 1, true) ~= nil, "expected resolved number param type: " .. dis)
+		sert.eq(assert(VM.loadProto(mod))(), 42)
+
+		-- Mutual cycle detection and bcMemo scope invalidation
+		local cycleSrc = [[
+type A = B
+type B = C
+type C = A
+local function f1(x: A) return x end
+do
+	type C = number
+	local function f2(x: A) return x + 1 end
+	return f1(1), f2(41)
+end
+]]
+		local cMod = assert(Compiler.compileProto(cycleSrc, { optimizationLevel = 2, typeInfoLevel = 1 }))
+		local cDis = assert(BytecodeDisassembler.disassemble(cMod, { flags = BytecodeBuilder.DumpFlags.Types }))
+		expect(string.find(cDis, "(number)", 1, true) ~= nil, "expected inner re-scoped A -> number: " .. cDis)
+		local r1, r2 = assert(VM.loadProto(cMod))()
+		sert.eq(r1, 1)
+		sert.eq(r2, 42)
+	end)
+
+	test("F18: oversized compiles drop pooled scratch buffers cleanly without affecting subsequent compiles", function()
+		-- Generate a >17,000-instruction function to exceed pooledBcb.insnCap (16384) and CompilerCtx nodeCap (65536)
+		local n = 17000
+		local lines = table.create(n + 2)
+		lines[1] = "local s = 0"
+		for i = 1, n do
+			lines[i + 1] = "s += " .. tostring(i)
+		end
+		lines[n + 2] = "return s"
+		local bigSrc = table.concat(lines, "\n")
+		local bigBc = assert(Compiler.compile(bigSrc, { optimizationLevel = 0, debugLevel = 1 }))
+		expect(#bigBc > 65536, "expected oversized bytecode")
+		local bigMod = assert(Compiler.compileProto(bigSrc, { optimizationLevel = 0, debugLevel = 1 }))
+		expect(#bigMod.protos[bigMod.mainid + 1].code > 16384, "expected >16384 insns")
+		-- Subsequent tiny compiles (compile + compileProto, O0/O2, g0/g1/g2, t1) must work cleanly on fresh scratch
+		local smallBc = assert(Compiler.compile("return 20 + 22", { optimizationLevel = 2, debugLevel = 0 }))
+		sert.eq(assert(VM.loadBytecode(smallBc))(), 42)
+		local smallMod = assert(
+			Compiler.compileProto(
+				"local function g(a: number) return a * 2 end; return g(21)",
+				{ optimizationLevel = 2, debugLevel = 2, typeInfoLevel = 1 }
+			)
+		)
+		sert.eq(assert(VM.loadProto(smallMod))(), 42)
+	end)
+
+	test("F20: O2 inliner marks omitted parameters constant nil even when call has 0 arguments", function()
+		local bodyLines = table.create(28)
+		bodyLines[1] = "local function f(x)"
+		bodyLines[2] = "\tif x == nil then return 123 end"
+		bodyLines[3] = "\tlocal s = x"
+		for i = 1, 24 do
+			bodyLines[i + 3] = "\ts = s + " .. tostring(i) .. " * x"
+		end
+		bodyLines[28] = "\treturn s\nend\nreturn f()"
+		local src = table.concat(bodyLines, "\n")
+		local res = Compiler.compileResult(src, {
+			optimizationLevel = 2,
+			dumpFlags = bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Remarks),
+		})
+		sert.eq(res.status, "ok")
+		local dump = assert(res.builder):dumpEverything()
+		expect(
+			string.find(dump, "inlining succeeded", 1, true) ~= nil,
+			"expected 0-arg call to inline at O2:\n" .. dump
+		)
+		sert.eq(assert(VM.loadBytecode(assert(res.bytecode)))(), 123)
+	end)
+
+	test("Q08: allowDirectives = false completely ignores --!optimize 0 downgrades", function()
+		local body = "local function f(x) return x + 1 end\nreturn f(41)"
+		local withComment = "-- plain comment\n" .. body
+		local withOpt0 = "--!optimize 0\n" .. body
+		local bcBaseO2 = assert(Compiler.compile(withComment, { optimizationLevel = 2, allowDirectives = false }))
+		local bcIgnored = assert(Compiler.compile(withOpt0, { optimizationLevel = 2, allowDirectives = false }))
+		local bcDowngraded = assert(Compiler.compile(withOpt0, { optimizationLevel = 2, allowDirectives = true }))
+		local bcBaseO0 = assert(Compiler.compile(withComment, { optimizationLevel = 0, allowDirectives = false }))
+		sert.eq(bcIgnored, bcBaseO2)
+		sert.eq(bcDowngraded, bcBaseO0)
+		expect(bcIgnored ~= bcDowngraded, "expected allowDirectives=false to ignore --!optimize 0 downgrade")
+		expect(bcBaseO2 ~= bcBaseO0, "expected O2 bytecode to differ from O0")
+	end)
+
+	test("compileTypeMode preserves syntax errors, byte parity, and untouched public Parser.parse ASTs", function()
+		local badTypes = {
+			"type A = ()",
+			"type A = number | string & boolean",
+			"type A = Foo<number, >",
+			"local x: (a: number) = 1",
+			"type A<T... = number> = T",
+			"local function f(...: ()) end",
+			"type A = { [number]: string, [string]: number }",
+			"type A<T..., U> = T",
+			"type A = function",
+			"type A = T...",
+			"type A = `interp`",
+			"type A = @native () -> ()",
+			"type A = { ['a\\0b']: number }",
+			"type A = Mod.end",
+			"type A = +",
+		}
+		for _, bad in badTypes do
+			for _, opt in { 0, 1, 2 } do
+				local bc, err = Compiler.compile(bad, { optimizationLevel = opt })
+				sert.eq(bc, nil, "expected syntax error for: " .. bad)
+				expect(type(err) == "string" and #err > 0, "expected error message for: " .. bad)
+			end
+		end
+
+		-- Complex typed module must compile byte-identically via pooled compile() vs full-AST compileResult()
+		local typedSrc = [[
+export type Pair<K, V = number, U... = ()> = {
+	read key: K,
+	write value: V,
+	fn: (K, U...) -> (V, U...),
+	[number]: string,
+}
+type Flag = true | false
+type Tag = "a" | "b"
+type Inter = { a: number } & { b: string }
+type AliasNum = (number)
+type Prefixed = Mod.Item<number>
+type ArrTbl = { string }
+type StrProp = { ["k-1"]: number, [string]: boolean }
+type PolyFn = <A, B...>(A, B...) -> (A, B...)
+local function compute<T>(p: Pair<number, AliasNum>, f: Flag, t: Tag, i: Inter, _arr: ArrTbl?, _sp: StrProp?, _pf: Prefixed?, _fn: PolyFn?, ...: string): (number, string)
+	local n: AliasNum? = p.value
+	local castVal = (n or 0) :: number
+	local typeofVal: typeof(castVal) = castVal
+	return typeofVal + (if f and t == "a" then 1 else 0), p[1]
+end
+return compute({ key = 1, value = 41, fn = function(k) return k end, "ok" }, true, "a", { a = 1, b = "x" })
+]]
+		for _, opt in { 0, 1, 2 } do
+			for _, ti in { 0, 1 } do
+				local opts: PublicTypes.CompileOptions = {
+					optimizationLevel = opt :: any,
+					debugLevel = 1,
+					typeInfoLevel = ti :: any,
+				}
+				local bcPool = assert(Compiler.compile(typedSrc, opts))
+				local resFull = Compiler.compileResult(typedSrc, opts)
+				sert.eq(resFull.status, "ok")
+				sert.eq(bcPool, resFull.bytecode)
+				local r1, r2 = assert(VM.loadBytecode(bcPool))()
+				sert.eq(r1, 42)
+				sert.eq(r2, "ok")
+			end
+		end
+
+		-- Public Parser.parse must still build complete type ASTs (e.g. generic packs, type params, typeof, intersection)
+		local pr = Parser.parse("type Box<T, U...> = typeof(1) & Foo<T, (number, string)>")
+		sert.eq(pr.status, "ok")
+		local blk = pr.arena.nodes[pr.root]
+		local alias = pr.arena.nodes[pr.arena:listAt(blk.body, 1)]
+		sert.eq(pr.arena:listCount(alias.generics), 1)
+		sert.eq(pr.arena:listCount(alias.genericPacks), 1)
+		sert.eq(pr.arena:kindName(alias.type), "AstTypeIntersection")
+		local inter = pr.arena.nodes[alias.type]
+		local rhsId = pr.arena:listAt(inter.types, 2)
+		sert.eq(pr.arena:kindName(rhsId), "AstTypeReference")
+		local rhs = pr.arena.nodes[rhsId]
+		sert.eq(pr.arena:listCount(rhs.parameters), 2)
+	end)
+
+	test("CompileLexer, CompileParser, and TypeParser discardTypes cover full Luau syntax", function()
+		local fullSrc = table.concat({
+			"--!optimize 2",
+			"--[=[ multiline\r\nlong\rcomment\n]=]",
+			"export type Pair<T, U...> = { read x: T, write y: number, [string]: boolean? }",
+			"type FnA = (a: number, b: string) -> (number, boolean)",
+			"type FnB = <A, B...>(A, B...) -> (A, B...)",
+			"type UnionInter = ('lit' | true | false | nil) & typeof({ a = 1 })",
+			"local ls1 = [[\r\nhello\rworld\n]]",
+			"local ls2 = [==[\rfoo]bar]=baz]==]",
+			"local esc = 'a\\\nb\\\r\nc\\z   \r\n\t\r\ne\\x41\\u{42}\\067'",
+			"local interp1 = `simple`",
+			"local interp2 = `v={1 + 2} {ls1}`",
+			"local nums = 0x1_A + 0b1010_01 + 1.5e+2 + .25",
+			"local obj: { v: number, add: (any, number) -> number } = { v = nums, add = nil :: any }",
+			"@native",
+			"function obj.inc(self, d: number): number",
+			"	self.v += d",
+			"	self.v -= 1",
+			"	self.v *= 2",
+			"	self.v /= 2",
+			"	self.v //= 1",
+			"	self.v %= 100000",
+			"	return self.v",
+			"end",
+			"function obj:add(d: number): number",
+			"	local s = ''",
+			"	s ..= 'x'",
+			"	local acc = 0",
+			"	for i = 1, 4 do",
+			"		if i == 2 then continue end",
+			"		acc += i",
+			"	end",
+			"	local n = 0",
+			"	repeat n += 1 until n == 3",
+			"	return self:inc(d) + acc + n + #s + #esc + #interp1 + #interp2 + #ls2",
+			"end",
+			"return obj:add(5)",
+		}, "\n")
+		local bcFast = assert(Compiler.compile(fullSrc, { optimizationLevel = 2 }))
+		local bcDiscard = assert(Compiler.compile(fullSrc, { optimizationLevel = 1, parse = {} }))
+		local rFast = assert(VM.loadBytecode(bcFast))()
+		local rDiscard = assert(VM.loadBytecode(bcDiscard))()
+		sert.eq(rFast, rDiscard)
+
+		-- Exercise TypeParser discardTypes across complex type grammar forms via parse = {}
+		local richTypes = [[
+export type Complex<T = number, U... = ...string> =
+	({ read a: T, write b: (number) -> (string, ...boolean), [number]: typeof(1 + 2) } & { c: "ok" | false | nil })
+	| ((x: number, ...string) -> (boolean, ...number))
+local function typedFn<K, V...>(a: K?, b: (K) -> (V...), m: Mod.Item<K>): (number, ...string)
+	local _c: typeof(a) = a
+	local _d = (1 :: number) :: any
+	local _e: { read x: number, write [string]: boolean } = nil :: any
+	local _f: () -> (number)? | string = nil :: any
+	return 7, "hi"
+end
+return typedFn(1, function(x) return tostring(x) end, nil :: any)
+]]
+		local bcRich1 = assert(Compiler.compile(richTypes, { optimizationLevel = 1, parse = {} }))
+		local bcRich2 = assert(Compiler.compile(richTypes, { optimizationLevel = 2 }))
+		local bcRich3 = assert(Compiler.compile(richTypes, { optimizationLevel = 2, parse = {}, typeInfoLevel = 1 }))
+		local a1, b1 = assert(VM.loadBytecode(bcRich1))()
+		local a2, b2 = assert(VM.loadBytecode(bcRich2))()
+		local a3, b3 = assert(VM.loadBytecode(bcRich3))()
+		sert.eq(a1, 7)
+		sert.eq(b1, "hi")
+		sert.eq(a2, 7)
+		sert.eq(b2, "hi")
+		sert.eq(a3, 7)
+		sert.eq(b3, "hi")
+
+		-- Exercise CompileParser explicit type instantiation, generic attributes, type functions, read/write fields, grouped lvalues, and return type packs
+		local advSyntax = [=[
+type ReadWriteFields = { read: number, write: string, read x: number, write [string]: number }
+type ReadArray = { read }
+type FnPacks = {
+	a: () -> () -> number,
+	b: () -> (x: number, y: string, ...boolean) -> number,
+	c: () -> (number)? | string,
+	d: () -> (number) & number,
+}
+export type function IdType(t)
+	return t
+end
+local function id<T>(x: T): T
+	return x
+end
+@native
+@checked
+@noinline
+@deprecated
+local function attrFn(x: number): number
+	return x + 1
+end
+@[native, checked, noinline, deprecated{ use = "x" }, myAttr("s"), myAttr2(1, 2)]
+local function runAdv(x: number): number
+	local f = id<<number>>
+	local _f2 = id<<(number), ...string, T...>>
+	local _g: (x: number, ...string) -> () = nil :: any
+	local _g2: <U...>(U...) -> () = nil :: any
+	local t = { x = 0, y = 0 }
+	;(t).x, (t).y = f(x), f(x + 1)
+	local function takeStr(s: string) return #s end
+	local function takeTbl(tb: { number }) return tb[1] end
+	local u = "\u{20AC}\u{1F600}"
+	local z = "a\z
+	  b\z
+	  c"
+	local interp = `v\n{x}`
+	return attrFn(0) + t.x + t.y + takeStr"abc" + takeStr[[de]] + takeTbl{ 4 } + #u + #z + #interp
+end
+local Obj = { v = 2 }
+@native
+function Obj:add(n: number): number
+	return self.v + n
+end
+return runAdv(5) + Obj:add(3)
+]=]
+		local bcAdv = assert(Compiler.compile(advSyntax, { optimizationLevel = 2 }))
+		sert.eq(assert(VM.loadBytecode(bcAdv))(), 1 + 5 + 6 + 3 + 2 + 4 + 7 + 3 + 3 + 5)
+
+		-- Exercise CRLF whitespace and \z + CRLF in CompileLexer
+		local crlfSrc = 'local a = 1\r\n\r\nlocal b = "x\\z\r\n  y"\r\nreturn a + #b\r\n'
+		local bcCrlf = assert(Compiler.compile(crlfSrc, { optimizationLevel = 2 }))
+		sert.eq(assert(VM.loadBytecode(bcCrlf))(), 3)
+
+		-- Exercise CompileParser const declaration
+		local bcConst = assert(Compiler.compile("const cx = 9\nreturn cx", { optimizationLevel = 2 }))
+		sert.eq(assert(VM.loadBytecode(bcConst))(), 9)
+
+		-- Malformed strings, escapes, double braces, invalid UTF-8, and unsupported/unknown attrs cleanly fall back to lossless error reporting
+		local badCases = {
+			"local s = 'unterminated\\",
+			"local s = 'unterminated",
+			"local s = 'unterminated\n",
+			"local s = [[unterminated",
+			"local s = '\\u{110000}'",
+			"local s = `a\\xZZ{1}`",
+			"local s = `{{bad}}`",
+			"local x = \xFF",
+			"local x = \xC3\x28",
+			"local x = \xE2\x82\xAC",
+			"@unknown_attr\nlocal function f() end",
+			"export local x = 1",
+			"declare x: number",
+			"local x = f<<number,>>",
+		}
+		for _, bad in badCases do
+			local bcBad, errBad = Compiler.compile(bad, { optimizationLevel = 2 })
+			sert.eq(bcBad, nil)
+			expect(type(errBad) == "string" and #errBad > 0, "expected error for malformed input")
+		end
+	end)
+
+	sert.test("two-tier compiler pools, O(used) clearing, and hoisted buildTypeMap reentrancy", function()
+		local tinySrc = "local s = 0; for i = 1, 100 do s += i * 2 end; return s\n"
+		local tinyBefore = assert(Compiler.compile(tinySrc, { optimizationLevel = 2 }))
+
+		-- Large compile (> 512 nodes, > 128 functions, > 128 strings, > 128 locals)
+		local bigParts: { string } = {}
+		for i = 1, 140 do
+			bigParts[i] =
+				`local function fn_{i}(a_{i}: number): number\n\tlocal t_{i} = \{\}\n\tt_{i}.k_{i} = a_{i}\n\tfor j_{i} = 1, 4 do t_{i}[j_{i}] = j_{i} end\n\treturn t_{i}.k_{i} + #("str_{i}")\nend`
+		end
+		bigParts[#bigParts + 1] = "return fn_1(1) + fn_140(2)"
+		local bigSrc = table.concat(bigParts, "\n")
+		local bigBc = assert(Compiler.compile(bigSrc, { optimizationLevel = 2, typeInfoLevel = 1 }))
+		sert.eq(assert(VM.loadBytecode(bigBc))(), (1 + 5) + (2 + 7))
+
+		-- Tiny compile immediately after large compile must match byte-for-byte
+		local tinyAfter = assert(Compiler.compile(tinySrc, { optimizationLevel = 2 }))
+		sert.eq(tinyAfter, tinyBefore)
+
+		-- Dense <= 4096B chunk exceeding 512 nodes triggers small-tier drop cleanly
+		local denseExpr = "return " .. string.rep("1+", 300) .. "1"
+		expect(#denseExpr <= 4096, "expected dense chunk <= 4096 bytes")
+		local denseBc = assert(Compiler.compile(denseExpr, { optimizationLevel = 2 }))
+		sert.eq(assert(VM.loadBytecode(denseBc))(), 301)
+
+		-- Medium chunk (~600 nodes) on large tier right after big chunk exercises range-clear on lCtx
+		local medParts: { string } = {}
+		for i = 1, 40 do
+			medParts[i] = `local m_{i} = {i} * 2 + 1`
+		end
+		medParts[#medParts + 1] = "return m_1 + m_40"
+		local medBc = assert(Compiler.compile(table.concat(medParts, "\n"), { optimizationLevel = 2 }))
+		sert.eq(assert(VM.loadBytecode(medBc))(), 3 + 81)
+
+		-- Bail mid-scope with > 128 active locals cleans up CompileParser scope state
+		local bailParts: { string } = {}
+		for i = 1, 135 do
+			bailParts[i] = `local b_{i} = {i}`
+		end
+		bailParts[#bailParts + 1] = "@unknown_bail_attr\nlocal function f() end"
+		local bailBc, bailErr = Compiler.compile(table.concat(bailParts, "\n"), { optimizationLevel = 2 })
+		sert.eq(bailBc, nil)
+		expect(type(bailErr) == "string" and #bailErr > 0, "expected bail fallback error")
+		sert.eq(assert(Compiler.compile(tinySrc, { optimizationLevel = 2 })), tinyBefore)
+
+		-- Reentrant compilation inside libraryMemberTypeCb exercises buildTypeMap state save/restore
+		local reentered = false
+		local reentBc = assert(Compiler.compile("local v = MyLib.val\nreturn v", {
+			optimizationLevel = 2,
+			typeInfoLevel = 1,
+			librariesWithKnownMembers = { "MyLib" },
+			libraryMemberTypeCb = function(lib, member)
+				if lib == "MyLib" and member == "val" and not reentered then
+					reentered = true
+					local innerBc = assert(Compiler.compile("type T = number\nlocal x: T = 7\nreturn x + 1", {
+						optimizationLevel = 2,
+						typeInfoLevel = 1,
+					}))
+					sert.eq(assert(VM.loadBytecode(innerBc))(), 8)
+				end
+				return 2 -- LBC_TYPE_NUMBER
+			end,
+		}))
+		expect(reentered, "expected reentrant compile inside libraryMemberTypeCb")
+		expect(#reentBc > 0, "expected non-empty bytecode")
+
+		-- Error thrown inside libraryMemberTypeCb restores buildTypeMap active state cleanly
+		local okThrow = pcall(function()
+			Compiler.compile("local v = MyLib.boom\nreturn v", {
+				optimizationLevel = 2,
+				typeInfoLevel = 1,
+				librariesWithKnownMembers = { "MyLib" },
+				libraryMemberTypeCb = function()
+					error("callback_boom", 0)
+				end,
+			})
+		end)
+		sert.eq(okThrow, false)
+		sert.eq(assert(Compiler.compile(tinySrc, { optimizationLevel = 2 })), tinyBefore)
 	end)
 end)
 

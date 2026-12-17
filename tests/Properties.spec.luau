@@ -3,15 +3,15 @@
 -- plus shrinking self-verification and live invariants, powered by tests/PropertyGen.luau.
 
 local Bytecode = require("../src/Bytecode")
-local BytecodeBuilder = require("../src/BytecodeBuilder")
-local BytecodeCodec = require("../src/BytecodeCodec")
-local BytecodeDefs = require("../src/BytecodeDefs")
-local BytecodeDisassembler = require("../src/BytecodeDisassembler")
-local Compiler = require("../src/Compiler")
+local BytecodeBuilder = require("../src/Internal/BytecodeBuilder")
+local BytecodeCodec = require("../src/Internal/BytecodeCodec")
+local BytecodeDefs = require("../src/Internal/BytecodeDefs")
+local BytecodeDisassembler = require("../src/Internal/BytecodeDisassembler")
+local Compiler = require("../src/Internal/Compiler")
 local Helpers = require("./Helpers")
 local Ouro = require("../")
-local Parser = require("../src/Parser")
-local PatternMatch = require("../src/VM/PatternMatch")
+local Parser = require("../src/Internal/Parser")
+local PatternMatch = require("../src/VM/Internal/PatternMatch")
 local Profiles = require("../src/Profiles")
 local PropertyGen = require("./PropertyGen")
 local Types = require("../src/Types")
@@ -398,7 +398,7 @@ describe("Properties", function()
 			-- Enabled clears LPF_INLINABLE and prevents O2 inlining
 			local pm = assert(Compiler.compileProto(src, {
 				optimizationLevel = 2,
-				parseOptions = { profile = { LuauNoInline = true } },
+				parse = { profile = { LuauNoInline = true } },
 			}))
 			assert(
 				bit32.band(pm.protos[1].flags, BytecodeDefs.ProtoFlags.LPF_INLINABLE) == 0,
@@ -507,7 +507,7 @@ describe("Properties", function()
 			elseif target.kind == "mode" then
 				okT, errT = pcall(Ouro.load, "return 1", { mode = typo } :: any)
 			elseif target.kind == "library" then
-				okT, errT = pcall(VM.createEnvironment, nil, { libraries = { typo } } :: any)
+				okT, errT = pcall(VM.createEnvironment, { libraries = { typo } } :: any)
 			else
 				okT, errT = pcall(Ouro.sandbox, { [typo] = 100 } :: any)
 			end
@@ -816,7 +816,7 @@ describe("Properties", function()
 			for _, opt in { 0, 1, 2 } do
 				local bc = assert(Compiler.compile(src, {
 					optimizationLevel = opt,
-					parseOptions = {
+					parse = {
 						profile = { LuauExperimentalIfLocalSyntax = true, LuauExperimentalWhileLocalSyntax = true },
 					},
 					flags = { LuauCompileTableFoldConditionLocals = true } :: any,
@@ -946,7 +946,7 @@ describe("Properties", function()
 				[allowed] = { ans = -1 },
 				[other] = { sec = r.otherVal },
 			}
-			local env = VM.createEnvironment(envOverrides)
+			local env = VM.createEnvironment({ globals = envOverrides })
 			local a, b, c = assert(VM.loadBytecode(bc, { env = env }))()
 			assert(a == math.pi and b == r.kVal and c == r.otherVal, "unexpected runtime values")
 			return true
@@ -1117,17 +1117,21 @@ describe("Properties", function()
 			local sentinel = 77777
 			local env = if isUnpack
 				then VM.createEnvironment({
-					table = {
-						unpack = function()
-							return sentinel
-						end,
+					globals = {
+						table = {
+							unpack = function()
+								return sentinel
+							end,
+						},
 					},
 				})
 				else VM.createEnvironment({
-					math = {
-						abs = function()
-							return sentinel
-						end,
+					globals = {
+						math = {
+							abs = function()
+								return sentinel
+							end,
+						},
 					},
 				})
 			local out = assert(VM.loadBytecode(bc, { env = env }))()
@@ -1307,7 +1311,7 @@ describe("Properties", function()
 				local reser = assert(BytecodeCodec.serialize(pmC))
 				local pm2 = assert(BytecodeCodec.deserialize(reser))
 				assert(pm2.protos[1].nups == nups and pm2.protos[1].upvalues == nil)
-				assert(BytecodeDisassembler.disassemble(pm2, BytecodeBuilder.DumpFlags.Locals) ~= nil)
+				assert(BytecodeDisassembler.disassemble(pm2, { flags = BytecodeBuilder.DumpFlags.Locals }) ~= nil)
 			else
 				local reser = assert(BytecodeCodec.serialize(pm))
 				local pm2 = assert(BytecodeCodec.deserialize(reser))
@@ -1320,7 +1324,7 @@ describe("Properties", function()
 				local dis = assert(
 					BytecodeDisassembler.disassemble(
 						pm2,
-						bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Locals)
+						{ flags = bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Locals) }
 					)
 				)
 				assert(string.find(dis, "U0", 1, true) ~= nil, "missing upvalue in disassembly")
@@ -1351,7 +1355,7 @@ describe("Properties", function()
 			end)
 			assert(not okV and string.find(tostring(errV), "decoder", 1, true) ~= nil, "verify must reject decoder")
 			local okD, errD = pcall(function(): any
-				return Bytecode.disassemble(pm, nil, nil, dec)
+				return Bytecode.disassemble(pm, { decoder = dec })
 			end)
 			assert(
 				not okD and string.find(tostring(errD), "decoder", 1, true) ~= nil,
@@ -1870,7 +1874,7 @@ describe("Properties", function()
 				timeout = false,
 				resourceLimits = false,
 			}
-			local ok, tb = VM.run(src, opts)
+			local ok, tb = Ouro.run(src, opts)
 			assert(ok, tostring(tb))
 			assert(
 				string.find(tostring(tb), "ts_pc_prop:" .. tostring(targetLine), 1, true) ~= nil,
@@ -1914,7 +1918,7 @@ describe("Properties", function()
 				end)
 				return ok1, ok2, capturedTb
 			]]
-			local ok1, ok2, tb = assert(VM.load(src, { name = "=xp_prop" }))()
+			local ok1, ok2, tb = assert(Ouro.load(src, { name = "=xp_prop" }))()
 			assert(not ok1 and not ok2 and string.find(tostring(tb), "__tostring", 1, true) ~= nil)
 			return true
 		end, { trials = 4 })
@@ -2138,8 +2142,9 @@ describe("Properties", function()
 		})
 		check("VM-09", gen, function(r)
 			local env = VM.createEnvironment()
-			local reader =
-				assert(VM.load("local x = ...; return math.abs(x)", { env = env, compile = { optimizationLevel = 2 } }))
+			local reader = assert(
+				Ouro.load("local x = ...; return math.abs(x)", { env = env, compile = { optimizationLevel = 2 } })
+			)
 			assert(reader(-5) == 5, "initial fastcall result mismatch")
 
 			local mutPath = r.mutPath :: string
@@ -2161,7 +2166,7 @@ describe("Properties", function()
 					r.sentinel
 				)
 			end
-			local mutFn = assert(VM.load(mutSrc, { env = env, compile = { optimizationLevel = 2 } }))
+			local mutFn = assert(Ouro.load(mutSrc, { env = env, compile = { optimizationLevel = 2 } }))
 			local mutOut = mutFn(-5)
 			if mutPath == "setfenv" then
 				assert(mutOut == r.sentinel, "setfenv did not invalidate fastcall")
@@ -2580,7 +2585,8 @@ describe("Properties", function()
 		check("SBX-04", gen, function(r)
 			local mutOp = r.mutOp :: string
 			local envOverrides: { [any]: any } = { [1] = "item", initK = 1 }
-			local env = VM.createEnvironment(envOverrides, {
+			local env = VM.createEnvironment({
+				globals = envOverrides,
 				readOnly = true,
 				inheritHost = r.inheritHost,
 				libraries = { "base", "table" },
@@ -2602,7 +2608,7 @@ describe("Properties", function()
 			else
 				mutStmt = "table.sort(_G)"
 			end
-			local fn = assert(VM.load(mutStmt, { env = env }))
+			local fn = assert(Ouro.load(mutStmt, { env = env }))
 			local ok = pcall(fn)
 			assert(not ok, "readOnly env allowed mutation via " .. mutOp)
 			return true
@@ -2758,8 +2764,8 @@ describe("Properties", function()
 				resourceLimits = { maxStringLength = 1000 },
 			}))()
 			local tightLen = r.tightLen :: number
-			local tightEnv = VM.createEnvironment(nil, { resourceLimits = { maxStringLength = tightLen } })
-			local cloned = assert(VM.cloneFunction(looseFn, tightEnv), "cloneFunction failed")
+			local tightEnv = VM.createEnvironment({ resourceLimits = { maxStringLength = tightLen } })
+			local cloned = assert(VM.cloneFunction(looseFn, { env = tightEnv }), "cloneFunction failed")
 			assert(cloned(tightLen) == string.rep("a", tightLen), "cloned within limit failed")
 			local okOver = pcall(cloned, tightLen + 1)
 			assert(not okOver, "cloneFunction failed to tighten resourceLimits")
@@ -2989,11 +2995,11 @@ describe("Properties", function()
 			local cap = r.cap :: number
 			local src = string.format("local t = {}; for i = 1, %d do rawset(t, i, i) end; return #t", cap + 8)
 			local fn = assert(
-				VM.load(src, {
+				Ouro.load(src, {
 					compile = { optimizationLevel = r.opt :: number },
 					resourceLimits = { maxTableSize = cap },
 				}),
-				"VM.load failed"
+				"Ouro.load failed"
 			)
 			local ok, err = pcall(fn)
 			assert(
@@ -3214,7 +3220,7 @@ describe("Properties", function()
 			)
 			local ok, err = Ouro.run(src, { instructionLimit = r.limit, resourceLimits = false })
 			assert(
-				not ok and Ouro.VM.classifyError(err) == "budget",
+				not ok and Ouro.classifyError(err) == "budget",
 				"VOP_CONCAT bypassed instructionLimit: " .. tostring(err)
 			)
 			return true
@@ -3234,7 +3240,7 @@ describe("Properties", function()
 		)
 		-- Cross-context VM call & return
 		local env1 = VM.createEnvironment()
-		local env2 = VM.createEnvironment({ box = { fn = hostGetfenv } })
+		local env2 = VM.createEnvironment({ globals = { box = { fn = hostGetfenv } } })
 		local f1 = assert(Ouro.load("return function(b) return b.fn, b.fn(0) end", { env = env1 }))()
 		local f2 = assert(Ouro.load("return function(cb) return cb(box) end", { env = env2 }))()
 		local ok2, fn2, env02 = pcall(f2, f1)
@@ -3268,7 +3274,8 @@ describe("Properties", function()
 
 		local badNups = makeMinimalProto({ Helpers.encodeABC(Opcodes.LOP_RETURN, 0, 1, 0) }, 2, 1e9)
 		badNups.upvalues = {}
-		local outD, errD = BytecodeDisassembler.disassemble(makeMinimalModule(badNups), Bytecode.DumpFlags.Locals)
+		local outD, errD =
+			BytecodeDisassembler.disassemble(makeMinimalModule(badNups), { flags = Bytecode.DumpFlags.Locals })
 		sert.eq(outD, nil)
 		expect(errD ~= nil, "expected Disassembler to reject nups = 1e9")
 	end)
@@ -3280,30 +3287,30 @@ describe("Properties", function()
 				string.format("local t = {} for i = 1, %d do t[i] = i end return #t", cap + 5),
 				{ resourceLimits = { maxTableSize = cap } }
 			)
-			assert(not okDyn and Ouro.VM.classifyError(errDyn) == "memory", "SETTABLE bypassed maxTableSize")
+			assert(not okDyn and Ouro.classifyError(errDyn) == "memory", "SETTABLE bypassed maxTableSize")
 
 			local okKs, errKs = Ouro.run(
 				"local t = {} t.a=1 t.b=2 t.c=3 t.d=4 t.e=5 t.f=6 t.g=7 t.h=8 t.i=9 t.j=10 return t.j",
 				{ resourceLimits = { maxTableSize = cap } }
 			)
-			assert(not okKs and Ouro.VM.classifyError(errKs) == "memory", "SETTABLEKS bypassed maxTableSize")
+			assert(not okKs and Ouro.classifyError(errKs) == "memory", "SETTABLEKS bypassed maxTableSize")
 
 			local okNum, errNum = Ouro.run(
 				"local t = {} t[1]=1 t[2]=2 t[3]=3 t[4]=4 t[5]=5 t[6]=6 t[7]=7 t[8]=8 t[9]=9 return #t",
 				{ resourceLimits = { maxTableSize = cap } }
 			)
-			assert(not okNum and Ouro.VM.classifyError(errNum) == "memory", "SETTABLEN bypassed maxTableSize")
+			assert(not okNum and Ouro.classifyError(errNum) == "memory", "SETTABLEN bypassed maxTableSize")
 			return true
 		end, { trials = 7 })
 
 		local okT0, errT0 = Ouro.run("local a = {} for i = 1, 200 do a[i] = table.create(0) end return #a", {
 			resourceLimits = { maxMemoryBytes = 128 },
 		})
-		assert(not okT0 and Ouro.VM.classifyError(errT0) == "memory", "table.create(0) bypassed maxMemoryBytes")
+		assert(not okT0 and Ouro.classifyError(errT0) == "memory", "table.create(0) bypassed maxMemoryBytes")
 		local okB0, errB0 = Ouro.run("local a = {} for i = 1, 200 do a[i] = buffer.create(0) end return #a", {
 			resourceLimits = { maxMemoryBytes = 128 },
 		})
-		assert(not okB0 and Ouro.VM.classifyError(errB0) == "memory", "buffer.create(0) bypassed maxMemoryBytes")
+		assert(not okB0 and Ouro.classifyError(errB0) == "memory", "buffer.create(0) bypassed maxMemoryBytes")
 
 		-- Overwriting an existing key or deleting keys (nil) must NOT trigger maxTableSize or charge new-key memory
 		local okOverwrite, ovVal = Ouro.run(
@@ -3325,12 +3332,12 @@ describe("Properties", function()
 			resourceLimits = { maxTableSize = 2, maxMemoryBytes = 512 },
 		})
 		sert.eq(okNan, false)
-		sert.eq(Ouro.VM.classifyError(errNan), "runtime")
+		sert.eq(Ouro.classifyError(errNan), "runtime")
 		local okNilK, errNilK = Ouro.run("local t = {}; t[nil] = 1", {
 			resourceLimits = { maxTableSize = 2, maxMemoryBytes = 512 },
 		})
 		sert.eq(okNilK, false)
-		sert.eq(Ouro.VM.classifyError(errNilK), "runtime")
+		sert.eq(Ouro.classifyError(errNilK), "runtime")
 	end)
 
 	test(
@@ -3359,7 +3366,7 @@ describe("Properties", function()
 			local okKs, errKs = pcall(ksFn)
 			expect(not okKs and string.find(tostring(errKs), ":3:", 1, true) ~= nil, tostring(errKs))
 
-			local roEnv = VM.createEnvironment(nil, { readOnly = true })
+			local roEnv = VM.createEnvironment({ readOnly = true })
 			local glFn = assert(Ouro.load("local a = 1\nlocal b = 2\ng = 9\n", { name = "=gl", env = roEnv }))
 			local okGl, errGl = pcall(glFn)
 			expect(not okGl and string.find(tostring(errGl), ":3:", 1, true) ~= nil, tostring(errGl))
@@ -3392,7 +3399,17 @@ describe("Properties", function()
 			end, "bad argument #1")
 			sert.throws(function()
 				Ouro.eval("1 + 1", { mode = "binary" :: any })
-			end, "mode = 'binary'")
+			end, "unknown eval option key: mode")
+			sert.throws(function()
+				Ouro.eval(
+					"1 + 1",
+					{
+						decoder = function(op: number)
+							return op
+						end,
+					} :: any
+				)
+			end, "unknown eval option key: decoder")
 			sert.throws(function()
 				Ouro.Bytecode.disassemble(assert(Ouro.compile("return 1")), { unknownOpt = true } :: any)
 			end, "Unknown disassemble option")
@@ -3439,10 +3456,20 @@ describe("Properties", function()
 			sert.eq(iVal, 22)
 			sert.eq(hasPrint, "function")
 
-			-- Sandbox:eval validates mode & name before applying defaults
+			-- Sandbox:eval rejects mode & decoder and validates name
 			sert.throws(function()
 				sb:eval("1 + 1", { mode = "invalid" :: any })
-			end, "invalid load mode")
+			end, "unknown sandbox eval option key: mode")
+			sert.throws(function()
+				sb:eval(
+					"1 + 1",
+					{
+						decoder = function(op: number)
+							return op
+						end,
+					} :: any
+				)
+			end, "unknown sandbox eval option key: decoder")
 			sert.throws(function()
 				sb:eval("1 + 1", { name = 123 :: any })
 			end, "invalid chunk name")
@@ -3457,7 +3484,7 @@ describe("Properties", function()
 				resourceLimits = { maxTableSize = 8 },
 			})
 			sert.eq(okG, false)
-			sert.eq(Ouro.VM.classifyError(errG), "memory")
+			sert.eq(Ouro.classifyError(errG), "memory")
 
 			-- Mixed hash+array SETLIST literal is bounded by maxTableSize
 			local okSL, errSL = Ouro.run(
@@ -3465,35 +3492,35 @@ describe("Properties", function()
 				{ resourceLimits = { maxTableSize = 8 } }
 			)
 			sert.eq(okSL, false)
-			sert.eq(Ouro.VM.classifyError(errSL), "memory")
+			sert.eq(Ouro.classifyError(errSL), "memory")
 
 			-- string.format %g/%G respects minimum field width against maxStringLength
 			local okFmt, errFmt = Ouro.run("return string.format('%100g', 1)", {
 				resourceLimits = { maxStringLength = 32 },
 			})
 			sert.eq(okFmt, false)
-			sert.eq(Ouro.VM.classifyError(errFmt), "memory")
+			sert.eq(Ouro.classifyError(errFmt), "memory")
 
 			-- classifyError does not misclassify guest errors containing 'cancelled', and classifies codec/verifier errors as 'compile'
 			local okCancel, errCancel = Ouro.run("error('order cancelled by user')")
 			sert.eq(okCancel, false)
-			sert.eq(Ouro.VM.classifyError(errCancel), "runtime")
-			sert.eq(Ouro.VM.classifyError("parse cancelled"), "cancelled")
+			sert.eq(Ouro.classifyError(errCancel), "runtime")
+			sert.eq(Ouro.classifyError("parse cancelled"), "cancelled")
 			local _, bcErr = Ouro.VM.loadBytecode("\xFF\x00\x00")
-			sert.eq(Ouro.VM.classifyError(bcErr), "compile")
+			sert.eq(Ouro.classifyError(bcErr), "compile")
 			local _, eofErr = Ouro.VM.loadBytecode("\x06\x03")
-			sert.eq(Ouro.VM.classifyError(eofErr), "compile")
+			sert.eq(Ouro.classifyError(eofErr), "compile")
 			local _, emptyErr = Ouro.VM.loadBytecode("")
-			sert.eq(Ouro.VM.classifyError(emptyErr), "compile")
+			sert.eq(Ouro.classifyError(emptyErr), "compile")
 			local _, maxInsnErr = Ouro.compile("local a = 1; local b = 2; return a + b", { maxInstructions = 1 })
-			sert.eq(Ouro.VM.classifyError(maxInsnErr), "compile")
+			sert.eq(Ouro.classifyError(maxInsnErr), "compile")
 			local validBc = assert(Ouro.compile("return 1"))
 			local _, trailErr = Ouro.VM.loadBytecode(validBc .. "\x00")
-			sert.eq(Ouro.VM.classifyError(trailErr), "compile")
-			sert.eq(Ouro.VM.classifyError("misaligned jump target"), "compile")
-			sert.eq(Ouro.VM.classifyError("https://example.com/a.luau:12: instruction limit exceeded"), "budget")
-			sert.eq(Ouro.VM.classifyError('[string "https://example.com"]:12: instruction limit exceeded'), "budget")
-			sert.eq(Ouro.VM.classifyError("http://host:8080: instruction limit exceeded"), "runtime")
+			sert.eq(Ouro.classifyError(trailErr), "compile")
+			sert.eq(Ouro.classifyError("misaligned jump target"), "compile")
+			sert.eq(Ouro.classifyError("https://example.com/a.luau:12: instruction limit exceeded"), "budget")
+			sert.eq(Ouro.classifyError('[string "https://example.com"]:12: instruction limit exceeded'), "budget")
+			sert.eq(Ouro.classifyError("http://host:8080: instruction limit exceeded"), "runtime")
 
 			-- Non-finite index in compile string arrays is rejected consistently in Ouro.load
 			sert.throws(function()

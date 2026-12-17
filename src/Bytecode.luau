@@ -14,11 +14,11 @@ assert(string.find(listing, "RETURN", 1, true) ~= nil)
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#bytecode-codec-and-disassembly)
 ]]
 
-local BytecodeBuilder = require("./BytecodeBuilder")
-local BytecodeCodec = require("./BytecodeCodec")
-local BytecodeDefs = require("./BytecodeDefs")
-local BytecodeDisassembler = require("./BytecodeDisassembler")
-local CallerError = require("./CallerError")
+local BytecodeBuilder = require("./Internal/BytecodeBuilder")
+local BytecodeCodec = require("./Internal/BytecodeCodec")
+local BytecodeDefs = require("./Internal/BytecodeDefs")
+local BytecodeDisassembler = require("./Internal/BytecodeDisassembler")
+local CallerError = require("./Internal/CallerError")
 local Types = require("./Types")
 CallerError.registerSource()
 
@@ -27,7 +27,7 @@ type BytecodeDecoder = Types.BytecodeDecoder
 --- @ignore
 type ProtoModule = Types.ProtoModule
 --- @ignore
-type VerifierModule = typeof(require("./VM/Verifier"))
+type VerifierModule = typeof(require("./VM/Internal/Verifier"))
 
 local cachedVerifier: VerifierModule? = nil
 
@@ -56,7 +56,7 @@ local Bytecode = {
 	DumpFlags = BytecodeBuilder.DumpFlags,
 	--[[
 	Disassembles binary Luau bytecode or a `ProtoModule` into human-readable listings, returning `(listing, nil)` or `(nil, err)`.
-	Accepts either `(input, options?)` (`{ flags?, source?, decoder? }`) or positional `(input, dumpFlags?, source?, decoder?)`.
+	Accepts `(input, options?)` (`{ flags?, source?, decoder? }`).
 	Throws a caller-framed error if any argument or option key is invalid, or if `decoder` is provided for a `ProtoModule` input.
 
 	```luau
@@ -135,7 +135,7 @@ assert(ok and err == nil)
 function Bytecode.verify(input: string | buffer | ProtoModule, decoder: BytecodeDecoder?): (boolean, string?)
 	local verifier = cachedVerifier
 	if verifier == nil then
-		verifier = require("./VM/Verifier")
+		verifier = require("./VM/Internal/Verifier")
 		cachedVerifier = verifier
 	end
 	return (verifier :: VerifierModule).verify(input, decoder)

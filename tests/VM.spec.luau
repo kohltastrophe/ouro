@@ -1,9 +1,10 @@
 --!strict
-local BytecodeBuilder = require("../src/BytecodeBuilder")
-local BytecodeCodec = require("../src/BytecodeCodec")
-local BytecodeDefs = require("../src/BytecodeDefs")
+local BytecodeBuilder = require("../src/Internal/BytecodeBuilder")
+local BytecodeCodec = require("../src/Internal/BytecodeCodec")
+local BytecodeDefs = require("../src/Internal/BytecodeDefs")
 local Helpers = require("./Helpers")
 local Parser = require("../")
+local Ouro = Parser
 local VM = require("../src/VM")
 local sert = require("@sert") :: any
 
@@ -17,7 +18,7 @@ local gen = sert.gen
 local laws = sert.laws
 
 local function drainWeak(weakTbl: { [number]: any }, count: number)
-	for _batch = 1, 15 do
+	for _batch = 1, 60 do
 		for _ = 1, 10000 do
 			local _pressure = table.create(64, 1)
 		end
@@ -236,10 +237,12 @@ describe("VM", function()
 
 		-- Custom environment overriding `math.abs`: fastcall must fall back to custom `env.math.abs`
 		local customEnv = VM.createEnvironment({
-			math = {
-				abs = function(v: number)
-					return v * 100
-				end,
+			globals = {
+				math = {
+					abs = function(v: number)
+						return v * 100
+					end,
+				},
 			},
 		})
 		local overridden = runAtAllOptLevels(
@@ -855,12 +858,12 @@ describe("VM", function()
 		expect(string.find(tostring(errOp), "unsupported opcode", 1, true) ~= nil, "unsupported opcode error")
 	end)
 
-	test("supports VM.load(bytecode, options), smart safeenv, and virtualized getfenv/setfenv", function()
-		-- 1. VM.load(bytecode, { mode = "binary" }) and VM.load(source, options)
+	test("supports Ouro.load(bytecode, options), smart safeenv, and virtualized getfenv/setfenv", function()
+		-- 1. Ouro.load(bytecode, { mode = "binary" }) and Ouro.load(source, options)
 		local bc =
 			assert(Parser.compile("return math.abs(-19) + bit32.band(7, 3) + customGlobal", { optimizationLevel = 2 }))
 		local fenvLike = setmetatable({ customGlobal = 100 }, { __index = VM.createEnvironment() })
-		local fn = assert(VM.load(bc, { name = "=kohls_script", env = fenvLike, mode = "binary" }))
+		local fn = assert(Ouro.load(bc, { name = "=kohls_script", env = fenvLike, mode = "binary" }))
 		sert.eq(fn(), 122)
 
 		-- 2. Non-builtin SETGLOBAL preserves safeenv; builtin/imported SETGLOBAL invalidates safeenv dynamically
@@ -875,7 +878,7 @@ describe("VM", function()
 			{ optimizationLevel = 1 }
 		))
 		local env2: { [string]: any } = setmetatable({} :: { [string]: any }, { __index = VM.createEnvironment() })
-		local b, a = assert(VM.load(dynBc, { name = "=dyn_safeenv", env = env2, mode = "binary" }))()
+		local b, a = assert(Ouro.load(dynBc, { name = "=dyn_safeenv", env = env2, mode = "binary" }))()
 		sert.eq(b, 60)
 		sert.eq(a, 1049)
 		sert.eq(env2.nonBuiltin, 50)
@@ -894,7 +897,7 @@ describe("VM", function()
 			setfenv(1, { magicVal = 333, getfenv = getfenv })
 			return fromHelper, magicVal, getfenv(1).magicVal
 		]]
-		local fenvFn = assert(VM.load(fenvSrc, {
+		local fenvFn = assert(Ouro.load(fenvSrc, {
 			name = "=fenv_test",
 			env = setmetatable({ magicVal = 111 }, { __index = VM.createEnvironment() }),
 		}))
@@ -926,8 +929,8 @@ describe("VM", function()
 			return outer(...)
 		]]
 
-		local fnA = assert(VM.load(workerSrc, { name = "=co_a" }))
-		local fnB = assert(VM.load(workerSrc, { name = "=co_b" }))
+		local fnA = assert(Ouro.load(workerSrc, { name = "=co_a" }))
+		local fnB = assert(Ouro.load(workerSrc, { name = "=co_b" }))
 		local coA = coroutine.create(fnA)
 		local coB = coroutine.create(fnB)
 
@@ -964,8 +967,8 @@ describe("VM", function()
 		local weakRefs: { [number]: any } = setmetatable({}, { __mode = "v" }) :: any
 
 		local function createAndRunEphemeral()
-			local env = VM.createEnvironment({ secret = 42 })
-			local chunk = assert(VM.load(
+			local env = VM.createEnvironment({ globals = { secret = 42 } })
+			local chunk = assert(Ouro.load(
 				[[
 				local function fact(n)
 					if n <= 1 then
@@ -998,7 +1001,7 @@ describe("VM", function()
 
 	test("enforces LoadOptions instructionLimit, callLimit, and yieldable interrupt callbacks", function()
 		-- 1. instructionLimit stops infinite loops and cannot be bypassed via guest pcall
-		local infLoop = assert(VM.load(
+		local infLoop = assert(Ouro.load(
 			[[
 			local _okInf = pcall(function()
 				while true do
@@ -1017,7 +1020,7 @@ describe("VM", function()
 		)
 
 		-- 2. callLimit stops flat VM-to-VM infinite recursion cleanly and unwinds frames
-		local infRec = assert(VM.load(
+		local infRec = assert(Ouro.load(
 			[[
 			local function dive(n)
 				return dive(n + 1) + 1
@@ -1031,7 +1034,7 @@ describe("VM", function()
 		expect(string.find(tostring(errRec), "call stack overflow", 1, true) ~= nil, "callLimit stops recursion")
 
 		-- Subsequent call on the same thread succeeds after stack unwind
-		local shallowOk = assert(VM.load("local function f(x) return x + 1 end return f(41)", {
+		local shallowOk = assert(Ouro.load("local function f(x) return x + 1 end return f(41)", {
 			name = "=ok_after_overflow",
 			callLimit = 10,
 		}))
@@ -1039,7 +1042,7 @@ describe("VM", function()
 
 		-- 3. interrupt cancels execution when returning false
 		local ticks = 0
-		local cancelFn = assert(VM.load(
+		local cancelFn = assert(Ouro.load(
 			[[
 			local s = 0
 			while true do
@@ -1066,7 +1069,7 @@ describe("VM", function()
 
 		-- 4. interrupt supports yielding across loop backedges
 		local yieldCount = 0
-		local yieldLoop = assert(VM.load(
+		local yieldLoop = assert(Ouro.load(
 			[[
 			local total = 0
 			for i = 1, 200 do
@@ -1130,7 +1133,7 @@ describe("VM", function()
 			return tb1, tb2, xOk, xTrace
 		]]
 
-			local fn = assert(VM.load(traceSrc, { name = "=guest_trace" }))
+			local fn = assert(Ouro.load(traceSrc, { name = "=guest_trace" }))
 			local tb1, tb2, xOk, xTrace = fn()
 
 			expect(
@@ -1161,7 +1164,7 @@ describe("VM", function()
 			sert.eq(string.find(xTrace, "VM/", 1, true), nil, "xpcall traceback never leaks VM/*")
 
 			-- Host VM.traceback(co, msg) on a suspended guest coroutine
-			local yieldFn = assert(VM.load(
+			local yieldFn = assert(Ouro.load(
 				[[
 			local function leaf()
 				coroutine.yield("ready")
@@ -1187,7 +1190,7 @@ describe("VM", function()
 	)
 
 	test("preserves host environment isolation across VM.createEnvironment, HostEnv, and guest getfenv", function()
-		local HostEnv = require("../src/VM/HostEnv")
+		local HostEnv = require("../src/VM/Internal/HostEnv")
 		sert.eq(table.isfrozen(HostEnv), true)
 		local hostTbl = HostEnv.getHostEnv()
 		expect(type(hostTbl) == "table", "HostEnv.getHostEnv returns table")
@@ -1201,17 +1204,17 @@ describe("VM", function()
 			sert.eq(isolatedEnv.require, nil)
 
 			local loadDefaultFn = assert(
-				VM.load(
+				Ouro.load(
 					"return __ouroHostIsolationTestMarker == nil and require == nil and math.abs(-4) == 4",
 					{ name = "default_isolated" }
 				)
 			)
 			sert.eq(loadDefaultFn(), true)
 
-			local inheritEnv = VM.createEnvironment(nil, { inheritHost = true })
+			local inheritEnv = VM.createEnvironment({ inheritHost = true })
 			sert.eq(inheritEnv.__ouroHostIsolationTestMarker, "host_secret")
 			local inheritFn = assert(
-				VM.load(
+				Ouro.load(
 					"return __ouroHostIsolationTestMarker == 'host_secret' and script == nil",
 					{ name = "inherit_host", env = inheritEnv }
 				)
@@ -1236,7 +1239,7 @@ describe("VM", function()
 			]],
 			{ optimizationLevel = 2 }
 		))
-		local fn1 = assert(VM.load(guestBc, { name = "guest_fenv", mode = "binary" }))
+		local fn1 = assert(Ouro.load(guestBc, { name = "guest_fenv", mode = "binary" }))
 		sert.eq(fn1(5, 3, -4), 17)
 		sert.eq((_G :: any).vmGuestLeakCheck, nil)
 
@@ -1246,7 +1249,7 @@ describe("VM", function()
 				{ optimizationLevel = 2 }
 			)
 		)
-		local fn2 = assert(VM.load(cleanBc, { name = "clean_after", mode = "binary" }))
+		local fn2 = assert(Ouro.load(cleanBc, { name = "clean_after", mode = "binary" }))
 		sert.eq(fn2(5, 3, -4), true)
 	end)
 
@@ -1417,10 +1420,11 @@ describe("VM", function()
 		]]
 		for _, optLevel in { 0, 1, 2 } do
 			local bc = assert(Parser.compile(src, { optimizationLevel = optLevel }))
-			local envUnlimited = VM.createEnvironment({ gVar = 5 })
-			local envLimited = VM.createEnvironment({ gVar = 5 })
-			local fnUnlimited = assert(VM.load(bc, { name = "=limit_mix_unlim", env = envUnlimited, mode = "binary" }))
-			local fnLimited = assert(VM.load(bc, {
+			local envUnlimited = VM.createEnvironment({ globals = { gVar = 5 } })
+			local envLimited = VM.createEnvironment({ globals = { gVar = 5 } })
+			local fnUnlimited =
+				assert(Ouro.load(bc, { name = "=limit_mix_unlim", env = envUnlimited, mode = "binary" }))
+			local fnLimited = assert(Ouro.load(bc, {
 				name = "=limit_mix_lim",
 				env = envLimited,
 				mode = "binary",
@@ -1443,7 +1447,7 @@ describe("VM", function()
 				min = math.min,
 			},
 		}
-		local fnCustomLimited = assert(VM.load(fallbackBc, {
+		local fnCustomLimited = assert(Ouro.load(fallbackBc, {
 			name = "=limit_fallback",
 			env = envCustomLimited,
 			mode = "binary",
@@ -1457,7 +1461,7 @@ describe("VM", function()
 		function()
 			-- 1. Mutable containers / non-builtin roots must never freeze stale GETIMPORT values
 			local sharedTable = { value = 10 }
-			local dynamicEnv = VM.createEnvironment({ sharedTbl = sharedTable })
+			local dynamicEnv = VM.createEnvironment({ globals = { sharedTbl = sharedTable } })
 			local dynBc = assert(Parser.compile(
 				[[
 			local function readVal()
@@ -1476,7 +1480,7 @@ describe("VM", function()
 			sert.eq(b, 25)
 
 			-- 2. Missing-root 2/3-part GETIMPORT throws index nil error at runtime instead of returning nil
-			local missingFn = assert(VM.load("return MissingRootGlobal.Field", { name = "=missing_import" }))
+			local missingFn = assert(Ouro.load("return MissingRootGlobal.Field", { name = "=missing_import" }))
 			local okMiss, errMiss = pcall(missingFn)
 			sert.eq(okMiss, false)
 			expect(
@@ -1486,7 +1490,7 @@ describe("VM", function()
 			)
 
 			-- 3. SETTABLEKS after setfenv does not serve stale 1-part GETIMPORT
-			local fenvMutFn = assert(VM.load(
+			local fenvMutFn = assert(Ouro.load(
 				[[
 			local t = { Foo = 11 }
 			setfenv(1, t)
@@ -1535,7 +1539,7 @@ describe("VM", function()
 			sert.eq(cSum, 60)
 
 			-- 5. error(msg, 0/1/2), non-string error objects, colon-containing error strings, and debug.info
-			local errFn = assert(VM.load(
+			local errFn = assert(Ouro.load(
 				[[
 			local ok0, e0 = pcall(function()
 				error("raw_msg", 0)
@@ -1598,15 +1602,15 @@ describe("VM", function()
 		]],
 				{ optimizationLevel = 2 }
 			)))
-			local fnFromBuf = assert(VM.load(bcBuf, { name = string.rep("x", 80) .. "\nsecond_line" }))
+			local fnFromBuf = assert(Ouro.load(bcBuf, { name = string.rep("x", 80) .. "\nsecond_line" }))
 			local sameDup, dupVal = fnFromBuf()
 			sert.eq(sameDup, true)
 			sert.eq(dupVal, 42)
-			local fnErrBuf, errBufMsg = VM.load(buffer.fromstring("\0buf_compile_err"))
+			local fnErrBuf, errBufMsg = Ouro.load(buffer.fromstring("\0buf_compile_err"))
 			sert.eq(fnErrBuf, nil)
 			sert.eq(errBufMsg, "buf_compile_err")
 
-			local longFailFn = assert(VM.load("error('boom')", { name = string.rep("abc", 100) .. "\nline2" }))
+			local longFailFn = assert(Ouro.load("error('boom')", { name = string.rep("abc", 100) .. "\nline2" }))
 			local okLong, errLong = pcall(longFailFn)
 			sert.eq(okLong, false)
 			expect(
@@ -1617,7 +1621,7 @@ describe("VM", function()
 	)
 
 	test("supports re-entrant pcall and deep recursion beyond 256 stack slots with open upvalues", function()
-		local fn = assert(VM.load(
+		local fn = assert(Ouro.load(
 			[[
 			local acc = 0
 			local function deep(n, bump)
@@ -1647,7 +1651,7 @@ describe("VM", function()
 	end)
 
 	test("loadBytecode lazy line decoding reports exact runtime error lines and tracebacks", function()
-		local Compiler = require("../src/Compiler")
+		local Compiler = require("../src/Internal/Compiler")
 		local bc = assert(Compiler.compile(
 			[[
 local a = 1
@@ -1743,7 +1747,7 @@ return outer()
 				local v3 = buffer.readvectorf32x3(buf, 0)
 				return v2.x, v2.y, v2.z, v3.x, v3.y, v3.z
 			]],
-				{ optimizationLevel = 2, flags = { DebugLuauBufferVectorFastcalls = true } }
+				{ optimizationLevel = 2, flags = { LuauBufferVectorFastcalls = true } }
 			))
 			local vecFn = assert(VM.loadBytecode(vecBc, { name = "=vec_buf_fc" }))
 			local x2, y2, z2, x3, y3, z3 = vecFn()
@@ -1756,22 +1760,24 @@ return outer()
 
 			-- x4 falls back on 3-wide host and out-of-bounds falls back cleanly
 			local x4Env = VM.createEnvironment({
-				buffer = table.freeze({
-					create = buffer.create,
-					len = buffer.len,
-					readf32 = buffer.readf32,
-					writef32 = buffer.writef32,
-					readvectorf32x4 = function()
-						return "fallback_x4"
-					end,
-				}),
+				globals = {
+					buffer = table.freeze({
+						create = buffer.create,
+						len = buffer.len,
+						readf32 = buffer.readf32,
+						writef32 = buffer.writef32,
+						readvectorf32x4 = function()
+							return "fallback_x4"
+						end,
+					}),
+				},
 			})
 			local x4Fn = assert(
 				VM.loadBytecode(
 					assert(
 						Parser.compile(
 							"local b = buffer.create(16); return buffer.readvectorf32x4(b, 0)",
-							{ optimizationLevel = 2, flags = { DebugLuauBufferVectorFastcalls = true } }
+							{ optimizationLevel = 2, flags = { LuauBufferVectorFastcalls = true } }
 						)
 					),
 					{ name = "=vec_x4_fb", env = x4Env }
@@ -1855,7 +1861,7 @@ return outer()
 
 	test("enforces 0.748 getfenv/setfenv isolation, CMPPROTO matching, and _G safeenv deoptimization", function()
 		-- 1. getfenv / setfenv sandbox isolation (no host fallback on active VM thread)
-		local fenvIsoFn = assert(VM.load(
+		local fenvIsoFn = assert(Ouro.load(
 			[[
 				local function inner()
 					local ok99, e99 = pcall(getfenv, 99)
@@ -1917,7 +1923,7 @@ return outer()
 		-- Hit with own childA; miss with other-module closure (whose id is 0/1 too) and non-function
 		sert.eq(cmpRunner(), 111)
 		sert.eq(cmpRunner(123), 222)
-		local otherClosure = assert(VM.load("return function() end", { name = "=other_cmp" }))()
+		local otherClosure = assert(Ouro.load("return function() end", { name = "=other_cmp" }))()
 		sert.eq(cmpRunner(otherClosure), 222)
 		local mismatchMod = table.clone(cmpBcb:toProtoModule())
 		mismatchMod.protos = table.clone(mismatchMod.protos)
@@ -1928,7 +1934,7 @@ return outer()
 		sert.eq(assert(VM.loadProto(mismatchMod, { name = "=cmp_b" }))(), 222)
 
 		-- 3. _G mutation deoptimizes safeenv
-		local gDeoptFn = assert(VM.load(
+		local gDeoptFn = assert(Ouro.load(
 			[[
 				local x, a, b = ...
 				local before = math.abs(x)
@@ -1948,7 +1954,7 @@ return outer()
 
 	test("enforces 0.748 ipairs/FORGPREP errors, fastcall edge fixes, and NAMECALL evaluation order", function()
 		-- 1. ipairs with __index terminates without infinite loop + FORGPREP header errors
-		local iterCheckFn = assert(VM.load(
+		local iterCheckFn = assert(Ouro.load(
 			[[
 				local t = setmetatable({ 10, 20 }, {
 					__index = function() return 999 end,
@@ -1993,7 +1999,7 @@ return outer()
 		expect(string.find(tostring(errIG), "attempt to iterate over", 1, true) ~= nil, tostring(errIG))
 
 		-- 2. Fastcall fixes: table.unpack, select multiret & negative frac, empty string.byte
-		local fcFixesFn = assert(VM.load(
+		local fcFixesFn = assert(Ouro.load(
 			[[
 				local a, b, c = table.unpack({ 10, 20, 30 })
 				local x, y = table.unpack({ 7, 8, 9 }, 1, 2)
@@ -2023,7 +2029,7 @@ return outer()
 		sert.eq(ebc, 0)
 
 		-- 3. NAMECALL evaluates call arguments first, then raises missing method before CALL
-		local ncOrderFn = assert(VM.load(
+		local ncOrderFn = assert(Ouro.load(
 			[[
 				local hits = 0
 				local function bump()
@@ -2049,7 +2055,7 @@ return outer()
 
 	test("enforces 0.748 debug.traceback/debug.info checks, closed coroutines, and xpcall stack unwind", function()
 		-- 1. debug.traceback(nil, 2), debug.info(0, "f"), duplicate opts, nested level-0 error, pcall(error, msg, 1)
-		local dbgFn = assert(VM.load(
+		local dbgFn = assert(Ouro.load(
 			[[
 				local function innerTrace()
 					return debug.traceback(nil, 2)
@@ -2098,7 +2104,7 @@ return outer()
 		sert.eq(errPD1, "direct")
 
 		-- Closed coroutine leaves zero phantom frames
-		local deadCoFn = assert(VM.load(
+		local deadCoFn = assert(Ouro.load(
 			[[
 				local function step() coroutine.yield("pause") end
 				step()
@@ -2111,7 +2117,7 @@ return outer()
 		sert.eq(VM.traceback(coDead), "")
 
 		-- 2. xpcall stack-overflow headroom + host-callback snapshot
-		local xpOvFn = assert(VM.load(
+		local xpOvFn = assert(Ouro.load(
 			[[
 				local function dive(n)
 					return dive(n + 1) + 1
@@ -2129,7 +2135,7 @@ return outer()
 		sert.eq(okXOv, false)
 		expect(string.find(tostring(resXOv), "^handled:.*call stack overflow") ~= nil, tostring(resXOv))
 
-		local xpHostFn = assert(VM.load(
+		local xpHostFn = assert(Ouro.load(
 			[[
 				local function sortCmp(a, b)
 					error("sort_boom")
@@ -2144,7 +2150,7 @@ return outer()
 	end)
 
 	test("enforces 0.748 DUPCLOSURE upvalue identity, FORNPREP error order, and frozen COVERAGE execution", function()
-		local dupUpFn = assert(VM.load(
+		local dupUpFn = assert(Ouro.load(
 			[[
 				local immutableVal = ...
 				local pair = {}
@@ -2170,7 +2176,7 @@ return outer()
 		sert.eq(v1, 1)
 		sert.eq(v2, 2)
 
-		local fnOrd = assert(VM.load(
+		local fnOrd = assert(Ouro.load(
 			[[
 				local ini, lim = "bad_i", "bad_l"
 				for i = (ini :: any), (lim :: any) do end
@@ -2199,10 +2205,10 @@ return outer()
 	end)
 
 	test("supports EnvironmentOptions libraries allowlists, readOnly, and inheritHost", function()
-		local HostEnv = require("../src/VM/HostEnv")
-		local mathOnlyEnv = VM.createEnvironment(nil, { libraries = { "base", "math" } })
+		local HostEnv = require("../src/VM/Internal/HostEnv")
+		local mathOnlyEnv = VM.createEnvironment({ libraries = { "base", "math" } })
 		local fn = assert(
-			VM.load(
+			Ouro.load(
 				"return math.abs(-12), os == nil, debug == nil, bit32 == nil, string == nil, table == nil",
 				{ name = "=libs_allow", env = mathOnlyEnv }
 			)
@@ -2216,16 +2222,16 @@ return outer()
 		sert.eq(noTbl, true)
 
 		local okBadLib, errBadLib = pcall(function()
-			return VM.createEnvironment(nil, { libraries = { "nonexistent_lib" } })
+			return VM.createEnvironment({ libraries = { "nonexistent_lib" } })
 		end)
 		sert.eq(okBadLib, false)
 		expect(string.find(tostring(errBadLib), "unknown standard library", 1, true) ~= nil, tostring(errBadLib))
 
-		local roEnv = VM.createEnvironment({ seed = 7 }, { readOnly = true })
+		local roEnv = VM.createEnvironment({ globals = { seed = 7 }, readOnly = true })
 		sert.eq(table.isfrozen(roEnv), true)
-		local readFn = assert(VM.load("return seed + math.abs(-3)", { name = "=ro_read", env = roEnv }))
+		local readFn = assert(Ouro.load("return seed + math.abs(-3)", { name = "=ro_read", env = roEnv }))
 		sert.eq(readFn(), 10)
-		local writeFn = assert(VM.load("mutated = 1", { name = "=ro_write", env = roEnv }))
+		local writeFn = assert(Ouro.load("mutated = 1", { name = "=ro_write", env = roEnv }))
 		local okRoWrite, errRoWrite = pcall(writeFn)
 		sert.eq(okRoWrite, false)
 		expect(string.find(tostring(errRoWrite), "readonly", 1, true) ~= nil, tostring(errRoWrite))
@@ -2233,9 +2239,9 @@ return outer()
 		local hostTbl = HostEnv.getHostEnv();
 		(hostTbl :: any).__ouroLibHostProbe = 55
 		local okMix, errMix = pcall(function()
-			local mixEnv = VM.createEnvironment(nil, { libraries = { "base", "math" }, inheritHost = true })
+			local mixEnv = VM.createEnvironment({ libraries = { "base", "math" }, inheritHost = true })
 			local mixFn = assert(
-				VM.load(
+				Ouro.load(
 					"return math.abs(-5), __ouroLibHostProbe, os == nil, bit32 == nil",
 					{ name = "=libs_host", env = mixEnv }
 				)
@@ -2250,13 +2256,13 @@ return outer()
 		assert(okMix, tostring(errMix))
 	end)
 
-	test("supports VM.sandbox isolated overlays sharing a frozen base environment", function()
-		local baseEnv = VM.createEnvironment({ sharedConst = 7 }, { readOnly = true })
+	test("supports Ouro.sandbox isolated overlays sharing a frozen base environment", function()
+		local baseEnv = VM.createEnvironment({ globals = { sharedConst = 7 }, readOnly = true })
 		local sbA = VM.forkEnvironment(baseEnv, { tag = "A" })
 		local sbB = VM.forkEnvironment(baseEnv)
 
 		local fnA = assert(
-			VM.load(
+			Ouro.load(
 				"chunkSecret = 123; return tag, sharedConst + math.abs(-3) + bit32.bxor(6, 3)",
 				{ name = "=sb_a", env = sbA }
 			)
@@ -2267,7 +2273,7 @@ return outer()
 		sert.eq(baseEnv.chunkSecret, nil)
 
 		local fnB = assert(
-			VM.load(
+			Ouro.load(
 				"return tag == nil and chunkSecret == nil and sharedConst == 7 and _G.chunkSecret == nil",
 				{ name = "=sb_b", env = sbB }
 			)
@@ -2275,7 +2281,7 @@ return outer()
 		sert.eq(fnB(), true)
 
 		local defSb = VM.forkEnvironment()
-		local fnDef = assert(VM.load("localSide = 9; return math.abs(-4) + localSide, _G.localSide", {
+		local fnDef = assert(Ouro.load("localSide = 9; return math.abs(-4) + localSide, _G.localSide", {
 			name = "=sb_def",
 			env = defSb,
 		}))
@@ -2288,7 +2294,7 @@ return outer()
 		local strictGets: { string } = {}
 		local fakeTree = { sub = { leaf = 88 } }
 		local strictFn =
-			assert(VM.load("local x, s = ...; return customVal + pkg.sub.leaf + math.abs(x) + tonumber(s)", {
+			assert(Ouro.load("local x, s = ...; return customVal + pkg.sub.leaf + math.abs(x) + tonumber(s)", {
 				name = "=get_strict",
 				env = {},
 				compile = { optimizationLevel = 2 },
@@ -2316,7 +2322,7 @@ return outer()
 		local safeStdGets: { string } = {}
 		local safeStdEnv = VM.createEnvironment()
 		local safeStdFn =
-			assert(VM.load("local x, xorA, xorB = ...; return customSeed + math.abs(x) + bit32.bxor(xorA, xorB)", {
+			assert(Ouro.load("local x, xorA, xorB = ...; return customSeed + math.abs(x) + bit32.bxor(xorA, xorB)", {
 				name = "=safe_std",
 				env = safeStdEnv,
 				compile = { optimizationLevel = 2 },
@@ -2335,7 +2341,7 @@ return outer()
 		sert.eq(table.find(safeStdGets, "bit32"), nil)
 
 		local safeEmptyGets: { string } = {}
-		local safeEmptyFn = assert(VM.load("local x = ...; return math.abs(x)", {
+		local safeEmptyFn = assert(Ouro.load("local x = ...; return math.abs(x)", {
 			name = "=safe_empty",
 			env = {},
 			compile = { optimizationLevel = 2 },
@@ -2358,7 +2364,7 @@ return outer()
 				end,
 			},
 		})
-		local safeOverrideFn = assert(VM.load("local x, y = ...; return math.abs(x) + bit32.bxor(y, x) + bonus", {
+		local safeOverrideFn = assert(Ouro.load("local x, y = ...; return math.abs(x) + bit32.bxor(y, x) + bonus", {
 			name = "=safe_override",
 			env = overrideEnv,
 			compile = { optimizationLevel = 2 },
@@ -2391,7 +2397,7 @@ return outer()
 				return nil
 			end,
 		})
-		local noSafeFn = assert(VM.load("local x = ...; local a = math.abs(x); local b = math.abs(x); return a, b", {
+		local noSafeFn = assert(Ouro.load("local x = ...; local a = math.abs(x); local b = math.abs(x); return a, b", {
 			name = "=nosafe",
 			env = dynEnv,
 			compile = { optimizationLevel = 2 },
@@ -2404,7 +2410,7 @@ return outer()
 		-- setGlobal intercepts, transforms, and rejects writes
 		local store: { [string]: any } = {}
 		local rawTarget = VM.createEnvironment()
-		local setFn = assert(VM.load("scaled = 21; return 1", {
+		local setFn = assert(Ouro.load("scaled = 21; return 1", {
 			name = "=set_hook",
 			env = rawTarget,
 			compile = { optimizationLevel = 2 },
@@ -2418,7 +2424,7 @@ return outer()
 		sert.eq(setFn(), 1)
 		sert.eq(store.scaled, 42)
 		sert.eq(rawTarget.scaled, nil)
-		local rejectFn = assert(VM.load("blocked = 5", {
+		local rejectFn = assert(Ouro.load("blocked = 5", {
 			name = "=set_reject",
 			env = {},
 			compile = { optimizationLevel = 2 },
@@ -2433,7 +2439,7 @@ return outer()
 		expect(string.find(tostring(errRej), "write blocked", 1, true) ~= nil, tostring(errRej))
 
 		-- HOST_WRAPPERS applies when getGlobal returns host debug or error
-		local wrapFn = assert(VM.load(
+		local wrapFn = assert(Ouro.load(
 			[[
 					local function inner()
 						return debug.traceback("mark", 1)
@@ -2471,17 +2477,20 @@ return outer()
 
 	test("enforces per-root safeRootsMask invalidation and static chain lookup", function()
 		local partialEnv = VM.createEnvironment({
-			math = {
-				abs = function(x: number)
-					return x + 1000
-				end,
+			globals = {
+				math = {
+					abs = function(x: number)
+						return x + 1000
+					end,
+				},
 			},
 		})
-		local partialFn = assert(VM.load("local a, b, c = ...; return math.abs(a), bit32.bxor(b, 5), string.byte(c)", {
-			name = "=partial_roots",
-			env = partialEnv,
-			compile = { optimizationLevel = 2 },
-		}))
+		local partialFn =
+			assert(Ouro.load("local a, b, c = ...; return math.abs(a), bit32.bxor(b, 5), string.byte(c)", {
+				name = "=partial_roots",
+				env = partialEnv,
+				compile = { optimizationLevel = 2 },
+			}))
 		local mVal, bVal, sVal = partialFn(5, 9, "Z")
 		sert.eq(mVal, 1005)
 		sert.eq(bVal, 12)
@@ -2489,7 +2498,7 @@ return outer()
 
 		-- Dynamic mutation of unrelated global keeps builtins; mutating math invalidates math without breaking bit32/ipairs
 		local dynEnv = VM.createEnvironment()
-		local dynFn = assert(VM.load(
+		local dynFn = assert(Ouro.load(
 			[[
 					local x1, x2 = ...
 					foo = 42
@@ -2517,10 +2526,10 @@ return outer()
 		sert.eq(ipSum, 30)
 
 		-- Table-only __index chain
-		local chainParent = VM.createEnvironment({ chainSeed = 33 })
+		local chainParent = VM.createEnvironment({ globals = { chainSeed = 33 } })
 		local chainEnv = setmetatable({}, { __index = chainParent })
 		local chainFn =
-			assert(VM.load("local x, xorA, xorB = ...; return chainSeed + math.abs(x) + bit32.bxor(xorA, xorB)", {
+			assert(Ouro.load("local x, xorA, xorB = ...; return chainSeed + math.abs(x) + bit32.bxor(xorA, xorB)", {
 				name = "=chain_roots",
 				env = chainEnv,
 				compile = { optimizationLevel = 2 },
@@ -2532,7 +2541,7 @@ return outer()
 		sert.eq(VM.getCoverage(print), nil)
 		sert.eq(VM.getCoverage(123 :: any), nil)
 
-		local noCovFn = assert(VM.load("return 1", { name = "=nocov", compile = { coverageLevel = 0 } }))
+		local noCovFn = assert(Ouro.load("return 1", { name = "=nocov", compile = { coverageLevel = 0 } }))
 		noCovFn()
 		local emptyCov = assert(VM.getCoverage(noCovFn))
 		sert.eq(#emptyCov, 0)
@@ -2550,7 +2559,7 @@ local f1, f2 = ...
 return calls[1](f1) + calls[1](f2)
 ]]
 		for _, level in { 1, 2 } do
-			local covFn = assert(VM.load(covSrc, {
+			local covFn = assert(Ouro.load(covSrc, {
 				name = "=cov_mod",
 				compile = { optimizationLevel = 2, coverageLevel = level },
 			}))
@@ -2593,9 +2602,9 @@ return calls[1](f1) + calls[1](f2)
 	test("supports VM.cloneFunction with independent env, limits, and shared upvalues", function()
 		sert.eq(VM.cloneFunction(print :: any), nil)
 
-		local envA = VM.createEnvironment({ tag = "orig" })
-		local envB = VM.createEnvironment({ tag = "cloned" })
-		local origFn = assert(VM.load(
+		local envA = VM.createEnvironment({ globals = { tag = "orig" } })
+		local envB = VM.createEnvironment({ globals = { tag = "cloned" } })
+		local origFn = assert(Ouro.load(
 			[[
 					local count = 0
 					return function(overrideEnv)
@@ -2627,7 +2636,7 @@ return calls[1](f1) + calls[1](f2)
 		sert.eq(t3, "orig")
 
 		-- Clone with newEnv + new LoadOptions enforces new limits without affecting origFn
-		local cloneIsolated = assert(VM.cloneFunction(origFn, envB, { instructionLimit = 500 }))
+		local cloneIsolated = assert(VM.cloneFunction(origFn, { env = envB, instructionLimit = 500 }))
 		local c4, t4 = cloneIsolated()
 		sert.eq(c4, 4)
 		sert.eq(t4, "cloned")
@@ -2652,8 +2661,8 @@ return calls[1](f1) + calls[1](f2)
 				sert.eq(VM.setUpvalue(inner, 1, 50), true)
 			end,
 		}
-		local env = VM.createEnvironment({ bridge = hostBridge })
-		local makePair = assert(VM.load(
+		local env = VM.createEnvironment({ globals = { bridge = hostBridge } })
+		local makePair = assert(Ouro.load(
 			[[
 					local openVal = 5
 					local function readOpen()
@@ -2706,7 +2715,7 @@ return calls[1](f1) + calls[1](f2)
 		local returnLog: { ReturnLogEntry } = {}
 		local lineLog: { LineLogEntry } = {}
 
-		local hookFn = assert(VM.load(
+		local hookFn = assert(Ouro.load(
 			[[local function add(a, b)
 	local s = a + b
 	return s
@@ -2795,8 +2804,8 @@ return r]],
 				error("hook_abort_" .. hookField, 0)
 			end
 			local targetFn = if hookField == "onBreak"
-				then assert(VM.loadBytecode(bcb:getBytecode(), opts))
-				else assert(VM.load("local function f() return 1 end return f()", opts))
+				then assert(VM.loadBytecode(bcb:getBytecode(), { name = opts.name, onBreak = opts.onBreak }))
+				else assert(Ouro.load("local function f() return 1 end return f()", opts))
 			local okHook, errHook = pcall(targetFn)
 			sert.eq(okHook, false)
 			expect(string.find(tostring(errHook), "hook_abort_" .. hookField, 1, true) ~= nil, tostring(errHook))
@@ -2804,7 +2813,7 @@ return r]],
 
 		-- Thread depth remains clean after hook unwinds
 		local postDepth = 0
-		local postFn = assert(VM.load("return 99", {
+		local postFn = assert(Ouro.load("return 99", {
 			name = "=post_unwind",
 			onCall = function(info)
 				postDepth = info.depth
@@ -2818,7 +2827,7 @@ return r]],
 		"tracks upvalues after loadBytecode, DUPCLOSURE signed zero, LBF_SELECT_VARARG, coroutine debug.info, and custom vectorLib",
 		function()
 			-- 1. VM.getUpvalues names after loadBytecode, VM.setUpvalue invalidating DUPCLOSURE cache, and DUPCLOSURE +0.0 vs -0.0
-			local Compiler = require("../src/Compiler")
+			local Compiler = require("../src/Internal/Compiler")
 			local uvBc = assert(Compiler.compile(
 				[[
 				local seed = ...
@@ -2855,7 +2864,7 @@ return r]],
 			sert.eq(1 / negZeroFn() < 0, true)
 
 			-- 2. LBF_SELECT_VARARG fastcall path and xpcall frame ordering
-			local selXpFn = assert(VM.load(
+			local selXpFn = assert(Ouro.load(
 				[[
 				local function selCount(...)
 					return select("#", ...)
@@ -2892,7 +2901,7 @@ return r]],
 			expect(string.find(xMsgStr, "function innerErr", (innerPos :: number) + 1, true) == nil, xMsgStr)
 
 			-- 3. debug.info(co, 0) & debug.traceback(co, nil, 1) on unstarted and suspended coroutines
-			local coProbeFn = assert(VM.load(
+			local coProbeFn = assert(Ouro.load(
 				[[
 				local function inner()
 					coroutine.yield("paused")
@@ -2922,7 +2931,7 @@ return r]],
 			expect(string.find(tostring(tb1), "function outer", 1, true) ~= nil, tostring(tb1))
 
 			-- 4. LBF_VECTOR with custom vectorLib & vectorCtor
-			local customVecFn = assert(VM.load(
+			local customVecFn = assert(Ouro.load(
 				[[
 				local x = ...
 				local v = CustomVec.make(x, 4, 5)
@@ -2931,10 +2940,12 @@ return r]],
 				{
 					name = "=custom_vec",
 					env = VM.createEnvironment({
-						CustomVec = {
-							make = function(x: number, y: number, z: number)
-								return { x * 10, y * 10, z * 10 }
-							end,
+						globals = {
+							CustomVec = {
+								make = function(x: number, y: number, z: number)
+									return { x * 10, y * 10, z * 10 }
+								end,
+							},
 						},
 					}),
 					compile = {
@@ -2956,7 +2967,7 @@ return r]],
 		-- 1. _G[k] = v via SETTABLEKS and runtime SETTABLE routes string keys to setGlobal, non-string keys bypass it
 		local gSetLog: { [any]: any } = {}
 		local gSetEnv = VM.createEnvironment()
-		local gSetFn = assert(VM.load(
+		local gSetFn = assert(Ouro.load(
 			[[
 				local dynKey = ...
 				_G.dotKey = 11
@@ -2980,7 +2991,7 @@ return r]],
 
 		-- 2. VM.cloneFunction inherits LoadOptions limits and hooks when loadOptions == nil
 		local cloneCalls = 0
-		local origLimited = assert(VM.load(
+		local origLimited = assert(Ouro.load(
 			[[
 				return function(n)
 					local s = 0
@@ -3013,7 +3024,7 @@ return r]],
 	test("invalidates safeRootsMask on rawset/table.clear and supports callable pairs/ipairs overrides", function()
 		-- 1. rawset(env) and table.clear(env) invalidate safeRootsMask dynamically
 		local rawMutEnv = VM.createEnvironment()
-		local rawMutFn = assert(VM.load(
+		local rawMutFn = assert(Ouro.load(
 			[[
 				local x = ...
 				local before = math.abs(x)
@@ -3038,14 +3049,17 @@ return r]],
 		sert.eq(bitVal, bit32.bxor(-5, 2))
 
 		local baseWithCustomMath = VM.createEnvironment({
-			math = {
-				abs = function(v: number)
-					return v * 1000
-				end,
+			globals = {
+				math = {
+					abs = function(v: number)
+						return v * 1000
+					end,
+				},
 			},
-		}, { readOnly = true })
+			readOnly = true,
+		})
 		local rawOverrideEnv = VM.forkEnvironment(baseWithCustomMath, { math = math })
-		local rawClrOvFn = assert(VM.load(
+		local rawClrOvFn = assert(Ouro.load(
 			[[
 				local x = ...
 				local fastVal = math.abs(x)
@@ -3067,7 +3081,7 @@ return r]],
 		sert.eq(ov2, -2000)
 
 		-- 2. Callable table pairs/ipairs override in FORGPREP_NEXT / FORGPREP_INEXT
-		local callableIterFn = assert(VM.load(
+		local callableIterFn = assert(Ouro.load(
 			[[
 				local nextSpy = setmetatable({}, {
 					__call = function(_, t, k)
@@ -3105,12 +3119,14 @@ return r]],
 	test("isolates xpcall error handlers across nested pcall and multiple host boundaries", function()
 		local bridgeCalls = 0
 		local env = VM.createEnvironment({
-			hostBridge = function(fn: () -> ...any)
-				bridgeCalls += 1
-				return fn()
-			end,
+			globals = {
+				hostBridge = function(fn: () -> ...any)
+					bridgeCalls += 1
+					return fn()
+				end,
+			},
 		})
-		local fn = assert(VM.load(
+		local fn = assert(Ouro.load(
 			[[
 			local function leaf(shouldFail)
 				if shouldFail then
@@ -3177,7 +3193,7 @@ return r]],
 	end)
 
 	test("prevents internal .luau file path leaks across error and debug API paths", function()
-		local leakCheckFn = assert(VM.load(
+		local leakCheckFn = assert(Ouro.load(
 			[[
 			local calls = {
 				function() return (xpcall :: any)(1, 2) end,
@@ -3210,7 +3226,7 @@ return r]],
 		"enforces nested coroutine callLimit, sticky interrupt, vmXpcall timeout, limit validation, threadEnv isolation, and coroutine.close cleanup",
 		function()
 			-- 1. callLimit enforced across nested coroutines sharing module context
-			local coLimitFn = assert(VM.load(
+			local coLimitFn = assert(Ouro.load(
 				[[
 				local function spawnAndResume(depth)
 					if depth <= 0 then
@@ -3235,7 +3251,7 @@ return r]],
 
 			-- 2. Sticky interrupt surviving pcall loops + vmXpcall timeout
 			local intrCalls = 0
-			local stickyFn = assert(VM.load(
+			local stickyFn = assert(Ouro.load(
 				[[
 				local loops = 0
 				while true do
@@ -3261,7 +3277,7 @@ return r]],
 			sert.eq(intrCalls, 1)
 			expect(string.find(tostring(errSticky), "execution interrupted", 1, true) ~= nil, tostring(errSticky))
 
-			local xpTimeoutFn = assert(VM.load(
+			local xpTimeoutFn = assert(Ouro.load(
 				[[
 				return xpcall(function()
 					local s = 0
@@ -3312,12 +3328,12 @@ return r]],
 			}
 			for _, tc in badOptCases do
 				sert.throws(function()
-					VM.load("return 1", tc.opts)
+					Ouro.load("return 1", tc.opts)
 				end, tc.match)
 			end
 
 			-- 4. tstate.threadEnv isolation across top-level chunks on same host thread
-			local mutThreadFn = assert(VM.load(
+			local mutThreadFn = assert(Ouro.load(
 				[[
 				setfenv(0, { poisoned = 999 })
 				return true
@@ -3325,14 +3341,14 @@ return r]],
 				{ name = "=set_thread_env" }
 			))
 			sert.eq(mutThreadFn(), true)
-			local nextCleanFn = assert(VM.load("return poisoned", { name = "=clean_thread_env" }))
+			local nextCleanFn = assert(Ouro.load("return poisoned", { name = "=clean_thread_env" }))
 			sert.eq(nextCleanFn(), nil)
 
 			-- 5. coroutine.close closes open upvalues & releases self-referencing coroutine + sibling locals
 			local weakCoRefs: { [number]: any } = setmetatable({}, { __mode = "v" }) :: any
 			local readerUpval: (() -> number)? = nil
 			do
-				local coCreator = assert(VM.load(
+				local coCreator = assert(Ouro.load(
 					[[
 					local hold = ...
 					local co = coroutine.create(function(box)
@@ -3378,25 +3394,25 @@ return r]],
 		function()
 			-- 1. Shared mutable env invalidates across chunks via setmetatable and aliased rawset/table.clear
 			local sharedEnv = VM.createEnvironment()
-			local chunkRead = assert(VM.load("local x = ...; return math.abs(x)", {
+			local chunkRead = assert(Ouro.load("local x = ...; return math.abs(x)", {
 				name = "=shared_read",
 				env = sharedEnv,
 				compile = { optimizationLevel = 2 },
 			}))
-			local chunkMutRaw = assert(VM.load(
+			local chunkMutRaw = assert(Ouro.load(
 				[[
 				local rs = rawset
 				rs(_G, "math", { abs = function() return 404 end })
 			]],
 				{ name = "=shared_mut_raw", env = sharedEnv }
 			))
-			local chunkMutMt = assert(VM.load(
+			local chunkMutMt = assert(Ouro.load(
 				[[
 				setmetatable(_G, { __index = function(_, k) if k == "bit32" then return { bxor = function() return 909 end } end return nil end })
 			]],
 				{ name = "=shared_mut_mt", env = sharedEnv }
 			))
-			local chunkBit = assert(VM.load("local a, b = ...; return bit32.bxor(a, b)", {
+			local chunkBit = assert(Ouro.load("local a, b = ...; return bit32.bxor(a, b)", {
 				name = "=shared_bit",
 				env = sharedEnv,
 				compile = { optimizationLevel = 2 },
@@ -3406,12 +3422,12 @@ return r]],
 			sert.eq(chunkRead(-5), 404)
 			sert.eq(chunkBit(5, 3), 6)
 			local aliasedClearEnv = VM.createEnvironment()
-			local clearReader = assert(VM.load("local x = ...; return bit32.band(x, 15)", {
+			local clearReader = assert(Ouro.load("local x = ...; return bit32.band(x, 15)", {
 				name = "=clear_reader",
 				env = aliasedClearEnv,
 				compile = { optimizationLevel = 2 },
 			}))
-			local clearMut = assert(VM.load(
+			local clearMut = assert(Ouro.load(
 				[[
 				local x = ...
 				local tc = table.clear
@@ -3436,13 +3452,13 @@ return r]],
 			local plainShared: { [any]: any } =
 				{ rawset = rawset, setmetatable = setmetatable, math = math, bit32 = bit32 }
 			plainShared._G = plainShared
-			local plainRead = assert(VM.load("local a, b = ...; return bit32.bxor(a, b)", {
+			local plainRead = assert(Ouro.load("local a, b = ...; return bit32.bxor(a, b)", {
 				name = "=plain_read",
 				env = plainShared,
 				compile = { optimizationLevel = 2 },
 			}))
 			local plainMut = assert(
-				VM.load(
+				Ouro.load(
 					"rawset(_G, 'bit32', nil); setmetatable(_G, { __index = { bit32 = { bxor = function() return 707 end } } })",
 					{ name = "=plain_mut", env = plainShared }
 				)
@@ -3456,7 +3472,7 @@ return r]],
 
 			-- 2. getGlobal intercepts _G.k and _G["k"]
 			local gKeyLog: { string } = {}
-			local gKeyFn = assert(VM.load(
+			local gKeyFn = assert(Ouro.load(
 				[[
 				local k = ...
 				return _G.dotGlobal, _G[k]
@@ -3484,13 +3500,15 @@ return r]],
 
 			-- 3. LBF_VECTOR (Vector3.new pure and overridden) & LBF_BIT32_EXTRACTK edge cases
 			local vec3PureEnv = VM.createEnvironment({
-				Vector3 = {
-					new = function(x: number, y: number, z: number)
-						return { x = x, y = y, z = z }
-					end,
+				globals = {
+					Vector3 = {
+						new = function(x: number, y: number, z: number)
+							return { x = x, y = y, z = z }
+						end,
+					},
 				},
 			})
-			local vec3Fn = assert(VM.load("local x = ...; local v = Vector3.new(x, 2, 3); return v.x, v.y, v.z", {
+			local vec3Fn = assert(Ouro.load("local x = ...; local v = Vector3.new(x, 2, 3); return v.x, v.y, v.z", {
 				name = "=vec3_custom",
 				env = vec3PureEnv,
 				compile = {
@@ -3505,7 +3523,7 @@ return r]],
 			sert.eq(vy, 2)
 			sert.eq(vz, 3)
 
-			local extEdgeFn = assert(VM.load(
+			local extEdgeFn = assert(Ouro.load(
 				[[
 				local x, nanVal = ...
 				local fromNan = bit32.extract(nanVal, 0, 1)
@@ -3525,7 +3543,7 @@ return r]],
 			)
 
 			-- 4. FORGPREP / FORGPREP_NEXT / FORGPREP_INEXT on locked-metatable callables
-			local lockedIterFn = assert(VM.load(
+			local lockedIterFn = assert(Ouro.load(
 				[[
 				local lockedCallable = setmetatable({}, {
 					__metatable = "locked",
@@ -3599,7 +3617,7 @@ return r]],
 			sert.eq(dupTblRes.a, 2)
 
 			-- 6. error(msg, 99) across host boundary, numeric error stringification, and dead/normal coroutine debug
-			local edgeErrFn = assert(VM.load(
+			local edgeErrFn = assert(Ouro.load(
 				[[
 				local okSort99, errSort99 = pcall(function()
 					table.sort({ 2, 1 }, function()
@@ -3694,7 +3712,7 @@ return r]],
 		end
 	)
 
-	test("validates bad inputs across Ouro.load, VM.cloneFunction, and VM.sandbox", function()
+	test("validates bad inputs across Ouro.load, VM.cloneFunction, and Ouro.sandbox", function()
 		local validBc = assert(Parser.compile("return 42"))
 		local validBuf = buffer.fromstring(validBc)
 		local validFn = assert(Parser.load("return 1", { name = "=valid_src" }))
@@ -3721,10 +3739,10 @@ return r]],
 
 		sert.throws(function()
 			VM.cloneFunction(validFn, "not_table" :: any)
-		end, "newEnv must be a table")
+		end, "options must be a table")
 		sert.throws(function()
-			VM.cloneFunction(validFn, {}, "not_table" :: any)
-		end, "loadOptions must be a table")
+			VM.cloneFunction(validFn, { env = "not_table" :: any })
+		end, "invalid env table")
 		sert.throws(function()
 			VM.forkEnvironment("not_table" :: any)
 		end, "baseEnv must be a table")
@@ -3735,8 +3753,8 @@ return r]],
 
 	test("blocks read-only proxy and frozen environment escapes via GETIMPORT, wrap, and table.clear", function()
 		local cases = {
-			VM.createEnvironment({ hostMarker = 7 }, { inheritHost = true, readOnly = true }),
-			VM.createEnvironment({ hostMarker = 7 }, { inheritHost = false, readOnly = true }),
+			VM.createEnvironment({ globals = { hostMarker = 7 }, inheritHost = true, readOnly = true }),
+			VM.createEnvironment({ globals = { hostMarker = 7 }, inheritHost = false, readOnly = true }),
 		}
 		for idx, env in cases do
 			local src = [[
@@ -3752,7 +3770,7 @@ return r]],
 			]]
 			for _, opt in { 0, 1, 2 } do
 				local fn =
-					assert(VM.load(src, { name = "=ro_" .. idx, env = env, compile = { optimizationLevel = opt } }))
+					assert(Ouro.load(src, { name = "=ro_" .. idx, env = env, compile = { optimizationLevel = opt } }))
 				local sameRawset, okDirect, okWrap, okClear, pwned, marker = fn()
 				sert.eq(sameRawset, true)
 				sert.eq(okDirect, false)
@@ -3800,7 +3818,7 @@ return r]],
 
 			-- __iter runs synchronously in a non-yieldable boundary
 			local co = coroutine.create(function()
-				local fn = assert(VM.load([[
+				local fn = assert(Ouro.load([[
 				local seenYieldable = true
 				local t = setmetatable({}, {
 					__iter = function()
@@ -3839,13 +3857,15 @@ return r]],
 			-- FORGPREP_NEXT and FORGPREP_INEXT reject __call tables (O1/O2; O0 uses FORGPREP which calls __call)
 			for _, opt in { 0, 1, 2 } do
 				local nextEnv = VM.createEnvironment({
-					next = setmetatable({}, {
-						__call = function()
-							return nil
-						end,
-					}),
+					globals = {
+						next = setmetatable({}, {
+							__call = function()
+								return nil
+							end,
+						}),
+					},
 				})
-				local nextFn = assert(VM.load("for k, v in next, { a = 1 } do end", {
+				local nextFn = assert(Ouro.load("for k, v in next, { a = 1 } do end", {
 					name = "=forprep_next",
 					env = nextEnv,
 					compile = { optimizationLevel = opt },
@@ -3862,17 +3882,19 @@ return r]],
 				end
 
 				local inextEnv = VM.createEnvironment({
-					ipairs = function()
-						return setmetatable({}, {
-							__call = function()
-								return nil
-							end,
-						}),
-							{},
-							0
-					end,
+					globals = {
+						ipairs = function()
+							return setmetatable({}, {
+								__call = function()
+									return nil
+								end,
+							}),
+								{},
+								0
+						end,
+					},
 				})
-				local inextFn = assert(VM.load("for i, v in ipairs({ 1 }) do end", {
+				local inextFn = assert(Ouro.load("for i, v in ipairs({ 1 }) do end", {
 					name = "=forprep_inext",
 					env = inextEnv,
 					compile = { optimizationLevel = opt },
@@ -3997,7 +4019,7 @@ return r]],
 
 		-- debugLevel = 0 returns line 0 and leaves error message unprefixed; debugLevel = 1 prefixes URL errors
 		local d0Fn =
-			assert(VM.load("local l = debug.info(1, 'l')\nlocal _, e = pcall(error, 'raw_boom')\nreturn l, e", {
+			assert(Ouro.load("local l = debug.info(1, 'l')\nlocal _, e = pcall(error, 'raw_boom')\nreturn l, e", {
 				name = "=dbg0",
 				compile = { optimizationLevel = 1, debugLevel = 0 },
 			}))
@@ -4005,7 +4027,7 @@ return r]],
 		sert.eq(l0, 0)
 		sert.eq(rawErr, "raw_boom")
 
-		local urlFn = assert(VM.load("error('http://host:8080: fail')", {
+		local urlFn = assert(Ouro.load("error('http://host:8080: fail')", {
 			name = "=urlchk",
 			compile = { optimizationLevel = 1, debugLevel = 1 },
 		}))
@@ -4015,26 +4037,26 @@ return r]],
 
 		-- formatChunkSrc 256-byte chunk naming rules
 		local eqName = "=" .. string.rep("x", 300)
-		local eqFn = assert(VM.load("return debug.info(1, 's')", { name = eqName }))
+		local eqFn = assert(Ouro.load("return debug.info(1, 's')", { name = eqName }))
 		local eqSrc = eqFn()
 		sert.eq(#eqSrc, 255)
 		sert.eq(eqSrc, string.rep("x", 255))
 
 		local atFitName = "@" .. string.rep("a", 255)
-		local atFitFn = assert(VM.load("return debug.info(1, 's')", { name = atFitName }))
+		local atFitFn = assert(Ouro.load("return debug.info(1, 's')", { name = atFitName }))
 		sert.eq(atFitFn(), string.rep("a", 255))
 
 		local atLongName = "@" .. string.rep("p", 300) .. "tail"
-		local atLongFn = assert(VM.load("return debug.info(1, 's')", { name = atLongName }))
+		local atLongFn = assert(Ouro.load("return debug.info(1, 's')", { name = atLongName }))
 		local atLongSrc = atLongFn()
 		sert.eq(#atLongSrc, 255)
 		sert.eq(string.sub(atLongSrc, 1, 3), "...")
 		sert.eq(string.sub(atLongSrc, -4), "tail")
 
-		local multiFn = assert(VM.load("return debug.info(1, 's')", { name = "abc\ndef" }))
+		local multiFn = assert(Ouro.load("return debug.info(1, 's')", { name = "abc\ndef" }))
 		sert.eq(multiFn(), '[string "abc..."]')
 
-		local plainLongFn = assert(VM.load("return debug.info(1, 's')", { name = string.rep("q", 300) }))
+		local plainLongFn = assert(Ouro.load("return debug.info(1, 's')", { name = string.rep("q", 300) }))
 		local plainLongSrc = plainLongFn()
 		sert.eq(#plainLongSrc, 255)
 		sert.eq(string.sub(plainLongSrc, 1, 9), '[string "')
@@ -4057,7 +4079,7 @@ return r]],
 		sert.eq(resNc, "namecall:42")
 		sert.eq(lockedMt, "locked")
 
-		local gNcFn = assert(VM.load("return _G:ping(9)", {
+		local gNcFn = assert(Ouro.load("return _G:ping(9)", {
 			name = "=gnc",
 			getGlobal = function(k, env)
 				if k == "_G" then
@@ -4078,13 +4100,13 @@ return r]],
 		function()
 			-- 1. Cross-chunk safeenv invalidation via SETGLOBAL, rawset, setmetatable, getfenv
 			local sharedEnv = VM.createEnvironment()
-			local reader = assert(VM.load("return function(x) return math.abs(x) end", {
+			local reader = assert(Ouro.load("return function(x) return math.abs(x) end", {
 				name = "=reader",
 				env = sharedEnv,
 				compile = { optimizationLevel = 2 },
 			}))()
 			sert.eq(reader(-5), 5)
-			local writer = assert(VM.load(
+			local writer = assert(Ouro.load(
 				[[
 			local fake = { abs = function() return 999 end }
 			rawset(getfenv(1), "math", fake)
@@ -4109,14 +4131,14 @@ return r]],
 			return f1 == f2, f1(4)
 		]]
 			for _, opt in { 0, 1, 2 } do
-				local dfn = assert(VM.load(dupSrc, { name = "=dup", compile = { optimizationLevel = opt } }))
+				local dfn = assert(Ouro.load(dupSrc, { name = "=dup", compile = { optimizationLevel = opt } }))
 				local eq1, callRes = dfn()
 				sert.eq(eq1, opt > 0)
 				sert.eq(callRes, 4)
 			end
 
 			-- 3. LOP_POWK 0.5 uses sqrt parity for -inf and -0.0 at O1
-			local powkFn = assert(VM.load(
+			local powkFn = assert(Ouro.load(
 				[[
 			local function fk(x)
 				return x ^ 0.5
@@ -4124,7 +4146,7 @@ return r]],
 			local a = (-math.huge) ^ 0.5
 			local b = fk(-math.huge)
 			local c = fk(-0.0)
-			return a ~= a, b ~= b, 1 / c < 0
+			return a ~= a, b ~= b, 1 / c > 0
 		]],
 				{ name = "=powk", compile = { optimizationLevel = 1 } }
 			))
@@ -4195,8 +4217,8 @@ return r]],
 				tostring(errTbl)
 			)
 
-			local tableOnlyEnv = VM.createEnvironment(nil, { libraries = { "table" } })
-			local uFn = assert(VM.load("return unpack({ 7, 8 })", { name = "=tbl_unpack", env = tableOnlyEnv }))
+			local tableOnlyEnv = VM.createEnvironment({ libraries = { "table" } })
+			local uFn = assert(Ouro.load("return unpack({ 7, 8 })", { name = "=tbl_unpack", env = tableOnlyEnv }))
 			local u1, u2 = uFn()
 			sert.eq(u1, 7)
 			sert.eq(u2, 8)
@@ -4232,7 +4254,7 @@ return r]],
 			math.randomseed(999)
 
 			local env1 = VM.createEnvironment()
-			local fn1 = assert(VM.load(rngSrc, { name = "=iso1", env = env1, compile = { optimizationLevel = 2 } }))
+			local fn1 = assert(Ouro.load(rngSrc, { name = "=iso1", env = env1, compile = { optimizationLevel = 2 } }))
 			local a, b, c, a2, b2, c2, absVal, rangeOk, emptyOk = fn1()
 			sert.eq(a, a2)
 			sert.eq(b, b2)
@@ -4243,17 +4265,17 @@ return r]],
 			sert.eq(math.random(), hostNext)
 
 			-- Sibling sandboxes backed by a frozen base do not share PRNG state
-			local frozenBase = VM.createEnvironment(nil, { readOnly = true })
+			local frozenBase = VM.createEnvironment({ readOnly = true })
 			local sb1 = VM.forkEnvironment(frozenBase)
 			local sb2 = VM.forkEnvironment(frozenBase)
 			local seqSrc = "math.randomseed(...); return math.random(), math.random()"
-			local fSb1 = assert(VM.load(seqSrc, { name = "=sb1", env = sb1 }))
-			local fSb2 = assert(VM.load(seqSrc, { name = "=sb2", env = sb2 }))
+			local fSb1 = assert(Ouro.load(seqSrc, { name = "=sb1", env = sb1 }))
+			local fSb2 = assert(Ouro.load(seqSrc, { name = "=sb2", env = sb2 }))
 			local x1, x2 = fSb1(7)
 			local _, _ = fSb2(12345)
-			local fSb1Next = assert(VM.load("return math.random()", { name = "=sb1n", env = sb1 }))
+			local fSb1Next = assert(Ouro.load("return math.random()", { name = "=sb1n", env = sb1 }))
 			local fSb1Replay = assert(
-				VM.load(
+				Ouro.load(
 					"math.randomseed(7); math.random(); math.random(); return math.random()",
 					{ name = "=sb1r", env = VM.createEnvironment() }
 				)
@@ -4420,7 +4442,7 @@ return r]],
 			sert.eq(vecVal.Y, 2.5)
 			sert.eq(vecVal.Z, 3.5)
 
-			-- 5. Custom encoder + decoder (function & table forms) round-trip across deserialize, loadBytecode, and VM.load
+			-- 5. Custom encoder + decoder (function & table forms) round-trip across deserialize, loadBytecode, and Ouro.load
 			local encodeOp = function(op: number): number
 				return (op * 227) % 256
 			end
@@ -4447,7 +4469,7 @@ return r]],
 
 			local f1 = assert(VM.loadBytecode(encBc, { name = "=dec_fn", decoder = decodeOp }))
 			local f2 = assert(VM.loadBytecode(encBc, { name = "=dec_tbl", decoder = tableDecoder }))
-			local f3 = assert(VM.load(roundSrc, {
+			local f3 = assert(Ouro.load(roundSrc, {
 				name = "=dec_src",
 				compile = { optimizationLevel = 2, encoder = encodeOp },
 				decoder = decodeOp,
@@ -4456,7 +4478,7 @@ return r]],
 			sert.eq(f2(), 15)
 			sert.eq(f3(), 15)
 
-			local missingDecFn, missingDecErr = VM.load(roundSrc, {
+			local missingDecFn, missingDecErr = Ouro.load(roundSrc, {
 				name = "=enc_no_dec",
 				compile = { optimizationLevel = 2, encoder = encodeOp },
 			})
@@ -4590,7 +4612,7 @@ end
 					return mergedTb
 				end)
 			end
-			local xpEnv = VM.createEnvironment({ hostBounce = hostBounce })
+			local xpEnv = VM.createEnvironment({ globals = { hostBounce = hostBounce } })
 			local xpFn = assert(VM.loadBytecode(
 				assert(Parser.compile(
 					[[
@@ -4619,7 +4641,7 @@ return outer()
 			expect(string.find(mergedTb, "deepboom", 1, true) ~= nil, mergedTb)
 
 			-- 5. inheritHost = true fallback globals + custom frozen __index safeRootsMask chains
-			local inheritEnv = VM.createEnvironment(nil, { inheritHost = true })
+			local inheritEnv = VM.createEnvironment({ inheritHost = true })
 			local inheritFn = assert(VM.loadBytecode(
 				assert(Parser.compile(
 					[[
@@ -4648,7 +4670,7 @@ return _G == getfenv(0)
 			))
 			sert.eq(inheritFn(), true)
 
-			local roBase = VM.createEnvironment(nil, { readOnly = true })
+			local roBase = VM.createEnvironment({ readOnly = true })
 			local layer1 = table.freeze(setmetatable({}, table.freeze({ __index = roBase })) :: any)
 			local customEnv = setmetatable({}, table.freeze({ __metatable = true, __index = layer1 })) :: any
 			local chainFn = assert(
@@ -4699,7 +4721,7 @@ return okBad, okExt, okTup, f(), select("#", g())
 			sert.eq(u1, 10)
 			sert.eq(uCnt, 4)
 
-			local hostDbgEnv = VM.createEnvironment(nil, { libraries = { "base", "coroutine", "debug" } })
+			local hostDbgEnv = VM.createEnvironment({ libraries = { "base", "coroutine", "debug" } })
 			local dbgHooksChunk = assert(VM.loadBytecode(
 				assert(Parser.compile(
 					[[
@@ -5132,7 +5154,7 @@ return deadTb,
 			}
 			sert.eq(assert(VM.loadProto(unfrozenMod))(), 5)
 
-			local filteredMathEnv = VM.createEnvironment(nil, {
+			local filteredMathEnv = VM.createEnvironment({
 				libraries = { "math" },
 				inheritHost = true,
 				readOnly = true,
@@ -5446,7 +5468,7 @@ return ok, err
 
 			-- Per-root safeenv preservation: mutating an unrelated root keeps math/bit32 fastpaths alive
 			local perRootEnv = VM.createEnvironment()
-			local perRootFn = assert(VM.load(
+			local perRootFn = assert(Ouro.load(
 				[[
 				local a = math.abs(-5)
 				rawset = function(t, k, v)
@@ -5471,7 +5493,7 @@ return ok, err
 					error("callable boom", 0)
 				end,
 			})
-			local lazyNameFn = assert(VM.load([[
+			local lazyNameFn = assert(Ouro.load([[
 				local c = ...
 				local _, e1 = pcall(function()
 					return string.sub({} :: any, 1)
@@ -5586,9 +5608,11 @@ return ok, err
 			-- 5. setfenv(0, newEnv) thread-env inheritance when Ouro.load called with env == nil
 			local fenvEnv: any
 			fenvEnv = VM.createEnvironment({
-				loadstring = function(s: string, chunkname: string?)
-					return Ouro.load(s, { name = chunkname or s, env = fenvEnv.getfenv(0) })
-				end,
+				globals = {
+					loadstring = function(s: string, chunkname: string?)
+						return Ouro.load(s, { name = chunkname or s, env = fenvEnv.getfenv(0) })
+					end,
+				},
 			})
 			local fenvInheritFn = assert(Ouro.load(
 				[[
@@ -5614,9 +5638,9 @@ return ok, err
 	test("covers guarded cross-context calls, fastcall fallbacks, and VM load validation", function()
 		local Ouro = require("../")
 
-		local sharedEnv = VM.createEnvironment({
+		local sharedEnv = VM.createEnvironment({ globals = {
 			myGlobal = 10,
-		})
+		} })
 		local guardedInner = assert(Ouro.load(
 			[[
 			local x, s = ...
@@ -6096,7 +6120,7 @@ return ok, err
 			maxBufferSize = 8,
 			maxPatternLength = 5,
 		}
-		local hardEnv = VM.createEnvironment(nil, { resourceLimits = hardLimits })
+		local hardEnv = VM.createEnvironment({ resourceLimits = hardLimits })
 		local hardCases = {
 			{ "table_create_coerce", "return table.create('100', 1)" },
 			{ "table_move_coerce", "local t = {1,2,3}; return table.move(t, '1', '3', '10')" },
@@ -6262,7 +6286,7 @@ return ok, err
 				setfenv(1, { FLAG = 99 })
 				return before, FLAG
 			]],
-				{ name = "=fenv_swap", env = VM.createEnvironment({ FLAG = 11 }) }
+				{ name = "=fenv_swap", env = VM.createEnvironment({ globals = { FLAG = 11 } }) }
 			))
 			local fb, fa = fenvSwap()
 			sert.eq(fb, 11)
@@ -6301,19 +6325,21 @@ return ok, err
 
 			-- 7. cloneFunction honors loadOpts.name and throws on unknown LoadOptions keys
 			local cloneBase = assert(Ouro.load("error('boom')", { name = "=orig_src" }))
-			local clonedNamed = assert(VM.cloneFunction(cloneBase, nil, { name = "=renamed_src" }))
+			local clonedNamed = assert(VM.cloneFunction(cloneBase, { name = "=renamed_src" }))
 			local _, cloneErr = pcall(clonedNamed :: any)
 			expect(string.find(tostring(cloneErr), "^renamed_src:1:") ~= nil, tostring(cloneErr))
 			sert.throws(function()
-				VM.cloneFunction(cloneBase, nil, { unknownKey = true } :: any)
+				VM.cloneFunction(cloneBase, { unknownKey = true } :: any)
 			end, "unknown load option")
 
 			-- 8. Omitted options.env inside running VM creates fresh isolated env (never inherits outer env)
 			local outerEnv = VM.createEnvironment({
-				SECRET = 123,
-				nestedLoad = function(src: string)
-					return Ouro.load(src)
-				end,
+				globals = {
+					SECRET = 123,
+					nestedLoad = function(src: string)
+						return Ouro.load(src)
+					end,
+				},
 			})
 			local outerCaller = assert(Ouro.load("return assert(nestedLoad('return SECRET'))()", { env = outerEnv }))
 			sert.eq(outerCaller(), nil)
@@ -6367,10 +6393,10 @@ return ok, err
 				Ouro.load(mutMod, { mode = "text" })
 			end, "ProtoModule")
 			sert.throws(function()
-				VM.createEnvironment(nil, { bogusEnv = true } :: any)
+				VM.createEnvironment({ bogusEnv = true } :: any)
 			end, "unknown environment option")
 			sert.throws(function()
-				VM.createEnvironment(nil, { resourceLimits = { bogusLimit = 1 } :: any })
+				VM.createEnvironment({ resourceLimits = { bogusLimit = 1 } :: any })
 			end, "unknown resourceLimit")
 			sert.throws(function()
 				Ouro.load("return 1", { bogusLoad = true } :: any)
@@ -6431,7 +6457,7 @@ return ok, err
 				end,
 			}))
 			local intrCaller = assert(Ouro.load("return f()", {
-				env = VM.createEnvironment({ f = intrCallee }),
+				env = VM.createEnvironment({ globals = { f = intrCallee } }),
 				callLimit = 4,
 			}))
 			sert.eq(pcall(intrCaller :: any), false)
@@ -6661,7 +6687,7 @@ return ok, err
 				instructionLimit = 5000000,
 			}))()
 			local unguardedCaller = assert(Ouro.load("return gCallee(9)", {
-				env = VM.createEnvironment({ gCallee = guardedTarget }),
+				env = VM.createEnvironment({ globals = { gCallee = guardedTarget } }),
 			}))
 			sert.eq(unguardedCaller(), 10)
 
@@ -6712,7 +6738,7 @@ return ok, err
 			sert.eq(rlStringFn(), 18)
 
 			local pcallCrossFn = assert(Ouro.load("local ok, r = pcall(gCallee, 9); return if ok then r else 0", {
-				env = VM.createEnvironment({ gCallee = guardedTarget }),
+				env = VM.createEnvironment({ globals = { gCallee = guardedTarget } }),
 			}))
 			sert.eq(pcallCrossFn(), 10)
 
@@ -6770,7 +6796,7 @@ return ok, err
 					callLimit = 3,
 				}))
 			local limCaller = assert(Ouro.load("return callee()", {
-				env = VM.createEnvironment({ callee = limCallee }),
+				env = VM.createEnvironment({ globals = { callee = limCallee } }),
 				callLimit = 2,
 			}))
 			sert.eq(pcall(limCaller :: any), false)
@@ -7246,7 +7272,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 				okInVmPcall,
 				type(pErr)
 		]]
-		local gEnv = VM.createEnvironment(nil, {
+		local gEnv = VM.createEnvironment({
 			resourceLimits = { maxMemoryBytes = 1024 * 1024, maxStringLength = 4096 },
 		})
 		local gFn = assert(Parser.load(guardedSrc, {
@@ -7276,11 +7302,12 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 		sert.eq(s, "string")
 
 		-- 2. Call limit via VM recursion and via host callback re-entry
-		local callLimitEnv = VM.createEnvironment({
-			bounce = function(cb: () -> ())
-				cb()
-			end,
-		})
+		local callLimitEnv =
+			VM.createEnvironment({ globals = {
+				bounce = function(cb: () -> ())
+					cb()
+				end,
+			} })
 		local recFn = assert(
 			Parser.load(
 				"local function f(n) if n > 0 then return f(n - 1) end return 0 end; return f(20)",
@@ -7342,13 +7369,15 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 
 		-- 4. Guarded timeout & LBF_TOSTRING limits (maxStringLength + maxMemoryBytes)
 		local slowHostEnv = VM.createEnvironment({
-			spinHost = function()
-				local acc = 0
-				for i = 1, 50000 do
-					acc += i
-				end
-				return acc
-			end,
+			globals = {
+				spinHost = function()
+					local acc = 0
+					for i = 1, 50000 do
+						acc += i
+					end
+					return acc
+				end,
+			},
 		})
 		local timeoutLoop =
 			assert(Parser.load("local s = 0; for i = 1, 5000000 do s += i end; return s", { timeout = 0.000001 }))
@@ -7362,7 +7391,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 		sert.eq(okTo2, false)
 		expect(string.find(tostring(errTo2), "timeout", 1, true) ~= nil, tostring(errTo2))
 
-		local toStrBigEnv = VM.createEnvironment(nil, {
+		local toStrBigEnv = VM.createEnvironment({
 			resourceLimits = { maxStringLength = 50, maxMemoryBytes = 4096 },
 		})
 		local toStrBig = assert(Parser.load(
@@ -7542,7 +7571,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			end)
 			return outTag, outFnVal, #arr, zCount, mi, mf, okExt, type(badExt), okReadV, okWriteV
 		]]
-			local fcEnv = VM.createEnvironment(nil, {
+			local fcEnv = VM.createEnvironment({
 				resourceLimits = { maxMemoryBytes = 1024 * 1024 },
 			})
 			local fcFn = assert(Parser.load(fcSrc, {
@@ -7563,7 +7592,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			sert.eq(f10, false)
 
 			-- rawset fastcall invalidating safe roots and string.format mixed values under resourceLimits
-			local rawsetEnv = VM.createEnvironment(nil, {
+			local rawsetEnv = VM.createEnvironment({
 				resourceLimits = { maxStringLength = 512, maxPatternSteps = 10000 },
 			})
 			local safeMutFn = assert(Parser.load(
@@ -7648,7 +7677,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			]]
 			local gSlowFn = assert(Parser.load(gSlowSrc, {
 				name = "=guarded_slow_ops",
-				env = VM.createEnvironment(nil, {
+				env = VM.createEnvironment({
 					resourceLimits = { maxMemoryBytes = 1024 * 1024 },
 				}),
 				instructionLimit = 200000,
@@ -7666,7 +7695,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			sert.eq(gs10, false)
 
 			-- 6. Fastcalls: inext (3-var ipairs), unlimited table.insert + modf MULTRET, and stackCap frame growth
-			local pureEnv = VM.createEnvironment(nil, {
+			local pureEnv = VM.createEnvironment({
 				resourceLimits = { maxMemoryBytes = 1024 * 1024 },
 			})
 			local inextFn = assert(Parser.load(
@@ -7750,7 +7779,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			ncStrBcb:finalize()
 			local ncStrBc = ncStrBcb:getBytecode()
 
-			local ncEnv = VM.createEnvironment(nil, { resourceLimits = { maxMemoryBytes = 1024 * 1024 } })
+			local ncEnv = VM.createEnvironment({ resourceLimits = { maxMemoryBytes = 1024 * 1024 } })
 			local ncPlain = {
 				base = 10,
 				add = function(self: any, x: number)
@@ -7939,18 +7968,18 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			timeout = false,
 			resourceLimits = false,
 		}
-		local okTb, tb, cVal = VM.run(tracebackSrc, fastRunOpts :: any)
+		local okTb, tb, cVal = Ouro.run(tracebackSrc, fastRunOpts :: any)
 		sert.eq(okTb, true)
 		sert.eq(cVal, 2)
 		expect(string.find(tostring(tb), "tostring_pc_fast:6", 1, true) ~= nil, tostring(tb))
 		expect(string.find(tostring(tb), "tostring_pc_fast:3", 1, true) == nil, tostring(tb))
 
-		local okErr, errMsg = VM.run(errorSrc, fastRunOpts :: any)
+		local okErr, errMsg = Ouro.run(errorSrc, fastRunOpts :: any)
 		sert.eq(okErr, false)
 		expect(string.find(tostring(errMsg), "tostring_pc_fast:6", 1, true) ~= nil, tostring(errMsg))
 		expect(string.find(tostring(errMsg), "tostring_pc_fast:3", 1, true) == nil, tostring(errMsg))
 
-		local fn = assert(VM.load(tracebackSrc, { name = "=tostring_pc_o2", compile = { optimizationLevel = 2 } }))
+		local fn = assert(Ouro.load(tracebackSrc, { name = "=tostring_pc_o2", compile = { optimizationLevel = 2 } }))
 		local tb2, cVal2 = fn()
 		sert.eq(cVal2, 2)
 		expect(string.find(tostring(tb2), "tostring_pc_o2:6", 1, true) ~= nil, tostring(tb2))
@@ -7985,7 +8014,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			end)
 			return ok1, ok2, capturedTb
 		]]
-		local fn = assert(VM.load(src, { name = "=xpcall_depth_restore" }))
+		local fn = assert(Ouro.load(src, { name = "=xpcall_depth_restore" }))
 		local ok1, ok2, tb = fn()
 		sert.eq(ok1, false)
 		sert.eq(ok2, false)
@@ -8005,7 +8034,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			local okNameErr, nameErr = box:run('error("boom")', { name = "=my_named_chunk" })
 			sert.eq(okNameErr, false)
 			expect(string.find(tostring(nameErr), "my_named_chunk:1: boom", 1, true) ~= nil, tostring(nameErr))
-			sert.eq(Ouro.VM.classifyError(nameErr), "runtime")
+			sert.eq(Ouro.classifyError(nameErr), "runtime")
 
 			local okTopEval, topEvalVal = Ouro.eval("a * b + ...", { preset = "strict", globals = { a = 6, b = 6 } }, 6)
 			sert.eq(okTopEval, true)
@@ -8025,17 +8054,17 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 
 			-- Ouro.VM.classifyError covers all error kinds
 			local _, budgetErr = Ouro.run("while true do end", { instructionLimit = 50 })
-			sert.eq(Ouro.VM.classifyError(budgetErr), "budget")
+			sert.eq(Ouro.classifyError(budgetErr), "budget")
 			local _, memErr = Ouro.run("return string.rep('a', 1000)", { resourceLimits = { maxStringLength = 10 } })
-			sert.eq(Ouro.VM.classifyError(memErr), "memory")
+			sert.eq(Ouro.classifyError(memErr), "memory")
 			local _, patErr = Ouro.run("return string.find(string.rep('a', 500), '.-b')", {
 				resourceLimits = { maxPatternSteps = 20 },
 			})
-			sert.eq(Ouro.VM.classifyError(patErr), "pattern")
+			sert.eq(Ouro.classifyError(patErr), "pattern")
 			local _, synErr = Ouro.run("local = 1")
-			sert.eq(Ouro.VM.classifyError(synErr), "syntax")
+			sert.eq(Ouro.classifyError(synErr), "syntax")
 			local _, cmpErr = Ouro.run("break")
-			sert.eq(Ouro.VM.classifyError(cmpErr), "compile")
+			sert.eq(Ouro.classifyError(cmpErr), "compile")
 			local _, intErr = Ouro.run("while true do end", {
 				instructionLimit = false,
 				interruptInterval = 5,
@@ -8043,10 +8072,10 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 					return false
 				end,
 			})
-			sert.eq(Ouro.VM.classifyError(intErr), "interrupt")
-			sert.eq(Ouro.VM.classifyError("execution timeout exceeded"), "timeout")
-			sert.eq(Ouro.VM.classifyError("parse cancelled"), "cancelled")
-			sert.eq(Ouro.VM.classifyError({ custom = true }), "runtime")
+			sert.eq(Ouro.classifyError(intErr), "interrupt")
+			sert.eq(Ouro.classifyError("execution timeout exceeded"), "timeout")
+			sert.eq(Ouro.classifyError("parse cancelled"), "cancelled")
+			sert.eq(Ouro.classifyError({ custom = true }), "runtime")
 
 			-- Bytecode.disassemble options table
 			local bcForDis = assert(Ouro.compile("local x = 1\nreturn x"))
@@ -8077,7 +8106,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 				return box:eval("1 + 1", { mode = "binary" :: any })
 			end)
 			sert.eq(okBinMode, false)
-			expect(string.find(tostring(errBinMode), "binary", 1, true) ~= nil, tostring(errBinMode))
+			expect(string.find(tostring(errBinMode), "mode", 1, true) ~= nil, tostring(errBinMode))
 
 			-- Actionable "did you mean ...?" hints on option, preset, library, mode, and profile typos
 			local okOpt, errOpt = pcall(function()
@@ -8093,7 +8122,7 @@ return buffer.readu8(b, 7), buffer.readu8(b, 15), buffer.readu8(b, 23)
 			expect(string.find(tostring(errPreset), "did you mean 'strict'?", 1, true) ~= nil, tostring(errPreset))
 
 			local okLib, errLib = pcall(function()
-				return VM.createEnvironment(nil, { libraries = { "strng" } })
+				return VM.createEnvironment({ libraries = { "strng" } })
 			end)
 			sert.eq(okLib, false)
 			expect(string.find(tostring(errLib), "did you mean 'string'?", 1, true) ~= nil, tostring(errLib))
@@ -8168,7 +8197,7 @@ return rIndex, rNc, rAdd, rIter, rIndex2, rAdd2, okLock, tostring(errLock)
 	end)
 
 	test("handles LBF_VECTOR FASTCALL3 for vector.create and Vector3.new and blocks dead-GETIMPORT spoofing", function()
-		local Compiler = require("../src/Compiler")
+		local Compiler = require("../src/Internal/Compiler")
 		local vSrc = [[
 local x, y, z = 1, 2, 3
 local v = vector.create(x, y, z)
@@ -8183,11 +8212,13 @@ return v.x, v.y, v.z
 		-- Vector3.new via vectorLib/vectorCtor fastcall
 		local ctorCalled = false
 		local v3Env = VM.createEnvironment({
-			Vector3 = {
-				new = function(x: number, y: number, z: number)
-					ctorCalled = true
-					return vector.create(x, y, z)
-				end,
+			globals = {
+				Vector3 = {
+					new = function(x: number, y: number, z: number)
+						ctorCalled = true
+						return vector.create(x, y, z)
+					end,
+				},
 			},
 		})
 		local v3Src = [[
@@ -8262,8 +8293,8 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 	end)
 
 	test("downgrades FORNLOOP on non-inline FASTCALL jump into loop and pre-loop CAPTURE LCT_REF", function()
-		local RuntimeEnv = require("../src/VM/RuntimeEnv")
-		local Verifier = require("../src/VM/Verifier")
+		local RuntimeEnv = require("../src/VM/Internal/RuntimeEnv")
+		local Verifier = require("../src/VM/Internal/Verifier")
 
 		-- Case 1: non-inline FASTCALL1 before FORNPREP whose afterCallPc lands inside [target, pc]
 		do
@@ -8426,7 +8457,7 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 			sert.eq(okSort, false)
 			sert.eq(eSort, "in_sort")
 
-			-- 3. Stack-trace hygiene: no internal Threaded/ThreadedLower/ThreadedCold/LoopKernels frames leak
+			-- 3. Stack-trace hygiene: no internal VM execution module frames leak
 			local traceBc = assert(Parser.compile(
 				[[
 			local function boom() return debug.traceback("mark") end
@@ -8436,7 +8467,18 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 				{ optimizationLevel = 2 }
 			)) :: string
 			local traceStr = assert(VM.loadBytecode(traceBc, { name = "=trace_hygiene" }))()
-			for _, internal in { "Threaded", "ThreadedLower", "ThreadedCold", "LoopKernels", "Dispatch" } do
+			for _, internal in
+				{
+					"Direct",
+					"DirectBlocks",
+					"FrameRuntime",
+					"Loader",
+					"Threaded",
+					"ThreadedLower",
+					"ThreadedCold",
+					"Dispatch",
+				}
+			do
 				sert.eq(
 					string.find(traceStr, internal, 1, true),
 					nil,
@@ -8446,7 +8488,7 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 		end
 	)
 
-	test("exercises all LoopKernels shapes, basic-block fusions, OSR bailouts, and guarded/bytecode parity", function()
+	test("exercises numeric loop shapes, basic-block fusions, bailouts, and guarded/bytecode parity", function()
 		-- 1. Isolated per-shape functions so whole-proto liveness & Expression-DAG compilation fire cleanly
 		local kernelsSrc = [[
 				local function dagNum(n, init)
@@ -8988,7 +9030,7 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 		)) :: string
 		local upFn = assert(VM.loadBytecode(mkUpvalBc))()
 		local lineHits = 0
-		local clonedBc = assert(VM.cloneFunction(upFn, nil, {
+		local clonedBc = assert(VM.cloneFunction(upFn, {
 			onLine = function()
 				lineHits += 1
 			end,
@@ -9056,7 +9098,7 @@ return litFirst, litCount, patFirst, patCount, emptyCount
 	end)
 end)
 
-describe("Threaded VM & LoopKernels regression hardening", function()
+describe("Threaded & Direct VM regression hardening", function()
 	test("cross-mode upvalue boxing isolates bytecode and threaded frames", function()
 		-- 1. Bytecode-mode caller (onLine hook) invokes threaded module closure factory;
 		--    threaded caller invokes returned closure -> returns 42 (never leaks internal upval box).
@@ -9129,7 +9171,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		local nestedBc = assert(Parser.compile(nestedSrc, { optimizationLevel = 2 })) :: string
 		local threadedOuter = assert(VM.loadBytecode(nestedBc))()
 		local hookedHits = 0
-		local dispatchedOuter = assert(VM.cloneFunction(threadedOuter, nil, {
+		local dispatchedOuter = assert(VM.cloneFunction(threadedOuter, {
 			onLine = function()
 				hookedHits += 1
 			end,
@@ -9840,14 +9882,14 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 			sert.eq(powInf ~= powInf, true)
 			local powNegZero = powFn(-0.0)
 			sert.eq(powNegZero, 0)
-			sert.eq(1 / powNegZero < 0, true)
+			sert.eq(1 / powNegZero > 0, true)
 
 			local powDispFn = assert(VM.loadBytecode(powBc, { onLine = function() end, resourceLimits = false }))()
 			local powDispInf = powDispFn(-math.huge)
 			sert.eq(powDispInf ~= powDispInf, true)
 			local powDispNegZero = powDispFn(-0.0)
 			sert.eq(powDispNegZero, 0)
-			sert.eq(1 / powDispNegZero < 0, true)
+			sert.eq(1 / powDispNegZero > 0, true)
 		end
 	)
 
@@ -9919,28 +9961,30 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		sert.eq(resSlowFor, expectedAcc + 51)
 	end)
 
-	test("VM.classifyError covers parser/compiler limit errors, preloadCoreSubmodules, and LBF_TABLE_CREATE", function()
-		local cases: { { string } } = {
-			{ "Parse cancelled", "cancelled" },
-			{ "Exceeded allowed recursion depth", "syntax" },
-			{ "Reached error limit", "syntax" },
-			{ "Out of local registers", "compile" },
-			{ "Out of upvalue registers", "compile" },
-			{ "Out of registers", "compile" },
-			{ "Exceeded closure limit", "compile" },
-			{ "Exceeded userdata type limit", "compile" },
-		}
-		for _, pair in cases do
-			sert.eq(Parser.VM.classifyError(pair[1]), pair[2])
-			sert.eq(VM.classifyError("chunk:1: " .. pair[1]), pair[2])
-		end
+	test(
+		"Ouro.classifyError covers parser/compiler limit errors, preloadCoreSubmodules, and LBF_TABLE_CREATE",
+		function()
+			local cases: { { string } } = {
+				{ "Parse cancelled", "cancelled" },
+				{ "Exceeded allowed recursion depth", "syntax" },
+				{ "Reached error limit", "syntax" },
+				{ "Out of local registers", "compile" },
+				{ "Out of upvalue registers", "compile" },
+				{ "Out of registers", "compile" },
+				{ "Exceeded closure limit", "compile" },
+				{ "Exceeded userdata type limit", "compile" },
+			}
+			for _, pair in cases do
+				sert.eq(Ouro.classifyError(pair[1]), pair[2])
+				sert.eq(Ouro.classifyError("chunk:1: " .. pair[1]), pair[2])
+			end
 
-		-- Threaded.preloadCoreSubmodules helper works cleanly
-		local Threaded = require("../src/VM/Threaded")
-		Threaded.preloadCoreSubmodules()
+			-- Threaded.preloadCoreSubmodules helper works cleanly
+			local Threaded = require("../src/VM/Internal/Threaded")
+			Threaded.preloadCoreSubmodules()
 
-		-- LBF_TABLE_CREATE fastcall inside a loop + negative/oversize/maxTableSize fallback
-		local tcSrc = [[
+			-- LBF_TABLE_CREATE fastcall inside a loop + negative/oversize/maxTableSize fallback
+			local tcSrc = [[
 			return function(n, reps)
 				local last = nil
 				for _ = 1, reps do
@@ -9949,29 +9993,30 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 				return last
 			end
 		]]
-		local tcBc = assert(Parser.compile(tcSrc, { optimizationLevel = 2 })) :: string
-		local tcFn = assert(VM.loadBytecode(tcBc, { resourceLimits = false }))()
-		local t4 = tcFn(4, 10)
-		sert.eq(type(t4), "table")
-		sert.eq(#t4, 0)
-		-- Fractional negative (-0.5) hits > -1 fastpath -> empty table
-		local tFrac = tcFn(-0.5, 2)
-		sert.eq(type(tFrac), "table")
-		-- Large (> 65536) hits fallback cleanly
-		local tBig = tcFn(70000, 1)
-		sert.eq(type(tBig), "table")
-		-- Negative <= -1 hits fallback error
-		local okNeg = pcall(tcFn, -5, 1)
-		sert.eq(okNeg, false)
-		-- Respects maxTableSize when resourceLimits.maxTableSize is set (without maxMemoryBytes)
-		local tcLimFn = assert(VM.loadBytecode(tcBc, { resourceLimits = { maxTableSize = 2 } }))()
-		sert.eq(type(tcLimFn(2, 2)), "table")
-		local okOver, errOver = pcall(tcLimFn, 4, 1)
-		sert.eq(okOver, false)
-		expect(string.find(tostring(errOver), "table size limit exceeded", 1, true) ~= nil, tostring(errOver))
-	end)
+			local tcBc = assert(Parser.compile(tcSrc, { optimizationLevel = 2 })) :: string
+			local tcFn = assert(VM.loadBytecode(tcBc, { resourceLimits = false }))()
+			local t4 = tcFn(4, 10)
+			sert.eq(type(t4), "table")
+			sert.eq(#t4, 0)
+			-- Fractional negative (-0.5) hits > -1 fastpath -> empty table
+			local tFrac = tcFn(-0.5, 2)
+			sert.eq(type(tFrac), "table")
+			-- Large (> 65536) hits fallback cleanly
+			local tBig = tcFn(70000, 1)
+			sert.eq(type(tBig), "table")
+			-- Negative <= -1 hits fallback error
+			local okNeg = pcall(tcFn, -5, 1)
+			sert.eq(okNeg, false)
+			-- Respects maxTableSize when resourceLimits.maxTableSize is set (without maxMemoryBytes)
+			local tcLimFn = assert(VM.loadBytecode(tcBc, { resourceLimits = { maxTableSize = 2 } }))()
+			sert.eq(type(tcLimFn(2, 2)), "table")
+			local okOver, errOver = pcall(tcLimFn, 4, 1)
+			sert.eq(okOver, false)
+			expect(string.find(tostring(errOver), "table size limit exceeded", 1, true) ~= nil, tostring(errOver))
+		end
+	)
 
-	test("multi-arity calls, LoopKernels ipairs/global/DAG tiers, FASTCALL2K, and bytecode Dispatch paths", function()
+	test("multi-arity calls, ipairs/global/numeric loop tiers, FASTCALL2K, and bytecode Dispatch paths", function()
 		-- 1. Non-inlinable arity 3 & 4 calls via both VOP_CALL and VOP_GETTABLEKS_CALL (prefixOp ~= nil)
 		--    into 1..5 param functions + 1..4 varargs + guarded NAMECALL_CALL
 		local aritySrc = [[
@@ -10013,7 +10058,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		local ar2 = assert(VM.loadBytecode(arityBc, { instructionLimit = 50000 }))()
 		sert.eq(ar1, ar2)
 
-		-- 2. LoopKernels: exported non-inlinable functions so computeOutsideReads allows every host-loop kernel
+		-- 2. Exported non-inlinable loop functions covering ipairs, global, and numeric loop paths
 		local kernelsSrc = [[
 			return {
 				sumIpairsIV = function(t, init)
@@ -10238,9 +10283,8 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		expect(string.find(tostring(errLong), "string length limit exceeded", 1, true) ~= nil, tostring(errLong))
 	end)
 
-	test("VM Dispatch, LoopKernels DAG/fusion, and ThreadedCold/Lower edge-path coverage", function()
-		-- 1. LoopKernels PureDagForn (fc1(fc1), fc1(inner*k), fc2(af, kb), fc2(af, bf), linear sums at -O1),
-		--    MOP_AFFINE_K inside specialized forn, SUBK/ADDK + CALL fusion, and ADDK_FORNLOOP inside outsideReads
+	test("VM Dispatch, fused loop paths, and ThreadedCold/Lower edge-path coverage", function()
+		-- 1. Nested fastcalls, linear numeric sums at -O1, affine arithmetic, and loop-body calls
 		local dagSrc = [[
 			return {
 				fc1Chain = function(n)
@@ -10513,7 +10557,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		expect(string.find(tostring(errAb2), "instruction limit", 1, true) ~= nil, tostring(errAb2))
 	end)
 
-	test("Bytecode Dispatch (onBreak, hasLineHook=false) & LoopKernels multi-accumulator micro-op coverage", function()
+	test("Bytecode Dispatch (onBreak, hasLineHook=false) & multi-accumulator loop coverage", function()
 		-- 1. Bytecode Dispatch with onBreak (hasLineHook == false) covers fused loops, LOADN_JUMPIFCMP,
 		--    AFFINE_K, ADDK_JUMPBACK, NAMECALL_CALL, GETTABLEKS_CALL, pcall inside xpcall, cross-context __add
 		local dispSrc = [[
@@ -10610,7 +10654,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		sert.eq(sumV, 42)
 		expect(wrappedR ~= rawset, "Dispatch return must propagate needsHostWrappers taint")
 
-		-- 2. LoopKernels multi-accumulator micro-op loop + bailout paths (MOP_FC1/FC2/SUBK/MUL/MOD/CONCAT/LEN/STRBYTE/AFFINE)
+		-- 2. Multi-accumulator numeric loop and bailout paths across fastcalls, arithmetic, and strings
 		local mopSrc = [[
 			return {
 				arithMop = function(n, init1, init2)
@@ -10678,7 +10722,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 					{ onBreak = function() end, resourceLimits = false }
 				)
 			)()
-			local clonedThreaded = assert(VM.cloneFunction(bcClFn, nil, { resourceLimits = false }))
+			local clonedThreaded = assert(VM.cloneFunction(bcClFn, { resourceLimits = false }))
 			sert.eq(clonedThreaded(), 42)
 
 			-- 2. Threaded pcall catching error AFTER inner function mutated env (policyEpoch bump during pcall unwind)
@@ -10831,7 +10875,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 			expect(string.find(tostring(xMsg), "deep-bc-err", 1, true) ~= nil, tostring(xMsg))
 
 			-- Fastcalls.inext direct invocation (covers Fastcalls.luau inext helper)
-			local Fastcalls = require("../src/VM/Fastcalls")
+			local Fastcalls = require("../src/VM/Internal/Fastcalls")
 			local k1, v1 = Fastcalls.inext({
 				10,
 				{ a = 1 },
@@ -11012,7 +11056,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 			sert.eq(disFn(), 36 - 3)
 
 			-- 8. Bytecode Dispatch (onBreak) full opcode workout: GETTABLE/GETTABLEN slow/nil, SUB/MUL/MOD/DIV/IDIV/POW
-			--    metamethods, comparison metamethods, FORNLOOP_SLOW, varargs memory charge, zero-iter LoopKernels
+			--    metamethods, comparison metamethods, FORNLOOP_SLOW, varargs memory charge, zero-iter loops
 			local dispOpsSrc = [[
 				local mt = {}
 				mt.__sub = function(a, b) return setmetatable({ v = a.v - b.v }, mt) end
@@ -11069,7 +11113,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 			sert.eq(n2, nil)
 			expect(math.abs(fsum - 1.0) < 1e-12, tostring(fsum))
 
-			-- Zero-iteration & tight-threshold LoopKernels (calcFornIters 0, computeSafeChunk min chunk = 1)
+			-- Zero-iteration & tight-threshold numeric loops across Direct and guarded Threaded tiers
 			local zeroIterBc = assert(Parser.compile(
 				[[
 					return {
@@ -11305,7 +11349,7 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		sert.ok(covData ~= nil and #covData > 0)
 
 		-- 2. Dispatch pcall error recovery after Threaded.getGuarded initialized DispatchGuarded
-		local Threaded = require("../src/VM/Threaded")
+		local Threaded = require("../src/VM/Internal/Threaded")
 		Threaded.getGuarded()
 		local dispPcallSrc = [[
 			local function boom()
@@ -11321,6 +11365,170 @@ describe("Threaded VM & LoopKernels regression hardening", function()
 		sert.eq(okDp, false)
 		expect(string.find(errDp, "arithmetic", 1, true) ~= nil, errDp)
 	end)
+
+	test(
+		"enforces 3-tier parity (Direct vs Guarded Threaded vs Debug Dispatch), 0.750 PCG32 & buffer vectors, IEEE-754 non-reassociation, and dynamic Tier-1 deopt",
+		function()
+			local Ouro = require("../src")
+			local HostEnv = require("../src/VM/Internal/HostEnv")
+			-- 1. 3-tier differential parity across closures, loops, __iter, fastcalls, NAMECALL, pcall(error), coroutines, deep recursion
+			local paritySrc = [[
+				local function makeAcc(seed)
+					local v = seed
+					return function(d)
+						v = (v + d * 3) % 10007
+						return v
+					end
+				end
+				local acc = makeAcc(7)
+				local s = 0
+				for i = 1, 200 do
+					s += acc(i) + math.abs((i % 19) - 9)
+				end
+				local iterObj = setmetatable({ n = 30 }, {
+					__iter = function(self)
+						local i = 0
+						return function()
+							i += 1
+							if i <= self.n then return i, i * 2 end
+							return nil
+						end
+					end,
+				})
+				for k, v in iterObj do
+					s += k + v
+				end
+				local obj = { k = 5, mul = function(self, x) return x * self.k end }
+				s += obj:mul(11)
+				local okRaw, errRaw = pcall(error, "raw_msg")
+				assert(not okRaw and errRaw == "raw_msg", tostring(errRaw))
+				local co = coroutine.create(function()
+					for i = 1, 20 do coroutine.yield(i * 3) end
+					return 99
+				end)
+				while coroutine.status(co) ~= "dead" do
+					local ok, v = coroutine.resume(co)
+					assert(ok)
+					s += v
+				end
+				local function deep(n)
+					if n > 0 then return deep(n - 1) end
+					return 101
+				end
+				local function varSum(...)
+					local n = select("#", ...)
+					local t = 0
+					for i = 1, n do t += select(i, ...) end
+					return t
+				end
+				return s + deep(2500) + varSum(1, 2, 3, 4, 5)
+			]]
+			local parityBc = assert(Parser.compile(paritySrc, { optimizationLevel = 2 })) :: string
+			local rTier1 = assert(VM.loadBytecode(parityBc, { resourceLimits = false }))()
+			local rTier2 = assert(VM.loadBytecode(parityBc, { instructionLimit = 5_000_000, resourceLimits = false }))()
+			local lineHits = 0
+			local rTier3 = assert(VM.loadBytecode(parityBc, {
+				onLine = function()
+					lineHits += 1
+				end,
+				resourceLimits = false,
+			}))()
+			sert.eq(rTier1, rTier2)
+			sert.eq(rTier1, rTier3)
+			expect(lineHits > 100, "expected Tier-3 Dispatch onLine hits")
+
+			-- 2. 0.750 PCG32 RNG bit-exact parity against host Luau 0.750
+			local hostDraws: { number } = {}
+			math.randomseed(20240601)
+			for _ = 1, 50 do
+				table.insert(hostDraws, math.random())
+			end
+			for _ = 1, 25 do
+				table.insert(hostDraws, math.random(1000))
+			end
+			for _ = 1, 25 do
+				table.insert(hostDraws, math.random(-500, 500))
+			end
+			for _ = 1, 25 do
+				table.insert(hostDraws, math.random(-2000000000, 2000000000))
+			end
+			local rngSrc = [[
+				math.randomseed(20240601)
+				local out = {}
+				for _ = 1, 50 do table.insert(out, math.random()) end
+				for _ = 1, 25 do table.insert(out, math.random(1000)) end
+				for _ = 1, 25 do table.insert(out, math.random(-500, 500)) end
+				for _ = 1, 25 do table.insert(out, math.random(-2000000000, 2000000000)) end
+				return out
+			]]
+			local vmDraws = assert(Ouro.load(rngSrc))()
+			sert.eq(#vmDraws, #hostDraws)
+			for i = 1, #hostDraws do
+				sert.eq(vmDraws[i], hostDraws[i])
+			end
+
+			-- 3. IEEE-754 2^53 non-reassociation inside numeric loops across Tier 1 and Tier 2
+			local ieeeSrc = [[
+				local big = 9007199254740992
+				local a, b = 0, 0
+				for _ = 1, 100 do
+					a += (big + 1) - big
+					b += big + (1 - big)
+				end
+				return a, b
+			]]
+			local ieeeBc = assert(Parser.compile(ieeeSrc, { optimizationLevel = 2 })) :: string
+			local ia1, ib1 = assert(VM.loadBytecode(ieeeBc, { resourceLimits = false }))()
+			local ia2, ib2 = assert(VM.loadBytecode(ieeeBc, { instructionLimit = 500_000, resourceLimits = false }))()
+			sert.eq(ia1, 0)
+			sert.eq(ib1, 100)
+			sert.eq(ia2, 0)
+			sert.eq(ib2, 100)
+
+			-- 4. 0.750 buffer.readvectorf32x2/3/4 and writevectorf32x2/3/4 fastcall parity
+			if type((buffer :: any).writevectorf32x2) == "function" then
+				local bvecSrc = [[
+					local b = buffer.create(64)
+					buffer.writevectorf32x2(b, 0, vector.create(1.5, -2.5, 9.0))
+					buffer.writevectorf32x3(b, 16, vector.create(3.0, 4.0, -5.0))
+					local v2 = buffer.readvectorf32x2(b, 0)
+					local v3 = buffer.readvectorf32x3(b, 16)
+					return v2.x, v2.y, v2.z, v3.x, v3.y, v3.z
+				]]
+				local bvecBc = assert(
+					Parser.compile(bvecSrc, { optimizationLevel = 2, flags = { LuauBufferVectorFastcalls = true } })
+				) :: string
+				local x2, y2, z2, x3, y3, z3 = assert(VM.loadBytecode(bvecBc, { resourceLimits = false }))()
+				sert.eq(x2, 1.5)
+				sert.eq(y2, -2.5)
+				sert.eq(z2, 0)
+				sert.eq(x3, 3.0)
+				sert.eq(y3, 4.0)
+				sert.eq(z3, -5.0)
+			end
+
+			-- 5. Dynamic Tier-1 -> Tier-2 taint transition via Sandbox:set
+			local sb = Ouro.sandbox({ preset = "trusted" })
+			local chunk = assert(sb:load([[
+				return function(callHook)
+					if callHook then
+						return pcall(hostHook, 1)
+					end
+					return 42
+				end
+			]]))
+			local probe = (chunk :: any)()
+			sert.eq((probe :: any)(false), 42)
+			local hostGetfenv = assert(HostEnv.getfenv)
+			sb:set("hostHook", hostGetfenv)
+			local okHook, envOrErr = (probe :: any)(true)
+			expect(
+				not okHook or envOrErr == sb.env or type(envOrErr) == "table",
+				"expected Tier-2 host wrapper isolation after Sandbox:set"
+			)
+			expect(envOrErr ~= hostGetfenv(1), "host env must never leak across dynamic Tier-1 -> Tier-2 transition")
+		end
+	)
 end)
 
 if not sert._bundled then

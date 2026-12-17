@@ -1,7 +1,7 @@
 --!strict
 local Ast = require("../src/Ast")
-local Diagnostics = require("../src/Diagnostics")
-local Parser = require("../src/Parser")
+local Diagnostics = require("../src/Internal/Diagnostics")
+local Parser = require("../src/Internal/Parser")
 local sert = require("@sert") :: any
 
 local describe = sert.describe

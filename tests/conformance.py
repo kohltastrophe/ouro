@@ -14,7 +14,6 @@ REVISION = UPSTREAM['commit']
 # Every skipped conformance file requires C-host APIs, forced-GC loops, or host-incompatible
 # features absent from a pure-Luau CLI VM sandbox. No runnable test is skipped.
 SKIP_REASONS = {
-    'buffers.luau': 'Requires C host helpers (is_native_if_supported, buffer vector fastcalls)',
     'classes.luau': 'Requires DebugLuauUserDefinedClasses (v100 class bytecode unsupported in Ouro VM)',
     'closure.luau': 'Unbounded host-GC busy-wait loop (while x[1] do at O0 times out >240s under cumulative heap; O1/O2 pass standalone)',
     'coroutine.luau': 'Expects C-host main thread semantics (coroutine.running() == nil at top level)',
@@ -24,10 +23,9 @@ SKIP_REASONS = {
     'debugger.luau': 'Requires C host debugger API (breakpoint)',
     'errors.luau': 'Tests C host MAXCCALLS=200 stack overflow and C userdata recursion',
     'gc.luau': 'Requires C collectgarbage("stop"|"step"|"restart") modes',
-    'iter.luau': 'Requires C host native helper (is_native_if_supported)',
     'jit_inliner.luau': 'Requires DebugLuauUserDefinedClasses and C host JIT inliner hooks',
-    'native.luau': 'Requires C host native helpers (is_native_if_supported)',
-    'native_types.luau': 'Requires C host native type helpers',
+    'native_atomic_calls.luau': 'Requires C host vec2 userdata and native CALL_ATOMIC_* callbacks',
+    'native_types.luau': 'Requires C++ JIT native entry type-guard exceptions (skipped upstream when !codegen)',
     'native_userdata.luau': 'Requires C host userdata types and remappers',
     'ndebug_upvalues.luau': 'Yields at top level for C host lua_getupvalue inspection',
     'pcall.luau': 'Requires C host helpers (cxxthrow, resumeerror)',
@@ -36,7 +34,6 @@ SKIP_REASONS = {
     'udata_direct.luau': 'Requires C host userdata and useratom callbacks',
     'userdata.luau': 'Requires C host int64 userdata and metamethods',
     'vector.luau': 'Requires C host vector metatable (Magnitude, Unit, Dot, Cross)',
-    'vector_library.luau': 'Requires C host native helper (is_native_if_supported)',
 }
 
 FLAG_OVERRIDES = {
@@ -45,6 +42,7 @@ FLAG_OVERRIDES = {
 }
 
 COMPILE_FLAG_OVERRIDES = {
+    'buffers.luau': {'LuauBufferVectorFastcalls': True},
     'iflocal.luau': {'LuauCompileTableFoldConditionLocals': True},
     'whilelocal.luau': {'LuauCompileTableFoldConditionLocals': True},
 }
@@ -114,12 +112,19 @@ for _, case in cases do
     local parseOpts = { profile = profile }
     local row = { name = case.name, passed = true, errors = {} }
     for _, opt in { 0, 1, 2 } do
-        local env = VM.createEnvironment({
+        local env = VM.createEnvironment({ globals = {
             print = function() end,
-        })
+            is_native = function() return true end,
+            is_native_if_supported = function() return true end,
+            cYieldingIterator = function(max, index)
+                if index >= max then return nil end
+                coroutine.yield(index + 1)
+                return index + 1, index + 1
+            end,
+        } })
         local compileOpts = {
             optimizationLevel = opt,
-            parseOptions = parseOpts,
+            parse = parseOpts,
             flags = if next(case.compileFlags) ~= nil then case.compileFlags else nil,
         }
         env.loadstring = function(code, chunkname)

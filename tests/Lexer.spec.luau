@@ -1,7 +1,7 @@
 --!strict
 -- Lexer regression and property tests derived from the MIT-licensed Luau 0.749 lexer.
-local Lexer = require("../src/Lexer")
-local T = require("../src/Token")
+local Lexer = require("../src/Internal/Lexer")
+local T = require("../src/Tokens")
 local sert = require("@sert") :: any
 
 local describe = sert.describe

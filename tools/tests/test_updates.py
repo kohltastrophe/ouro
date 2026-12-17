@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import daily
+import extract_compiler_fixtures
 import fetch_upstream
 import generate
 
@@ -198,7 +199,7 @@ class Updates(unittest.TestCase):
             (source / 'Compiler/src/Compiler.cpp').write_text('LUAU_FASTFLAGVARIABLE(TestBool, true)\nLUAU_FASTINTVARIABLE(TestInt, 5)\n')
             with mock.patch.object(generate, 'snapshot', return_value={}):
                 out = generate.generated(source, '0.748', 'a' * 40)
-            token_src = out['src/Token.luau']
+            token_src = out['src/Tokens.luau']
             self.assertIn('[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)', token_src)
             self.assertIn('Token.names = table.freeze(names)', token_src)
             self.assertIn('Reverse lookup table mapping numeric token kind IDs', token_src)
@@ -250,6 +251,30 @@ class Updates(unittest.TestCase):
             conf_res = daily.evaluate(output, {'version': '0.750', 'commit': 'e' * 40}, output, 'luau')
             self.assertEqual(conf_res['status'], 'candidate-passed')
             self.assertEqual(conf_res['changedFiles'], ['tests/conformance/basic.luau'])
+
+    def test_extract_compiler_fixtures_handles_c_str_calls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = pathlib.Path(temp)
+            (source / 'Ast/src').mkdir(parents=True)
+            (source / 'Ast/src/Parser.cpp').write_text('LUAU_FASTFLAGVARIABLE(LuauTestFlag)\n')
+            (source / 'tests').mkdir(parents=True)
+            (source / 'tests/Compiler.test.cpp').write_text(
+                '\n'.join([
+                    'TEST_SUITE_BEGIN("Compiler")',
+                    'TEST_CASE("CStrVars") {',
+                    '    std::string source = "return 1 + 2";',
+                    '    compileFunction(source.c_str());',
+                    '    std::string code = R"(return 3 + 4)";',
+                    '    Luau::compile(code.c_str(), {});',
+                    '    compileFunction("return 5");',
+                    '}',
+                    'TEST_SUITE_END()',
+                ]) + '\n'
+            )
+
+            fixtures = extract_compiler_fixtures.extract_fixtures(source, '0.750')
+            extracted_sources = [item['source'] for item in fixtures]
+            self.assertEqual(extracted_sources, ['return 1 + 2', 'return 3 + 4', 'return 5'])
 
 
 if __name__ == '__main__':

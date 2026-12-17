@@ -1,8 +1,8 @@
 --!strict
 -- Differential adapter preserving upstream C++ AstJsonEncoder output for oracle comparison.
-local Schema = require("../src/Schema")
-local Diagnostics = require("../src/Diagnostics")
-local Arena = require("../src/Arena")
+local Schema = require("../src/Internal/Schema")
+local Diagnostics = require("../src/Internal/Diagnostics")
+local Arena = require("../src/Internal/Arena")
 local K = Arena.Kinds
 local kindNames = Arena.kindNames
 

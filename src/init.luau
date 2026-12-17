@@ -1,6 +1,6 @@
 --!strict
 --[[
-Self-hosted Luau 0.749 lexer, lossless parser, bytecode compiler, and sandboxed register VM in pure Luau.
+Self-hosted Luau 0.750 lexer, lossless parser, bytecode compiler, and sandboxed register VM in pure Luau.
 Submodules and tables (`Ast`, `Profiles`, `Tokens`, `Kinds`, `Compiler`, `Bytecode`, `VM`, `PRESETS`) load lazily on first property access.
 
 ```luau
@@ -13,14 +13,14 @@ assert(ok and value == 42)
 [Open Documentation](https://ouro.kohl.gg/guide/introduction/getting-started)
 ]]
 
-local CallerError = require("@self/CallerError")
-local Grammar = require("@self/Grammar")
+local CallerError = require("@self/Internal/CallerError")
+local Grammar = require("@self/Internal/Grammar")
 local Types = require("@self/Types")
 
 CallerError.registerSource()
 
 --- @ignore
-type ArenaModule = typeof(require("@self/Arena"))
+type ArenaModule = typeof(require("@self/Internal/Arena"))
 --- @ignore
 type AstModule = typeof(require("@self/Ast"))
 --- @ignore
@@ -28,15 +28,19 @@ type BytecodeModule = typeof(require("@self/Bytecode"))
 --- @ignore
 type CompilerModule = typeof(require("@self/Compiler"))
 --- @ignore
-type ParserModule = typeof(require("@self/Parser"))
+type CompilerImplModule = typeof(require("@self/Internal/Compiler"))
+--- @ignore
+type LoaderModule = typeof(require("@self/VM/Internal/Loader"))
+--- @ignore
+type ParserModule = typeof(require("@self/Internal/Parser"))
 --- @ignore
 type ProfilesModule = typeof(require("@self/Profiles"))
 --- @ignore
-type TokenModule = typeof(require("@self/Token"))
+type TokenModule = typeof(require("@self/Tokens"))
 --- @ignore
 type VMModule = typeof(require("@self/VM"))
 --- @ignore
-type KindsTable = typeof(require("@self/Arena").Kinds)
+type KindsTable = typeof(require("@self/Internal/Arena").Kinds)
 
 --[[
 One-based node identifier inside a `ParseResult.arena` (`0` indicates an absent or null node).
@@ -63,7 +67,7 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = Types.BindingId
 --[[
-Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
+Built-in Luau 0.750 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -75,7 +79,7 @@ Allowed standard library module name accepted by `EnvironmentOptions.libraries`,
 ]]
 export type StandardLibrary = Types.StandardLibrary
 --[[
-Structured error category returned by `Ouro.VM.classifyError`.
+Structured error category returned by `Ouro.classifyError`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
 ]]
@@ -93,13 +97,13 @@ Optional table configuration accepted as the second argument to `Ouro.Bytecode.d
 ]]
 export type DisassembleOptions = Types.DisassembleOptions
 --[[
-Partial map of Luau 0.749 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
+Partial map of Luau 0.750 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
 export type GrammarFlags = Types.GrammarFlags
 --[[
-Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
+Frozen map of every Luau 0.750 parser grammar flag resolved against upstream defaults.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -125,11 +129,12 @@ export type Comment = Types.Comment
 --[[
 Directive comment (`--!...`) parsed from source headers and scopes into `ParseResult.hotcomments`.
 
-[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#parse-options-statuses)
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 ]]
 export type HotComment = Types.HotComment
 --[[
 Compact structure-of-arrays lexical tape captured when `ParseOptions.lossless` is `true`.
+Values in `kinds` follow upstream Luau's token numbering: `0` is `Eof`, `1..127` are raw ASCII single-character `string.byte` codes (not in `Ouro.Tokens.names`), `257..311` are named constants in `Ouro.Tokens` (including `BrokenUnicode = 288` for unexpected non-ASCII bytes outside strings and comments), and `4000..4001` are `Whitespace` and `Unparsed`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 ]]
@@ -140,6 +145,12 @@ Materialized AST table node returned by `Ouro.Ast.toTables`, with string node ty
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 ]]
 export type AstTable = Types.AstTable
+--[[
+Formatting options for `Ouro.Ast.print`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#printing-ast)
+]]
+export type PrintOptions = Types.PrintOptions
 --[[
 Visitor callbacks for `ParseResult:visit`. Return `false` from `enter` to skip child traversal for that subtree.
 
@@ -154,6 +165,7 @@ Flat arena node record whose kind-specific fields store `NodeId`, `ListId`, `Sym
 export type Node = Types.Node
 --[[
 Local variable or parameter declaration record stored in `Arena.bindings`.
+Every `AstExprLocal` node's `["local"]` field holds the `BindingId` of its resolved declaration, tracking lexical scope and shadowing.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 ]]
@@ -223,18 +235,24 @@ The function form maps each 8-bit opcode byte (`0..255`); the table form mutates
 ]]
 export type BytecodeDecoder = Types.BytecodeDecoder
 --[[
-Optional Luau 0.749 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
+Optional Luau 0.750 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
 Defaults match `Ouro.Compiler.CompilerFlags`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
 export type CompilerFlags = Types.CompilerFlags
 --[[
-Configuration options for `Ouro.compile`, `Ouro.compileResult`, and `Ouro.Compiler.compileProto`.
+Configuration options for `Ouro.compile` and `Ouro.compileResult`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
 export type CompileOptions = Types.CompileOptions
+--[[
+Configuration options for `Ouro.Compiler.compileProto` (canonical IR only; omits `encoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+]]
+export type CompileProtoOptions = Types.CompileProtoOptions
 --[[
 Mutable bytecode builder returned on `CompileResult.builder` for dumping remarks, disassembly, and type info.
 
@@ -278,20 +296,32 @@ Input interpretation mode accepted by `LoadOptions.mode`, `SandboxLoadOptions.mo
 ]]
 export type LoadMode = Types.LoadMode
 --[[
-Execution environment, resource budget, global hook, and debug hook options for `Ouro.load` and `Ouro.VM.load*`.
+Execution environment, resource budget, global hook, and debug hook options for `Ouro.load` and `Ouro.VM.cloneFunction`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 ]]
 export type LoadOptions = Types.LoadOptions
 --[[
-Structured compilation outcome returned by `Ouro.compileResult` and `Ouro.Compiler.compileResult`.
+Execution options for `Ouro.VM.loadBytecode` (binary bytecode only; rejects `mode = "text"` and `compile`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+]]
+export type BytecodeLoadOptions = Types.BytecodeLoadOptions
+--[[
+Execution options for `Ouro.VM.loadProto` (canonical `ProtoModule` IR only; rejects `mode = "text"`, `compile`, and `decoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+]]
+export type ProtoLoadOptions = Types.ProtoLoadOptions
+--[[
+Structured compilation outcome returned by `Ouro.compileResult`.
 Shaped as a flat table with optional fields instead of a discriminated union so field reads and method calls typecheck cleanly under both Luau solvers.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 ]]
 export type CompileResult = Types.CompileResult
 --[[
-Named safety preset for `Ouro.sandbox` and `Ouro.run` (`"strict"`, `"balanced"`, or `"trusted"`).
+Named safety preset for `Ouro.sandbox`, `Ouro.run`, and `Ouro.eval` (`"strict"`, `"balanced"`, or `"trusted"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 ]]
@@ -327,7 +357,7 @@ Configuration options for one-shot safe execution via `Ouro.run`.
 ]]
 export type RunOptions = Types.RunOptions
 --[[
-Configuration options for one-shot expression evaluation via `Ouro.eval` and `Ouro.VM.eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
+Configuration options for one-shot expression evaluation via `Ouro.eval` (source text only; omits `mode` and binary `decoder`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]
@@ -342,12 +372,28 @@ export type Sandbox = Types.Sandbox
 local loadPublicModule: (name: string) -> any
 local cachedPublic: { [string]: any } = {}
 local cachedParser: ParserModule? = nil
+local cachedCompilerImpl: CompilerImplModule? = nil
+local cachedLoader: LoaderModule? = nil
 
 local function getParser(): ParserModule
 	if cachedParser == nil then
-		cachedParser = require("@self/Parser")
+		cachedParser = require("@self/Internal/Parser")
 	end
 	return cachedParser :: ParserModule
+end
+
+local function getCompilerImpl(): CompilerImplModule
+	if cachedCompilerImpl == nil then
+		cachedCompilerImpl = require("@self/Internal/Compiler")
+	end
+	return cachedCompilerImpl :: CompilerImplModule
+end
+
+local function getLoader(): LoaderModule
+	if cachedLoader == nil then
+		cachedLoader = require("@self/VM/Internal/Loader")
+	end
+	return cachedLoader :: LoaderModule
 end
 
 local PUBLIC_LOADERS: { [string]: () -> any } = {
@@ -358,10 +404,10 @@ local PUBLIC_LOADERS: { [string]: () -> any } = {
 		return require("@self/Profiles")
 	end,
 	Tokens = function(): any
-		return require("@self/Token")
+		return require("@self/Tokens")
 	end,
 	Kinds = function(): any
-		return (require("@self/Arena") :: ArenaModule).Kinds
+		return (require("@self/Internal/Arena") :: ArenaModule).Kinds
 	end,
 	Compiler = function(): any
 		return require("@self/Compiler")
@@ -373,7 +419,7 @@ local PUBLIC_LOADERS: { [string]: () -> any } = {
 		return require("@self/VM")
 	end,
 	PRESETS = function(): any
-		return (loadPublicModule("VM") :: VMModule).PRESETS
+		return getLoader().PRESETS
 	end,
 }
 
@@ -395,7 +441,7 @@ type PublicApi = {
 	]]
 	version: string,
 	--[[
-	Pinned upstream Luau release version (`"0.749"`).
+	Pinned upstream Luau release version (`"0.750"`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/development/upstream)
 	]]
@@ -407,7 +453,7 @@ type PublicApi = {
 	]]
 	upstreamRevision: string,
 	--[[
-	Optional AST table materializer (`Ast.toTables`).
+	AST table materializer and semantic printer (`Ast.toTables`, `Ast.print`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 	]]
@@ -419,19 +465,19 @@ type PublicApi = {
 	]]
 	Profiles: typeof(require("@self/Profiles")),
 	--[[
-	Immutable map of token names (`Eof`, `Name`, `ReservedFunction`, ...) to numeric token kinds.
+	Immutable map of named token constants (`Eof`, `Name`, `ReservedFunction`, ...) and reverse lookup (`names`). Single-character ASCII tokens (`1..127`, below `Char_END = 256`) use their raw `string.byte` code.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 	]]
-	Tokens: typeof(require("@self/Token")),
+	Tokens: typeof(require("@self/Tokens")),
 	--[[
-	Immutable map of upstream AST node names (such as `AstStatBlock`) to numeric node kind tags.
+	Immutable map of upstream AST node names (such as `AstStatBlock`) to numeric node kind tags. Loaded lazily on first access.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 	]]
-	Kinds: typeof(require("@self/Arena").Kinds),
+	Kinds: typeof(require("@self/Internal/Arena").Kinds),
 	--[[
-	Bytecode compiler submodule (`compile`, `compileResult`, `compileProto`, `CompilerFlags`).
+	Low-level bytecode compiler IR and flag defaults (`compileProto`, `CompilerFlags`).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling)
 	]]
@@ -449,7 +495,7 @@ type PublicApi = {
 	]]
 	VM: typeof(require("@self/VM")),
 	--[[
-	Frozen safety preset definitions (`strict`, `balanced`, `trusted`) used by `Ouro.run` and `Ouro.sandbox`.
+	Frozen safety preset definitions (`strict`, `balanced`, `trusted`) used by `Ouro.run`, `Ouro.eval`, and `Ouro.sandbox`. Loaded lazily on first access.
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 	]]
@@ -559,6 +605,12 @@ type PublicApi = {
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 	]]
 	load: (chunk: ChunkInput, options: LoadOptions?) -> (((...any) -> ...any)?, string?),
+	--[[
+	Classifies an error value returned by `Ouro.run`, `Ouro.eval`, `Sandbox:run`, or `Ouro.load` into a structured `ErrorKind`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+	]]
+	classifyError: (err: unknown) -> ErrorKind,
 }
 
 local package = {} :: any
@@ -570,7 +622,7 @@ Package semantic version string.
 ]]
 package.version = "0.3.0"
 --[[
-Pinned upstream Luau release version (`"0.749"`).
+Pinned upstream Luau release version (`"0.750"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/development/upstream)
 ]]
@@ -586,9 +638,9 @@ Immutable map of upstream AST node names (such as `AstStatBlock`) to numeric nod
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 ]]
-package.Kinds = (nil :: any) :: { [string]: number }
+package.Kinds = (nil :: any) :: KindsTable
 --[[
-Frozen safety preset definitions (`strict`, `balanced`, `trusted`) used by `Ouro.run` and `Ouro.sandbox`. Loaded lazily on first access.
+Frozen safety preset definitions (`strict`, `balanced`, `trusted`) used by `Ouro.run`, `Ouro.eval`, and `Ouro.sandbox`. Loaded lazily on first access.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 ]]
@@ -642,27 +694,31 @@ function package.newContext(options: ParseOptions?): ParserContext
 end
 
 local function compileFn(source: string | ParseResult, options: CompileOptions?): (string?, string?)
-	return (loadPublicModule("Compiler") :: CompilerModule).compile(source, options)
+	return getCompilerImpl().compile(source, options)
 end
 
 local function compileResultFn(source: string | ParseResult, options: CompileOptions?): CompileResult
-	return (loadPublicModule("Compiler") :: CompilerModule).compileResult(source, options)
+	return getCompilerImpl().compileResult(source, options)
 end
 
 local function loadFn(chunk: ChunkInput, options: LoadOptions?): (((...any) -> ...any)?, string?)
-	return (loadPublicModule("VM") :: VMModule).load(chunk, options)
+	return getLoader().load(chunk, options)
 end
 
 local function runFn(chunk: ChunkInput, options: RunOptions?, ...: any): (boolean, ...any)
-	return (loadPublicModule("VM") :: VMModule).run(chunk, options, ...)
+	return getLoader().run(chunk, options, ...)
 end
 
 local function evalFn(expression: string, options: EvalOptions?, ...: any): (boolean, ...any)
-	return (loadPublicModule("VM") :: VMModule).eval(expression, options, ...)
+	return getLoader().eval(expression, options, ...)
 end
 
 local function sandboxFn(options: SandboxOptions?): Sandbox
-	return (loadPublicModule("VM") :: VMModule).sandbox(options)
+	return getLoader().sandbox(options)
+end
+
+local function classifyErrorFn(err: unknown): ErrorKind
+	return getLoader().classifyError(err)
 end
 
 --[[
@@ -735,6 +791,12 @@ assert(ok and value == 100)
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]
 package.sandbox = sandboxFn
+--[[
+Classifies an error value returned by `Ouro.run`, `Ouro.eval`, `Sandbox:run`, or `Ouro.load` into a structured `ErrorKind`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
+]]
+package.classifyError = classifyErrorFn
 
 setmetatable(
 	package,

@@ -76,7 +76,7 @@ def _encode_varint(v: int) -> bytes:
 
 
 def _decode_varint(buf: bytes) -> tuple[int, int]:
-    """Mirror src/BytecodeCodec.luau:rvi (rejects shift > 28 and 5th-byte bits >= 16)."""
+    """Mirror src/Internal/BytecodeCodec.luau:rvi (rejects shift > 28 and 5th-byte bits >= 16)."""
     res = 0
     shift = 0
     for i, b in enumerate(buf):
@@ -153,7 +153,7 @@ def prove_import_id_bijectivity() -> str:
 
 def prove_varint_bijectivity() -> str:
     """Theorem 1.3: LEB128 varint encoding/decoding bijectivity and canonical byte lengths across 0..2^32-1."""
-    codec_src = (ROOT / "src/BytecodeCodec.luau").read_text(encoding="utf-8")
+    codec_src = (ROOT / "src/Internal/BytecodeCodec.luau").read_text(encoding="utf-8")
     assert 'guard(shift < 28 or bits < 16, "invalid varint")' in codec_src, (
         "BytecodeCodec.luau rvi missing 5th-byte bits < 16 overflow guard"
     )
@@ -206,9 +206,9 @@ def prove_varint_bijectivity() -> str:
 
 def prove_opcode_table_completeness() -> str:
     """Theorem 1.4: Static cross-check that BytecodeDefs, BytecodeDisassembler, and Verifier agree on every opcode/type/constant."""
-    defs = (ROOT / "src/BytecodeDefs.luau").read_text(encoding="utf-8")
-    disasm = (ROOT / "src/BytecodeDisassembler.luau").read_text(encoding="utf-8")
-    verifier = (ROOT / "src/VM/Verifier.luau").read_text(encoding="utf-8")
+    defs = (ROOT / "src/Internal/BytecodeDefs.luau").read_text(encoding="utf-8")
+    disasm = (ROOT / "src/Internal/BytecodeDisassembler.luau").read_text(encoding="utf-8")
+    verifier = (ROOT / "src/VM/Internal/Verifier.luau").read_text(encoding="utf-8")
 
     opcodes = dict(
         (m.group(1), int(m.group(2)))
@@ -318,7 +318,7 @@ def prove_opcode_table_completeness() -> str:
 
     # Verify Verifier.luau references LOP_CONCAT with strict bRaw >= cRaw check
     assert "bRaw >= cRaw" in verifier or "bRaw > cRaw - 1" in verifier, (
-        "SOUNDNESS VIOLATION in src/VM/Verifier.luau: LOP_CONCAT must reject bRaw >= cRaw "
+        "SOUNDNESS VIOLATION in src/VM/Internal/Verifier.luau: LOP_CONCAT must reject bRaw >= cRaw "
         "(allowing bRaw == cRaw causes OOB stack read / corruption in Dispatch)"
     )
 

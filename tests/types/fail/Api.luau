@@ -1,5 +1,5 @@
 --!strict
-local Ouro = require("../../../")
+local Ouro = require("../../..")
 
 local badOptions: Ouro.ParseOptions = { lossless = "yes" } -- expect-error
 
@@ -34,6 +34,8 @@ local badErrKind: Ouro.ErrorKind = "bogus" -- expect-error
 local badEvalCall = Ouro.eval(123) -- expect-error
 local badDisOpts: Ouro.DisassembleOptions = { flags = "bad" } -- expect-error
 local badAstCall = Ouro.Ast.toTables(123) -- expect-error
+local badPrintInput = Ouro.Ast.print(123) -- expect-error
+local badPrintOpts: Ouro.PrintOptions = { compact = "yes" } -- expect-error
 local compileRes: Ouro.CompileResult = Ouro.compileResult("return 1")
 local badCompileBytecode: string = compileRes.bytecode -- expect-error
 local sb: Ouro.Sandbox = Ouro.sandbox()
@@ -54,11 +56,28 @@ local badGrammarRead = Ouro.Profiles.named.studio.UnknownGrammarFlag -- expect-e
 local badGrammarVal: Ouro.GrammarFlags = { LuauSolverV2 = "yes" } -- expect-error
 local badEvalBinary = Ouro.eval("1", { mode = "binary" }) -- expect-error
 local badSbEvalBinary = sb:eval("1", { mode = "binary" }) -- expect-error
+local function dummyDecoder(op: number)
+	return op
+end
+local badEvalDecoder = Ouro.eval("1", { decoder = dummyDecoder }) -- expect-error
+local badSbEvalDecoder = sb:eval("1", { decoder = dummyDecoder }) -- expect-error
 local badSetUpv = Ouro.VM.setUpvalue("not_fn", 1, 2) -- expect-error
 local badGetCov = Ouro.VM.getCoverage(123) -- expect-error
 local badLoadProto = Ouro.VM.loadProto("not_proto") -- expect-error
-local badCreateEnv = Ouro.VM.createEnvironment(nil, { readOnly = "yes" }) -- expect-error
+local badCreateEnv = Ouro.VM.createEnvironment({ readOnly = "yes" }) -- expect-error
 local badForkEnv = Ouro.VM.forkEnvironment(123) -- expect-error
+local badEncoderTable: Ouro.BytecodeEncoder = { encode = "not_a_fn" } -- expect-error
+local badDecoderTable: Ouro.BytecodeDecoder = { decode = 123 } -- expect-error
+local badEncoderMissing: Ouro.BytecodeEncoder = { decode = function(_self: any, _code: { number }) end } -- expect-error
+local badDecoderMissing: Ouro.BytecodeDecoder = { encode = function(_self: any, _code: { number }) end } -- expect-error
+local badTokName: string = Ouro.Tokens.names[61] -- expect-error
+local badLoadBcText = Ouro.VM.loadBytecode("x", { mode = "text" }) -- expect-error
+local badLoadBcCompile = Ouro.VM.loadBytecode("x", { compile = { optimizationLevel = 2 } }) -- expect-error
+local protoModForFail: Ouro.ProtoModule = assert(Ouro.Compiler.compileProto("return 1"))
+local badLoadProtoText = Ouro.VM.loadProto(protoModForFail, { mode = "text" }) -- expect-error
+local badLoadProtoCompile = Ouro.VM.loadProto(protoModForFail, { compile = { optimizationLevel = 2 } }) -- expect-error
+local badLoadProtoDecoder = Ouro.VM.loadProto(protoModForFail, { decoder = dummyDecoder }) -- expect-error
+local badCompileProtoEnc = Ouro.Compiler.compileProto("return 1", { encoder = dummyDecoder }) -- expect-error
 
 return {
 	badOptions = badOptions,
@@ -87,6 +106,8 @@ return {
 	badEvalCall = badEvalCall,
 	badDisOpts = badDisOpts,
 	badAstCall = badAstCall,
+	badPrintInput = badPrintInput,
+	badPrintOpts = badPrintOpts,
 	badCompileBytecode = badCompileBytecode,
 	badSbRunOpts = badSbRunOpts,
 	badSbRunField = badSbRunField,
@@ -104,9 +125,22 @@ return {
 	badGrammarVal = badGrammarVal,
 	badEvalBinary = badEvalBinary,
 	badSbEvalBinary = badSbEvalBinary,
+	badEvalDecoder = badEvalDecoder,
+	badSbEvalDecoder = badSbEvalDecoder,
 	badSetUpv = badSetUpv,
 	badGetCov = badGetCov,
 	badLoadProto = badLoadProto,
 	badCreateEnv = badCreateEnv,
 	badForkEnv = badForkEnv,
+	badEncoderTable = badEncoderTable,
+	badDecoderTable = badDecoderTable,
+	badEncoderMissing = badEncoderMissing,
+	badDecoderMissing = badDecoderMissing,
+	badTokName = badTokName,
+	badLoadBcText = badLoadBcText,
+	badLoadBcCompile = badLoadBcCompile,
+	badLoadProtoText = badLoadProtoText,
+	badLoadProtoCompile = badLoadProtoCompile,
+	badLoadProtoDecoder = badLoadProtoDecoder,
+	badCompileProtoEnc = badCompileProtoEnc,
 }

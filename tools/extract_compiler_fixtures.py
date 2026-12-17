@@ -62,7 +62,7 @@ def cpp_bytes(value: str) -> bytes:
 def discover_supported_flags(source: pathlib.Path) -> set[str]:
     parser_cpp = (source / 'Ast/src/Parser.cpp').read_text()
     grammar_flags = set(re.findall(r'^LUAU_(?:DYNAMIC_)?FASTFLAGVARIABLE\((\w+)', parser_cpp, re.M))
-    bc_defs = (ROOT / 'src/BytecodeDefs.luau').read_text()
+    bc_defs = (ROOT / 'src/Internal/BytecodeDefs.luau').read_text()
     m = re.search(r'BytecodeDefs\.CompilerFlags\s*=\s*table\.freeze\(\{(.*?)\}\)', bc_defs, re.S)
     assert m, 'Could not locate BytecodeDefs.CompilerFlags'
     compiler_flags = set(re.findall(r'(\w+)\s*=\s*(?:true|false)\b', m.group(1)))
@@ -118,7 +118,7 @@ def tokenize_cpp(text: str):
                     j += 1
             i = j + 1
             continue
-        if c in '{}();,=<>[]*':
+        if c in '{}();,=<>[]*.':
             yield (c, c, i)
             i += 1
             continue
@@ -244,8 +244,18 @@ def extract_fixtures(source: pathlib.Path, version: str) -> list[dict]:
                     found = lookup_var(av)
                     if found is not None:
                         raw_bytes, src_off = found
-                elif ak == 'ID' and av == 'source.c_str' and arg_idx + 3 < ntok and tokens[arg_idx + 1][0] == '(' and tokens[arg_idx + 2][0] == ')':
-                    found = lookup_var('source')
+                elif (
+                    ak == 'ID'
+                    and av in ('source', 'code')
+                    and arg_idx + 5 < ntok
+                    and tokens[arg_idx + 1][0] == '.'
+                    and tokens[arg_idx + 2][0] == 'ID'
+                    and tokens[arg_idx + 2][1] == 'c_str'
+                    and tokens[arg_idx + 3][0] == '('
+                    and tokens[arg_idx + 4][0] == ')'
+                    and tokens[arg_idx + 5][0] in (',', ')')
+                ):
+                    found = lookup_var(av)
                     if found is not None:
                         raw_bytes, src_off = found
 

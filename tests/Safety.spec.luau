@@ -1,14 +1,15 @@
 --!strict
 -- Seeded and property-based malformed-source and bytecode verifier safety checks. Every generated input is checked, never skipped.
 local Ast = require("../src/Ast")
-local BytecodeBuilder = require("../src/BytecodeBuilder")
-local BytecodeCodec = require("../src/BytecodeCodec")
-local BytecodeDefs = require("../src/BytecodeDefs")
-local Compiler = require("../src/Compiler")
+local BytecodeBuilder = require("../src/Internal/BytecodeBuilder")
+local BytecodeCodec = require("../src/Internal/BytecodeCodec")
+local BytecodeDefs = require("../src/Internal/BytecodeDefs")
+local Compiler = require("../src/Internal/Compiler")
 local Helpers = require("./Helpers")
-local Lexer = require("../src/Lexer")
-local Parser = require("../src/Parser")
-local T = require("../src/Token")
+local Lexer = require("../src/Internal/Lexer")
+local Ouro = require("../")
+local Parser = require("../src/Internal/Parser")
+local T = require("../src/Tokens")
 local Types = require("../src/Types")
 local VM = require("../src/VM")
 local sert = require("@sert") :: any
@@ -258,7 +259,7 @@ describe("Safety", function()
 
 				local comp = Compiler.compileResult(source, {
 					optimizationLevel = 2,
-					parseOptions = {
+					parse = {
 						profile = profile :: any,
 						allowDeclarationSyntax = profile == "experimental",
 						recursionLimit = 32,
@@ -1265,7 +1266,7 @@ describe("Safety", function()
 		"enforces coroutine escape, locked/frozen metatables, safeEnv absent-builtin blocking, and vmDebug allowlist",
 		function()
 			-- 1. coroutine.create(getfenv/setfenv/debug.*) escape attempts and direct host call
-			local escapeFn = assert(VM.load(
+			local escapeFn = assert(Ouro.load(
 				[[
 				local coGet = coroutine.create(getfenv)
 				local okG, errG = coroutine.resume(coGet, 0)
@@ -1319,22 +1320,26 @@ describe("Safety", function()
 			-- 2. Locked metatables on writable envs/sandboxes; frozen table + metatable on readOnly = true
 			local writableEnvs: { { [any]: any } } = {
 				VM.createEnvironment(),
-				VM.createEnvironment(nil, { inheritHost = true }),
-				VM.createEnvironment(nil, { libraries = { "base", "math" } }),
-				VM.createEnvironment(nil, { libraries = { "base", "math" }, inheritHost = true }),
+				VM.createEnvironment({ inheritHost = true }),
+				VM.createEnvironment({ libraries = { "base", "math" } }),
+				VM.createEnvironment({ libraries = { "base", "math" }, inheritHost = true }),
 				VM.forkEnvironment(),
-				VM.forkEnvironment(VM.createEnvironment({ x = 1 }, { readOnly = true })),
+				VM.forkEnvironment(VM.createEnvironment({ globals = { x = 1 }, readOnly = true })),
 			}
 			for _, wEnv in writableEnvs do
 				sert.eq(getmetatable(wEnv :: any), "locked")
-				local gMtFn = assert(VM.load("return getmetatable(_G)", { name = "=mt_lock", env = wEnv }))
+				local gMtFn = assert(Ouro.load("return getmetatable(_G)", { name = "=mt_lock", env = wEnv }))
 				sert.eq(gMtFn(), "locked")
 			end
 
 			local pureReadOnlyEnvs: { { env: { [any]: any }, expectedSeed: number } } = {
-				{ env = VM.createEnvironment({ seed = 1 }, { readOnly = true }), expectedSeed = 1 },
+				{ env = VM.createEnvironment({ globals = { seed = 1 }, readOnly = true }), expectedSeed = 1 },
 				{
-					env = VM.createEnvironment({ seed = 3 }, { libraries = { "base", "math" }, readOnly = true }),
+					env = VM.createEnvironment({
+						globals = { seed = 3 },
+						libraries = { "base", "math" },
+						readOnly = true,
+					}),
 					expectedSeed = 3,
 				},
 			}
@@ -1350,7 +1355,7 @@ describe("Safety", function()
 				local okReMt = pcall(setmetatable :: any, roEnv, {})
 				sert.eq(okReMt, false)
 				local sbOverRo = VM.forkEnvironment(roEnv, { extra = 99 })
-				local roFn = assert(VM.load("return seed, extra", { name = "=sb_ro", env = sbOverRo }))
+				local roFn = assert(Ouro.load("return seed, extra", { name = "=sb_ro", env = sbOverRo }))
 				local sVal, eVal = roFn()
 				sert.eq(sVal, case.expectedSeed)
 				sert.eq(eVal, 99)
@@ -1358,14 +1363,16 @@ describe("Safety", function()
 
 			local inheritReadOnlyEnvs: { { env: { [any]: any }, expectedSeed: number } } = {
 				{
-					env = VM.createEnvironment({ seed = 2 }, { inheritHost = true, readOnly = true }),
+					env = VM.createEnvironment({ globals = { seed = 2 }, inheritHost = true, readOnly = true }),
 					expectedSeed = 2,
 				},
 				{
-					env = VM.createEnvironment(
-						{ seed = 4 },
-						{ libraries = { "base", "math" }, inheritHost = true, readOnly = true }
-					),
+					env = VM.createEnvironment({
+						globals = { seed = 4 },
+						libraries = { "base", "math" },
+						inheritHost = true,
+						readOnly = true,
+					}),
 					expectedSeed = 4,
 				},
 			}
@@ -1382,12 +1389,14 @@ describe("Safety", function()
 				expect(string.find(string.lower(tostring(errWrite)), "readonly", 1, true) ~= nil, tostring(errWrite))
 				local okReMt = pcall(setmetatable :: any, roEnv, {})
 				sert.eq(okReMt, false)
-				local roGuestFn = assert(VM.load("return seed, type(math.abs)", { name = "=ro_inherit", env = roEnv }))
+				local roGuestFn =
+					assert(Ouro.load("return seed, type(math.abs)", { name = "=ro_inherit", env = roEnv }))
 				local gSeed, gMathTy = roGuestFn()
 				sert.eq(gSeed, case.expectedSeed)
 				sert.eq(gMathTy, "function")
 				local sbInheritRo = VM.forkEnvironment(roEnv, { extra = 77 })
-				local sbGuestFn = assert(VM.load("return seed, extra", { name = "=sb_ro_inherit", env = sbInheritRo }))
+				local sbGuestFn =
+					assert(Ouro.load("return seed, extra", { name = "=sb_ro_inherit", env = sbInheritRo }))
 				local sbSeed, sbExtra = sbGuestFn()
 				sert.eq(sbSeed, case.expectedSeed)
 				sert.eq(sbExtra, 77)
@@ -1395,8 +1404,8 @@ describe("Safety", function()
 
 			-- Guest `_G = nil` clearing must not leak host or parent `_G`, while preserving parent immutability,
 			-- blocking `rawget(_G, "getfenv")` escapes, and suppressing `loadstring` under `inheritHost = true`
-			local gNilInheritEnv = VM.createEnvironment({ tag = 7 }, { inheritHost = true })
-			local gNilInheritFn = assert(VM.load(
+			local gNilInheritEnv = VM.createEnvironment({ globals = { tag = 7 }, inheritHost = true })
+			local gNilInheritFn = assert(Ouro.load(
 				[[
 				local beforeG = _G
 				_G = nil
@@ -1411,9 +1420,10 @@ describe("Safety", function()
 			sert.eq(gNilInheritEnv._G, nil)
 			sert.eq(gNilInheritEnv.tag, 7)
 
-			local parentBase = VM.createEnvironment({ marker = "parent", nested = { v = 1 } }, { readOnly = true })
+			local parentBase =
+				VM.createEnvironment({ globals = { marker = "parent", nested = { v = 1 } }, readOnly = true })
 			local gNilSandbox = VM.forkEnvironment(parentBase, { child = "ok" })
-			local sbFn = assert(VM.load(
+			local sbFn = assert(Ouro.load(
 				[[
 				local beforeG = _G
 				local okRaw, errRaw = pcall(rawget(beforeG, "getfenv"), 2)
@@ -1432,8 +1442,8 @@ describe("Safety", function()
 			sert.eq(parentBase.marker, "parent")
 			sert.eq(parentBase._G, parentBase)
 
-			local inheritHostEnv = VM.createEnvironment(nil, { inheritHost = true })
-			local bypassFn = assert(VM.load(
+			local inheritHostEnv = VM.createEnvironment({ inheritHost = true })
+			local bypassFn = assert(Ouro.load(
 				[[
 				local rawGetfenv = rawget(_G, "getfenv")
 				local okLvl2, lvl2Env = pcall(_G.getfenv, 2)
@@ -1456,11 +1466,11 @@ describe("Safety", function()
 			sert.eq(noLoadstring, true)
 			sert.eq(pairLoadstring, false)
 			local directBypassFn =
-				assert(VM.load("return _G.getfenv(2)", { name = "=host_bypass_direct", env = inheritHostEnv }))
+				assert(Ouro.load("return _G.getfenv(2)", { name = "=host_bypass_direct", env = inheritHostEnv }))
 			sert.eq(pcall(directBypassFn), false)
 
-			local wrappedOverrideEnv = VM.createEnvironment({ hostGetfenv = getfenv, hostDebug = debug })
-			local wrappedBypassFn = assert(VM.load(
+			local wrappedOverrideEnv = VM.createEnvironment({ globals = { hostGetfenv = getfenv, hostDebug = debug } })
+			local wrappedBypassFn = assert(Ouro.load(
 				[[
 				local rawGf = rawget(_G, "hostGetfenv")
 				local okRawLvl2, rawLvl2Env = pcall(rawGf, 2)
@@ -1480,8 +1490,8 @@ describe("Safety", function()
 
 			-- 3. safeEnv = true + getGlobal never leaks absent or blocked builtins
 			local blockedGets: { string } = {}
-			local baseOnlyEnv = VM.createEnvironment(nil, { libraries = { "base" } })
-			local blockedFn = assert(VM.load("return math.abs(-1)", {
+			local baseOnlyEnv = VM.createEnvironment({ libraries = { "base" } })
+			local blockedFn = assert(Ouro.load("return math.abs(-1)", {
 				name = "=blocked_safeenv",
 				env = baseOnlyEnv,
 				safeEnv = true,
@@ -1878,7 +1888,7 @@ describe("Safety", function()
 			expect(string.find(tostring(errBackFor), "execution interrupted", 1, true) ~= nil, tostring(errBackFor))
 
 			-- 3. Recursive xpcall under callLimit aborts cleanly
-			local recXpFn = assert(VM.load(
+			local recXpFn = assert(Ouro.load(
 				[[
 				local function dive()
 					local ok, res = xpcall(function()
@@ -1899,17 +1909,17 @@ describe("Safety", function()
 			local okRecXp, errRecXp = pcall(recXpFn)
 			sert.eq(okRecXp, false)
 			expect(string.find(tostring(errRecXp), "call stack overflow", 1, true) ~= nil, tostring(errRecXp))
-			local afterFn = assert(VM.load("return 9", { name = "=after_xp" }))
+			local afterFn = assert(Ouro.load("return 9", { name = "=after_xp" }))
 			sert.eq(afterFn(), 9)
 
 			-- 4. timeout + VM.resetBudget
-			local timeoutFn = assert(VM.load("while true do end", { name = "=timeout_loop", timeout = 0.005 }))
+			local timeoutFn = assert(Ouro.load("while true do end", { name = "=timeout_loop", timeout = 0.005 }))
 			local okTo, errTo = pcall(timeoutFn)
 			sert.eq(okTo, false)
 			expect(string.find(tostring(errTo), "timeout", 1, true) ~= nil, tostring(errTo))
 
 			local budgetedFn = assert(
-				VM.load(
+				Ouro.load(
 					"local s = 0; for i = 1, 60 do s += i end; return s",
 					{ name = "=reset_budget", instructionLimit = 220, timeout = 5 }
 				)
@@ -1924,7 +1934,7 @@ describe("Safety", function()
 	)
 
 	test("Verifier.verify validates binary strings, buffers, custom decoders, and ProtoModules", function()
-		local Verifier = require("../src/VM/Verifier")
+		local Verifier = require("../src/VM/Internal/Verifier")
 		local validSrc = "local x = { a = 1, b = 2 }; return x.a + x.b"
 		local validBc = assert(Compiler.compile(validSrc, { optimizationLevel = 2 }))
 		local validMod = assert(BytecodeCodec.deserialize(validBc))
@@ -2001,7 +2011,7 @@ describe("Safety", function()
 
 		-- Invalid resourceLimits validation
 		local okBadEnv = pcall(function()
-			VM.createEnvironment(nil, { resourceLimits = { maxStringLength = -1 } })
+			VM.createEnvironment({ resourceLimits = { maxStringLength = -1 } })
 		end)
 		sert.eq(okBadEnv, false)
 		sert.throws(function()
@@ -2130,15 +2140,15 @@ describe("Safety", function()
 			sert.eq(okBufFromStrFail, false)
 		end
 
-		-- Mode 1: createEnvironment({ resourceLimits })
-		local rlEnv = VM.createEnvironment(nil, { resourceLimits = limits })
+		-- Mode 1: createEnvironment({ globals = { resourceLimits } })
+		local rlEnv = VM.createEnvironment({ resourceLimits = limits })
 		checkAllGuards(function(src)
 			local fn = assert(Ouro.load(src, { name = "=rl_env", env = rlEnv }))
 			return pcall(fn)
 		end)
 
 		-- Mode 2: sandbox(readOnly env with resourceLimits)
-		local roRlEnv = VM.createEnvironment(nil, { readOnly = true, resourceLimits = limits })
+		local roRlEnv = VM.createEnvironment({ readOnly = true, resourceLimits = limits })
 		local sbRlEnv = VM.forkEnvironment(roRlEnv)
 		checkAllGuards(function(src)
 			local fn = assert(Ouro.load(src, { name = "=rl_sb", env = sbRlEnv }))
@@ -2146,7 +2156,7 @@ describe("Safety", function()
 		end)
 
 		-- Mode 3: LoadOptions.resourceLimits on existing plain env + cloneFunction inheritance
-		local sharedPlain = VM.createEnvironment(nil, { readOnly = true })
+		local sharedPlain = VM.createEnvironment({ readOnly = true })
 		checkAllGuards(function(src)
 			local fn = assert(Ouro.load(src, { name = "=rl_opt", env = sharedPlain, resourceLimits = limits }))
 			local cloned = assert(VM.cloneFunction(fn))
@@ -2163,7 +2173,7 @@ describe("Safety", function()
 	end)
 
 	test("Verifier.verify rejects malformed constants, instruction operands, closures, and metadata", function()
-		local Verifier = require("../src/VM/Verifier")
+		local Verifier = require("../src/VM/Internal/Verifier")
 		local Opcodes = BytecodeDefs.Opcodes
 		local function baseProto(overrides: { [string]: any }): Types.Proto
 			local p: { [string]: any } = {
@@ -2371,7 +2381,7 @@ describe("Safety", function()
 		function()
 			local Ouro = require("../")
 			local Opcodes = BytecodeDefs.Opcodes
-			local Verifier = require("../src/VM/Verifier")
+			local Verifier = require("../src/VM/Internal/Verifier")
 
 			-- 1. getmetatable("") == "The metatable is locked" across O0/O1/O2 and missing-arg errors
 			for _, opt in { 0, 1, 2 } do
@@ -2398,7 +2408,7 @@ describe("Safety", function()
 			-- 2. math = nil RNG escape closed across inheritHost = false/true and sandbox
 			local envs = {
 				VM.createEnvironment(),
-				VM.createEnvironment(nil, { inheritHost = true }),
+				VM.createEnvironment({ inheritHost = true }),
 				VM.forkEnvironment(VM.createEnvironment()),
 			}
 			for idx, env in envs do
@@ -2415,7 +2425,7 @@ describe("Safety", function()
 			end
 
 			-- 3. HOST_WRAPPERS and ResourceLimits propagate across rawget, next, for-in, coroutine, xpcall, namecall, and stepImportChain
-			local rlEnv = VM.createEnvironment(nil, { resourceLimits = { maxStringLength = 10, maxTableSize = 4 } })
+			local rlEnv = VM.createEnvironment({ resourceLimits = { maxStringLength = 10, maxTableSize = 4 } })
 			local propCases = {
 				{
 					name = "rawget_coroutine",
@@ -2526,11 +2536,11 @@ describe("Safety", function()
 			sert.eq(select(1, Verifier.verify(badFastPcallMod)), false)
 
 			local clsMod = assert(Compiler.compileProto("class Foo public x: number end", {
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 			}))
 			sert.eq(select(1, Ouro.Bytecode.verify(clsMod)), false)
 			local clsBin = assert(Ouro.compile("class Foo public x: number end", {
-				parseOptions = { profile = "experimental" },
+				parse = { profile = "experimental" },
 			}))
 			sert.eq(select(1, Ouro.Bytecode.verify(clsBin)), false)
 			sert.eq(select(1, VM.loadBytecode(clsBin)), nil)
@@ -2560,7 +2570,7 @@ describe("Safety", function()
 			sert.eq(nek, nil)
 			sert.eq(nev, nil)
 
-			local inhEnv = VM.createEnvironment(nil, { inheritHost = true })
+			local inhEnv = VM.createEnvironment({ inheritHost = true })
 			local inhGmFn = assert(Ouro.load("_G.getmetatable = nil; return getmetatable('')", { env = inhEnv }))
 			sert.eq(inhGmFn(), "The metatable is locked")
 
@@ -2780,7 +2790,7 @@ describe("Safety", function()
 		end
 
 		-- Tightening LoadOptions.resourceLimits over an env with looser ResourceLimits
-		local looseEnv = VM.createEnvironment(nil, {
+		local looseEnv = VM.createEnvironment({
 			readOnly = true,
 			resourceLimits = { maxStringLength = 10_000, maxTableSize = 10_000 },
 		})
@@ -2908,7 +2918,7 @@ describe("Safety", function()
 		local explicitRlFn = assert(Ouro.load([[return ("a"):rep(2000000)]], {
 			name = "=explicit_rl",
 			instructionLimit = 50_000,
-			resourceLimits = Ouro.VM.DEFAULT_RESOURCE_LIMITS,
+			resourceLimits = Ouro.PRESETS.balanced.resourceLimits,
 		}))
 		local okExplicitRl, errExplicitRl = pcall(explicitRlFn)
 		sert.eq(okExplicitRl, false)
@@ -2920,7 +2930,7 @@ describe("Safety", function()
 
 	test("hardens Verifier, Disassembler, and loadProto against malformed modules (A1-A3)", function()
 		local Ouro = require("../")
-		local Verifier = require("../src/VM/Verifier")
+		local Verifier = require("../src/VM/Internal/Verifier")
 		local Opcodes = BytecodeDefs.Opcodes
 		local function mkProto(over: { [string]: any }): any
 			local p: { [string]: any } = {
@@ -2981,7 +2991,11 @@ describe("Safety", function()
 			},
 			mainid = 0,
 		}
-		local okDisTbl, disTbl = pcall(Ouro.Bytecode.disassemble, cyclicMod, Ouro.Bytecode.DumpFlags.Constants)
+		local okDisTbl, disTbl = pcall(
+			Ouro.Bytecode.disassemble,
+			cyclicMod,
+			{ flags = Ouro.Bytecode.DumpFlags.Constants } :: Ouro.DisassembleOptions
+		)
 		sert.eq(okDisTbl, true)
 		expect(string.find(tostring(disTbl), "<cycle>", 1, true) ~= nil, tostring(disTbl))
 
@@ -2998,7 +3012,11 @@ describe("Safety", function()
 			},
 			mainid = 0,
 		}
-		local okDisImp, disImp = pcall(Ouro.Bytecode.disassemble, cyclicImpMod, Ouro.Bytecode.DumpFlags.Constants)
+		local okDisImp, disImp = pcall(
+			Ouro.Bytecode.disassemble,
+			cyclicImpMod,
+			{ flags = Ouro.Bytecode.DumpFlags.Constants } :: Ouro.DisassembleOptions
+		)
 		sert.eq(okDisImp, true)
 		expect(string.find(tostring(disImp), "<cycle>", 1, true) ~= nil, tostring(disImp))
 
@@ -3187,7 +3205,7 @@ describe("Safety", function()
 		expect(string.find(tostring(errC1), "instruction limit exceeded", 1, true) ~= nil, tostring(errC1))
 
 		-- C2: readOnly + inheritHost shared baseEnv rejects table.insert/move/remove/sort mutations on _G
-		local roInheritEnv = VM.createEnvironment(nil, { inheritHost = true, readOnly = true })
+		local roInheritEnv = VM.createEnvironment({ inheritHost = true, readOnly = true })
 		for _, opSrc in
 			{
 				"table.insert(_G, 1)",
@@ -3196,7 +3214,7 @@ describe("Safety", function()
 				"table.sort(_G)",
 			}
 		do
-			local mFn = assert(VM.load(opSrc, { name = "=c2_ro", env = roInheritEnv }))
+			local mFn = assert(Ouro.load(opSrc, { name = "=c2_ro", env = roInheritEnv }))
 			local okM, errM = pcall(mFn)
 			sert.eq(okM, false, opSrc)
 			expect(string.find(string.lower(tostring(errM)), "readonly", 1, true) ~= nil, tostring(errM))
@@ -3343,14 +3361,14 @@ describe("Safety", function()
 		]],
 			{ name = "=c9_orig", instructionLimit = 50, resourceLimits = { maxStringLength = 10 } }
 		))
-		local c9Renamed = assert(VM.cloneFunction(c9Orig, nil, { name = "=c9_renamed" }))
+		local c9Renamed = assert(VM.cloneFunction(c9Orig, { name = "=c9_renamed" }))
 		local okC9, errC9 = pcall(c9Renamed)
 		sert.eq(okC9, false)
 		expect(string.find(tostring(errC9), "instruction limit exceeded", 1, true) ~= nil, tostring(errC9))
 		expect(string.find(tostring(errC9), "c9_renamed", 1, true) ~= nil, tostring(errC9))
 
 		-- Decision #5: omitting "string" from libraries blocks string method calls and indexing
-		local noStrEnv = VM.createEnvironment(nil, { libraries = { "base", "math" } })
+		local noStrEnv = VM.createEnvironment({ libraries = { "base", "math" } })
 		local strMethodFn = assert(Ouro.load([[return ("a"):rep(5)]], { name = "=no_str_method", env = noStrEnv }))
 		local okStrM, errStrM = pcall(strMethodFn)
 		sert.eq(okStrM, false)
@@ -3361,7 +3379,7 @@ describe("Safety", function()
 		sert.eq(okStrI, false)
 		expect(string.find(tostring(errStrI), "string", 1, true) ~= nil, tostring(errStrI))
 
-		local sbNoStr = VM.forkEnvironment(VM.createEnvironment(nil, { libraries = { "base" }, readOnly = true }))
+		local sbNoStr = VM.forkEnvironment(VM.createEnvironment({ libraries = { "base" }, readOnly = true }))
 		local sbStrFn = assert(Ouro.load([[return ("abc"):upper()]], { name = "=sb_no_str", env = sbNoStr }))
 		sert.eq(pcall(sbStrFn), false)
 	end)
@@ -3563,15 +3581,14 @@ describe("Safety", function()
 			sert.eq(okSer, nil, "serialize case " .. tostring(idx))
 			expect(type(errSer) == "string", "serialize err case " .. tostring(idx))
 
-			local okDis, errDis = Ouro.Bytecode.disassemble(
-				badMod,
-				bit32.bor(
+			local okDis, errDis = Ouro.Bytecode.disassemble(badMod, {
+				flags = bit32.bor(
 					Ouro.Bytecode.DumpFlags.Code,
 					Ouro.Bytecode.DumpFlags.Locals,
 					Ouro.Bytecode.DumpFlags.Lines,
 					Ouro.Bytecode.DumpFlags.Types
-				)
-			)
+				),
+			})
 			sert.eq(okDis, nil, "disassemble case " .. tostring(idx))
 			expect(type(errDis) == "string", "disassemble err case " .. tostring(idx))
 
@@ -4885,7 +4902,7 @@ describe("Safety", function()
 		"blocks host function extraction escapes across table.unpack, table.remove, callbacks, iterators, debug.info, and cloneFunction",
 		function()
 			local Ouro = require("../")
-			local HostEnv = require("../src/VM/HostEnv")
+			local HostEnv = require("../src/VM/Internal/HostEnv")
 			local hostGetfenv = assert(HostEnv.getfenv)
 			local hostEnv = hostGetfenv(0)
 
@@ -5026,7 +5043,7 @@ describe("Safety", function()
 			sert.eq(mv4, 2)
 
 			-- 5. Nested host functions inside overrides mark env as needing host wrappers (even in unguarded Ouro.load)
-			local nestedEnv = VM.createEnvironment({ t0 = { hostGetfenv, g = hostGetfenv } })
+			local nestedEnv = VM.createEnvironment({ globals = { t0 = { hostGetfenv, g = hostGetfenv } } })
 			local fnNested = assert(Ouro.load(
 				[[
 				local a = t0[1]
@@ -5043,7 +5060,7 @@ describe("Safety", function()
 			for i = 1, 70 do
 				bigNest[i] = i
 			end
-			local bigEnv = VM.createEnvironment({ big = bigNest })
+			local bigEnv = VM.createEnvironment({ globals = { big = bigNest } })
 			sert.eq(type(bigEnv), "table")
 
 			-- 6. Read-only inheritHost proxy cannot be mutated via table.unpack(table.insert) + for-in
@@ -5101,7 +5118,7 @@ describe("Safety", function()
 					return debug.info(co, 0, "snf")
 				end
 			]],
-				{ env = VM.createEnvironment(nil, { libraries = { "base", "debug" } }) }
+				{ env = VM.createEnvironment({ libraries = { "base", "debug" } }) }
 			))
 			local probe = fnProbe()
 			local hostMain = coroutine.running()
@@ -5122,7 +5139,7 @@ describe("Safety", function()
 				resourceLimits = { maxStringLength = 10 },
 			})
 			local innerLoose = assert(sbLoose:load("return function() return tag, string.rep('x', 50) end"))()
-			local clonedTight = assert(VM.cloneFunction(innerLoose, sbTight.env))
+			local clonedTight = assert(VM.cloneFunction(innerLoose, { env = sbTight.env }))
 			local okCloneTight, errCloneTight = pcall(clonedTight)
 			sert.eq(okCloneTight, false)
 			expect(
@@ -5133,12 +5150,12 @@ describe("Safety", function()
 			-- Cloning from trusted (nil resourceLimits) into tight env also enforces target env limits
 			local sbTrusted = Ouro.sandbox({ preset = "trusted" })
 			local innerTrusted = assert(sbTrusted:load("return function() return string.rep('x', 50) end"))()
-			local clonedFromTrusted = assert(VM.cloneFunction(innerTrusted, sbTight.env))
+			local clonedFromTrusted = assert(VM.cloneFunction(innerTrusted, { env = sbTight.env }))
 			sert.eq(pcall(clonedFromTrusted), false)
 
 			-- Cloning from tight into balanced keeps tighter maxStringLength=10
 			local innerTight = assert(sbTight:load("return function() return string.rep('x', 50) end"))()
-			local clonedToBalanced = assert(VM.cloneFunction(innerTight, sbLoose.env))
+			local clonedToBalanced = assert(VM.cloneFunction(innerTight, { env = sbLoose.env }))
 			sert.eq(pcall(clonedToBalanced), false)
 		end
 	)
@@ -5578,7 +5595,7 @@ describe("Safety", function()
 	end)
 
 	test("handles PatternMatch CAP_POSITION backreference and NaN init without hanging", function()
-		local PatternMatch = require("../src/VM/PatternMatch")
+		local PatternMatch = require("../src/VM/Internal/PatternMatch")
 
 		sert.eq(PatternMatch.find("aaa", "()a%1"), nil)
 
@@ -6020,7 +6037,7 @@ end
 		sert.eq(gsubOut, "AB")
 
 		-- roProxy is frozen and resists rawset/table.clear
-		local roEnv = VM.createEnvironment({ x = 1 }, { readOnly = true, inheritHost = true })
+		local roEnv = VM.createEnvironment({ globals = { x = 1 }, readOnly = true, inheritHost = true })
 		sert.eq(table.isfrozen(roEnv), true)
 		local okRoRaw = pcall(rawset, roEnv, "hack", 1)
 		sert.eq(okRoRaw, false)
@@ -6165,7 +6182,7 @@ return tbl.gf
 
 			-- 1a. VOP_SETGLOBAL taint propagation (even when writer ctx already had needsHostWrappers = true)
 			do
-				local env = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local env = VM.createEnvironment({ libraries = { "base", "string" } })
 				local writer = assert(
 					Ouro.load("return function(getBox) SHARED = getBox() end", { env = env, resourceLimits = rl })
 				)()
@@ -6184,8 +6201,8 @@ return tbl.gf
 
 			-- 1b. VOP_SETTABLEKS taint propagation to another tracked env
 			do
-				local envA = VM.createEnvironment(nil, { libraries = { "base" } })
-				local envB = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local envA = VM.createEnvironment({ libraries = { "base" } })
+				local envB = VM.createEnvironment({ libraries = { "base", "string" } })
 				local readerB = assert(Ouro.load('return SHARED.rep("a", 100)', { env = envB, resourceLimits = rl }))
 				local writerA = assert(Ouro.load("local dst, box = ...; dst.SHARED = box", { env = envA }))
 				writerA(envB, { rep = string.rep })
@@ -6200,8 +6217,8 @@ return tbl.gf
 
 			-- 1c. rawset (both fcRawset fastcall and vmRawset) taint propagation to tracked env
 			for _, withLimits in { false, true } do
-				local envSrc = VM.createEnvironment(nil, { libraries = { "base" } })
-				local envDst = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local envSrc = VM.createEnvironment({ libraries = { "base" } })
+				local envDst = VM.createEnvironment({ libraries = { "base", "string" } })
 				local reader = assert(Ouro.load('return SHARED.rep("a", 100)', { env = envDst, resourceLimits = rl }))
 				local writerOpts: Types.LoadOptions = if withLimits
 					then { env = envSrc, resourceLimits = { maxTableSize = 32 } }
@@ -6239,7 +6256,7 @@ return tbl.gf
 
 			-- 2. Host iterator FORGLOOP, host __iter, and userdata.__index escape vectors
 			do
-				local env = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local env = VM.createEnvironment({ libraries = { "base", "string" } })
 				local hostGen = function(_s: any, idx: any): (number?, { rep: typeof(string.rep) }?)
 					if idx == nil then
 						return 1, { rep = string.rep }
@@ -6259,7 +6276,7 @@ return tbl.gf
 					tostring(errIter)
 				)
 
-				local envMm = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local envMm = VM.createEnvironment({ libraries = { "base", "string" } })
 				local iterable = setmetatable({}, {
 					__iter = function()
 						return hostGen, nil, nil
@@ -6275,14 +6292,14 @@ return tbl.gf
 				sert.eq(okMm, false)
 				expect(string.find(tostring(errMm), "string length limit exceeded", 1, true) ~= nil, tostring(errMm))
 
-				local envUd = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local envUd = VM.createEnvironment({ libraries = { "base", "string" } })
 				local udDirect =
 					assert(Ouro.load('local u = ...; return u.rep("a", 100)', { env = envUd, resourceLimits = rl }))
 				local okUd1, errUd1 = pcall(udDirect, hostUd)
 				sert.eq(okUd1, false)
 				expect(string.find(tostring(errUd1), "string length limit exceeded", 1, true) ~= nil, tostring(errUd1))
 
-				local envUd2 = VM.createEnvironment(nil, { libraries = { "base", "string" } })
+				local envUd2 = VM.createEnvironment({ libraries = { "base", "string" } })
 				local udNested = assert(
 					Ouro.load(
 						'local u = ...; local b = u.box; return b.rep("a", 100)',
@@ -6399,7 +6416,7 @@ return tbl.gf
 					string.find(tostring(errGsub), "pattern complexity limit exceeded", 1, true) ~= nil,
 					tostring(errGsub)
 				)
-				sert.eq(Ouro.VM.classifyError(errGsub), "pattern")
+				sert.eq(Ouro.classifyError(errGsub), "pattern")
 			end
 
 			-- 7. table.insert sparse huge position under maxTableSize
@@ -6408,7 +6425,7 @@ return tbl.gf
 					Ouro.run('local t = {}; table.insert(t, 1000000, "x")', { resourceLimits = { maxTableSize = 10 } })
 				sert.eq(okIns, false)
 				expect(string.find(tostring(errIns), "table size limit exceeded", 1, true) ~= nil, tostring(errIns))
-				sert.eq(Ouro.VM.classifyError(errIns), "memory")
+				sert.eq(Ouro.classifyError(errIns), "memory")
 			end
 
 			-- 10. execConcat maxMemoryBytes pre-check without maxStringLength (both 3-op and 2-op paths)
@@ -6419,7 +6436,7 @@ return tbl.gf
 				)
 				sert.eq(okCat3, false)
 				expect(string.find(tostring(errCat3), "memory limit exceeded", 1, true) ~= nil, tostring(errCat3))
-				sert.eq(Ouro.VM.classifyError(errCat3), "memory")
+				sert.eq(Ouro.classifyError(errCat3), "memory")
 
 				local okCat2, errCat2 = Ouro.run(
 					'local s = string.rep("x", 600); return s .. s',
@@ -6427,7 +6444,7 @@ return tbl.gf
 				)
 				sert.eq(okCat2, false)
 				expect(string.find(tostring(errCat2), "memory limit exceeded", 1, true) ~= nil, tostring(errCat2))
-				sert.eq(Ouro.VM.classifyError(errCat2), "memory")
+				sert.eq(Ouro.classifyError(errCat2), "memory")
 			end
 		end
 	)
@@ -6435,7 +6452,7 @@ end)
 
 describe("Regression hardening: sandbox taint, verifier, limits, fork, and global abort", function()
 	local Ouro = require("../")
-	local Verifier = require("../src/VM/Verifier")
+	local Verifier = require("../src/VM/Internal/Verifier")
 	local Opcodes = BytecodeDefs.Opcodes
 	local Captures = BytecodeDefs.Captures
 
@@ -6522,7 +6539,7 @@ describe("Regression hardening: sandbox taint, verifier, limits, fork, and globa
 		end
 	)
 
-	test("Verifier and VM.load reject crafted LCT_VAL + LOP_SETUPVAL (direct and transitive LCT_UPVAL)", function()
+	test("Verifier and Ouro.load reject crafted LCT_VAL + LOP_SETUPVAL (direct and transitive LCT_UPVAL)", function()
 		-- 1. Direct: parent captures slot 0 by LCT_VAL, child writes upvalue 0 via LOP_SETUPVAL
 		local directMod: any = {
 			version = Tags.LBC_VERSION_TARGET,
@@ -6580,7 +6597,7 @@ describe("Regression hardening: sandbox taint, verifier, limits, fork, and globa
 			string.find(tostring(errDirectBin), "cannot capture mutated upvalue by value", 1, true) ~= nil,
 			tostring(errDirectBin)
 		)
-		local loadedDirect, loadErrDirect = VM.load(directBin, { mode = "binary" })
+		local loadedDirect, loadErrDirect = Ouro.load(directBin, { mode = "binary" })
 		sert.eq(loadedDirect, nil)
 		expect(
 			string.find(tostring(loadErrDirect), "cannot capture mutated upvalue by value", 1, true) ~= nil,
@@ -6661,7 +6678,7 @@ describe("Regression hardening: sandbox taint, verifier, limits, fork, and globa
 			string.find(tostring(errTransBin), "cannot capture mutated upvalue by value", 1, true) ~= nil,
 			tostring(errTransBin)
 		)
-		local loadedTrans, loadErrTrans = VM.load(transBin, { mode = "binary" })
+		local loadedTrans, loadErrTrans = Ouro.load(transBin, { mode = "binary" })
 		sert.eq(loadedTrans, nil)
 		expect(
 			string.find(tostring(loadErrTrans), "cannot capture mutated upvalue by value", 1, true) ~= nil,

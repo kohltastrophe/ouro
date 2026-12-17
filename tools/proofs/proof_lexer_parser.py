@@ -53,8 +53,8 @@ def prove_position_offset_bijection() -> str:
     """Theorem 4.1: Exhaustive proof of offset(position(off)) == off and strict monotonicity
     across EVERY byte sequence up to length 6 over {'a', '\\n', '\\r', '\\0', 0xC3, 0xA9}."""
     # Static obligations tying the proof model to Diagnostics.luau and Parser.luau:
-    diag_src = (ROOT / "src/Diagnostics.luau").read_text()
-    parser_src = (ROOT / "src/Parser.luau").read_text()
+    diag_src = (ROOT / "src/Internal/Diagnostics.luau").read_text()
+    parser_src = (ROOT / "src/Internal/Parser.luau").read_text()
     assert "return idx - 1, offset - ls[idx]" in diag_src, "Diagnostics.position drifted from 0-based (line, col)"
     assert "offset >= 0 and offset <= #self.source" in parser_src, "Parser Result:position missing bounds check"
     assert "s + col <= (if ls[line + 2] then ls[line + 2] - 1 else #self.source)" in parser_src, (
@@ -92,7 +92,7 @@ def prove_position_offset_bijection() -> str:
 
 
 def prove_lossless_partition_algebra() -> str:
-    """Theorem 4.2: Lossless token tape partition invariants coupled to src/Lexer.luau and src/Parser.luau.
+    """Theorem 4.2: Lossless token tape partition invariants coupled to src/Internal/Lexer.luau and src/Internal/Parser.luau.
 
     Static source obligations:
       (1) Lexer.retainTail appends Token.Unparsed from `tape.finishes[tape.count]` (or 0) to `self.length`
@@ -104,11 +104,11 @@ def prove_lossless_partition_algebra() -> str:
     Combined with exhaustive partition verification over all cut-point masks and cancellation tails
     for lengths 0..10, any tape satisfying these invariants reconstructs `src` byte-for-byte.
     """
-    lexer_src = (ROOT / "src/Lexer.luau").read_text(encoding="utf-8")
-    parser_src = (ROOT / "src/Parser.luau").read_text(encoding="utf-8")
+    lexer_src = (ROOT / "src/Internal/Lexer.luau").read_text(encoding="utf-8")
+    parser_src = (ROOT / "src/Internal/Parser.luau").read_text(encoding="utf-8")
 
     m_tail = re.search(r"function Lexer\.retainTail\((.*?)\nend\b", lexer_src, re.S)
-    assert m_tail, "could not locate Lexer.retainTail in src/Lexer.luau"
+    assert m_tail, "could not locate Lexer.retainTail in src/Internal/Lexer.luau"
     tail_body = m_tail.group(1)
     assert "tape.finishes[tape.count]" in tail_body and "Token.Unparsed, first, self.length" in tail_body, (
         "Lexer.retainTail drifted from contiguous Unparsed tail recording"
@@ -121,7 +121,7 @@ def prove_lossless_partition_algebra() -> str:
     assert "lex:retainTail()" in parser_src, "Parser.run must call lex:retainTail() on completion/cancellation"
 
     m_recon = re.search(r"function Result\.reconstruct\((.*?)\nend\b", parser_src, re.S)
-    assert m_recon, "could not locate Result.reconstruct in src/Parser.luau"
+    assert m_recon, "could not locate Result.reconstruct in src/Internal/Parser.luau"
     recon_body = m_recon.group(1)
     assert 'assert(tape.starts[i] == cur, "lossless tape has a gap or overlap")' in recon_body, (
         "Result.reconstruct missing contiguous start invariant assertion"

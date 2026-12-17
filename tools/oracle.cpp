@@ -28,8 +28,6 @@ static const std::unordered_set<std::string> kGrammarFlags = {
     "LuauExportValueSyntax",
     "LuauNoInline",
     "DebugLuauUserDefinedClasses",
-    "LuauAllowGlobalDeclarationToBeCalledClass",
-    "LuauSingleTypeOptionalPackReturnsAttributeParens",
     "LuauExperimentalIfLocalSyntax",
     "LuauExperimentalWhileLocalSyntax",
     "LuauDeclarationFixCrashOnBadUnicode",
@@ -252,7 +250,7 @@ int main(int argc,char** argv){
     }
     if(profile!="upstream"&&profile!="studio"&&profile!="experimental"){std::cerr<<"unknown profile\n";return 2;}
     for(auto f=Luau::FValue<bool>::list;f;f=f->next)if(profile=="experimental"&&(kGrammarFlags.count(f->name)||std::strcmp(f->name,"LuauExperimentalIfLocalAnalysis")==0||std::strcmp(f->name,"LuauExperimentalWhileLocalAnalysis")==0))f->value=true;
-    if(profile=="studio")for(auto f=Luau::FValue<bool>::list;f;f=f->next)if(std::strcmp(f->name,"LuauSolverV2")==0||std::strcmp(f->name,"LuauSingleTypeOptionalPackReturnsAttributeParens")==0||std::strcmp(f->name,"LuauAllowGlobalDeclarationToBeCalledClass")==0)f->value=true;
+    if(profile=="studio")for(auto f=Luau::FValue<bool>::list;f;f=f->next)if(std::strcmp(f->name,"LuauSolverV2")==0)f->value=true;
     // Studio grammar profile requires separate engine validation.
     for(auto& override:overrides){auto equals=override.find('=');if(equals==std::string::npos){std::cerr<<"expected --flag NAME=true|false\n";return 2;}auto name=override.substr(0,equals),value=override.substr(equals+1);bool found=false;for(auto f=Luau::FValue<bool>::list;f;f=f->next)if(name==f->name){f->value=value=="true";found=true;}if(!found||(value!="true"&&value!="false")){std::cerr<<"invalid flag override\n";return 2;}}
     for(auto& override:intOverrides){auto equals=override.find('=');if(equals==std::string::npos){std::cerr<<"expected --int NAME=VALUE\n";return 2;}auto name=override.substr(0,equals),value=override.substr(equals+1);bool found=false;for(auto f=Luau::FValue<int>::list;f;f=f->next)if(name==f->name){f->value=std::stoi(value);found=true;}if(!found){std::cerr<<"invalid int override\n";return 2;}}

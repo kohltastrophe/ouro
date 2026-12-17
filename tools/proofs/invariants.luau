@@ -3,13 +3,13 @@
 -- Runs under both interpreter (`luau`) and native codegen (`luau --codegen`).
 
 local Bytecode = require("../../src/Bytecode")
-local BytecodeCodec = require("../../src/BytecodeCodec")
-local BytecodeDefs = require("../../src/BytecodeDefs")
-local BytecodeDisassembler = require("../../src/BytecodeDisassembler")
-local Compiler = require("../../src/Compiler")
-local HostEnv = require("../../src/VM/HostEnv")
+local BytecodeCodec = require("../../src/Internal/BytecodeCodec")
+local BytecodeDefs = require("../../src/Internal/BytecodeDefs")
+local BytecodeDisassembler = require("../../src/Internal/BytecodeDisassembler")
+local Compiler = require("../../src/Internal/Compiler")
+local HostEnv = require("../../src/VM/Internal/HostEnv")
 local Ouro = require("../../")
-local Parser = require("../../src/Parser")
+local Parser = require("../../src/Internal/Parser")
 local VM = require("../../src/VM")
 
 local Opcodes = BytecodeDefs.Opcodes
@@ -115,7 +115,7 @@ end)
 
 checkTheorem("LIVE-2b Host wrapper isolation across cross-context VM calls & returns", function()
 	local env1 = VM.createEnvironment()
-	local env2 = VM.createEnvironment({ box = { fn = hostGetfenv } })
+	local env2 = VM.createEnvironment({ globals = { box = { fn = hostGetfenv } } })
 	local f1 = assert(Ouro.load("return function(b) return b.fn, b.fn(0) end", { env = env1 }))()
 	local f2 = assert(Ouro.load("return function(cb) return cb(box) end", { env = env2 }))()
 	local ok, fn2, env02 = pcall(f2, f1)
@@ -232,7 +232,7 @@ checkTheorem("LIVE-7 VOP_SETTABLEKS and VOP_SETGLOBAL report exact line in ungua
 	local ok1, err1 = pcall(fn1)
 	assert(not ok1 and string.find(tostring(err1), ":5:", 1, true) ~= nil, "SETTABLEKS wrong line: " .. tostring(err1))
 
-	local roEnv = VM.createEnvironment(nil, { readOnly = true })
+	local roEnv = VM.createEnvironment({ readOnly = true })
 	local src2 = "local a = 1\nlocal b = 2\nlocal c = 3\nmyGlob = 42\n"
 	local fn2 = assert(Ouro.load(src2, { name = "=setglob_line", env = roEnv }))
 	local ok2, err2 = pcall(fn2)
@@ -256,11 +256,11 @@ checkTheorem("LIVE-9 BytecodeDisassembler rejects unbounded/non-finite proto.nup
 	proto.nups = 1e9
 	proto.upvalues = {}
 	local mod = makeModule(proto)
-	local out, err = BytecodeDisassembler.disassemble(mod, Bytecode.DumpFlags.Locals)
+	local out, err = BytecodeDisassembler.disassemble(mod, { flags = Bytecode.DumpFlags.Locals })
 	assert(out == nil and err ~= nil, "Disassembler accepted nups = 1e9 without error!")
 
 	proto.nups = math.huge
-	local out2, err2 = BytecodeDisassembler.disassemble(mod, Bytecode.DumpFlags.Locals)
+	local out2, err2 = BytecodeDisassembler.disassemble(mod, { flags = Bytecode.DumpFlags.Locals })
 	assert(out2 == nil and err2 ~= nil, "Disassembler accepted nups = math.huge without error!")
 end)
 
@@ -613,7 +613,7 @@ checkTheorem("LIVE-21 coroutine.yield across threaded frames, metamethods, and t
 	assert(mixedRes == 40 and linesHit >= 5, "mixed threaded->bytecode call chain failed: " .. tostring(mixedRes))
 end)
 
-checkTheorem("LIVE-22 Dead-closure DCE respects maxMemoryBytes and live upvalue captures", function()
+checkTheorem("LIVE-22 Closure allocation respects maxMemoryBytes and live upvalue captures", function()
 	local okMem, errMem = Ouro.run(
 		[[
 		local total = 0
@@ -668,7 +668,7 @@ checkTheorem("LIVE-23 Cross-mode upvalue boxing isolates bytecode and threaded f
 		{ optimizationLevel = 2 }
 	))
 	local thOuter = assert(VM.loadBytecode(outerBc))()
-	local dispOuter = assert(VM.cloneFunction(thOuter, nil, {
+	local dispOuter = assert(VM.cloneFunction(thOuter, {
 		onLine = function() end,
 	}))
 	assert(dispOuter() == 42, "Dispatch LCT_UPVAL/DUPCLOSURE on unboxed upval failed")
@@ -707,7 +707,7 @@ checkTheorem("LIVE-24 runBytecodeSubframe propagates host-wrapper taint to clean
 end)
 
 checkTheorem("LIVE-25 Verifier rejects LCT_VAL+SETUPVAL (direct/transitive) and malformed FORGPREP*", function()
-	local Verifier = require("../../src/VM/Verifier")
+	local Verifier = require("../../src/VM/Internal/Verifier")
 	local Captures = BytecodeDefs.Captures
 
 	-- Direct LCT_VAL + LOP_SETUPVAL
@@ -827,8 +827,8 @@ checkTheorem("LIVE-25 Verifier rejects LCT_VAL+SETUPVAL (direct/transitive) and 
 		not okT and string.find(tostring(errT), "cannot capture mutated upvalue by value", 1, true) ~= nil,
 		"transitive LCT_VAL+SETUPVAL not rejected: " .. tostring(errT)
 	)
-	local loadedT = VM.load(transBin, { mode = "binary" })
-	assert(loadedT == nil, "VM.load accepted transitive LCT_VAL+SETUPVAL binary")
+	local loadedT = Ouro.load(transBin, { mode = "binary" })
+	assert(loadedT == nil, "Ouro.load accepted transitive LCT_VAL+SETUPVAL binary")
 
 	-- Backward and non-FORGLOOP FORGPREP* targets
 	for _, op in { Opcodes.LOP_FORGPREP_INEXT, Opcodes.LOP_FORGPREP_NEXT, Opcodes.LOP_FORGPREP } do
@@ -975,6 +975,43 @@ checkTheorem("LIVE-28 Host numeric-for step==0 budget, float-step exactness, and
 	assert(
 		okNan and iRes == 4 and jRes == 3,
 		"WhileScan NaN parity mismatch: " .. tostring(iRes) .. "," .. tostring(jRes)
+	)
+end)
+
+checkTheorem("LIVE-29 Tier-1 Direct Ouro.load deoptimizes on math mutation, setfenv, and rawset(_G)", function()
+	local fn = assert(Ouro.load([[
+		local function calc(n)
+			local s = 0
+			for i = 1, n do
+				s += math.abs(-i)
+			end
+			return s
+		end
+		local before = calc(5)
+		math = { abs = function(x) return x * 2 end }
+		local afterMath = calc(3)
+		rawset(_G, "math", { abs = function(x) return -x * 3 end })
+		local afterRawset = calc(3)
+		local function readTag()
+			return TAG
+		end
+		TAG = "orig"
+		local beforeEnv = readTag()
+		setfenv(readTag, { TAG = "swapped" })
+		local afterEnv = readTag()
+		return before, afterMath, afterRawset, beforeEnv, afterEnv
+	]]))
+	local before, afterMath, afterRawset, beforeEnv, afterEnv = fn()
+	assert(
+		before == 15 and afterMath == -12 and afterRawset == 18 and beforeEnv == "orig" and afterEnv == "swapped",
+		string.format(
+			"Direct policyEpoch deopt mismatch: %s, %s, %s, %s, %s",
+			tostring(before),
+			tostring(afterMath),
+			tostring(afterRawset),
+			tostring(beforeEnv),
+			tostring(afterEnv)
+		)
 	)
 end)
 

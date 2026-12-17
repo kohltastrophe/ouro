@@ -1,5 +1,7 @@
 --!strict
 local Ouro = require("../../")
+local OuroSrc = require("../../src")
+assert(Ouro == OuroSrc)
 
 local options: Ouro.ParseOptions = {
 	profile = "studio",
@@ -10,7 +12,6 @@ local options: Ouro.ParseOptions = {
 	recursionLimit = 512,
 	typeLengthLimit = 512,
 	errorLimit = 50,
-	noErrorLimit = false,
 	checkpointInterval = 2048,
 	checkpoint = function(byteOffset: number): boolean?
 		return byteOffset >= 0
@@ -28,6 +29,14 @@ local flags: Ouro.GrammarFlags = {
 
 local result: Ouro.ParseResult = Ouro.parse("local x: number = 1", options)
 local astTree: Ouro.AstTable? = Ouro.Ast.toTables(result)
+local astTreeMethod: Ouro.AstTable? = result:toTables()
+local printOpts: Ouro.PrintOptions = { indent = "\t", newline = "\n", compact = false }
+local printedFromResult: string = Ouro.Ast.print(result, printOpts)
+local printedFromMethod: string = result:print(printOpts)
+local printedFromTree: string = if astTree ~= nil then Ouro.Ast.print(astTree, { compact = true }) else ""
+assert(
+	#printedFromResult > 0 and printedFromMethod == printedFromResult and #printedFromTree > 0 and astTreeMethod ~= nil
+)
 local topExpr: Ouro.ParseResult = Ouro.parseExpression("1 + 2", options)
 local topType: Ouro.ParseResult = Ouro.parseType("number?", options)
 local studioFlags: Ouro.ResolvedFlags = Ouro.Profiles.resolve("studio")
@@ -132,6 +141,71 @@ local encoderTbl: Ouro.BytecodeEncoder = {
 local decoderTbl: Ouro.BytecodeDecoder = {
 	decode = function(_self: any, _code: { number }) end,
 }
+type StatefulCodec = {
+	xorKey: number,
+	calls: number,
+	encode: (self: StatefulCodec, code: { number }) -> (),
+	decode: (self: StatefulCodec, code: { number }) -> (),
+}
+local StatefulCodec = {}
+StatefulCodec.__index = StatefulCodec
+function StatefulCodec.new(xorKey: number): StatefulCodec
+	return setmetatable({ xorKey = xorKey, calls = 0 }, StatefulCodec) :: any
+end
+function StatefulCodec.encode(self: StatefulCodec, code: { number })
+	self.calls += 1
+	for i = 1, #code do
+		code[i] = bit32.bxor(code[i], self.xorKey)
+	end
+end
+function StatefulCodec.decode(self: StatefulCodec, code: { number })
+	self.calls += 1
+	for i = 1, #code do
+		code[i] = bit32.bxor(code[i], self.xorKey)
+	end
+end
+local statefulCodec: StatefulCodec = StatefulCodec.new(0x5A)
+local statefulEncoder: Ouro.BytecodeEncoder = statefulCodec
+local statefulDecoder: Ouro.BytecodeDecoder = statefulCodec
+local methodCodec = { xorKey = 0x25 }
+function methodCodec:encode(code: { number })
+	for i = 1, #code do
+		code[i] = bit32.bxor(code[i], self.xorKey)
+	end
+end
+function methodCodec:decode(code: { number })
+	for i = 1, #code do
+		code[i] = bit32.bxor(code[i], self.xorKey)
+	end
+end
+local methodEncoder: Ouro.BytecodeEncoder = methodCodec
+local methodDecoder: Ouro.BytecodeDecoder = methodCodec
+local inlineStatefulEncoder: Ouro.BytecodeEncoder = {
+	xorKey = 0x33,
+	encode = function(self: { xorKey: number }, code: { number })
+		for i = 1, #code do
+			code[i] = bit32.bxor(code[i], self.xorKey)
+		end
+	end,
+}
+local inlineStatefulDecoder: Ouro.BytecodeDecoder = {
+	xorKey = 0x33,
+	decode = function(self: { xorKey: number }, code: { number })
+		for i = 1, #code do
+			code[i] = bit32.bxor(code[i], self.xorKey)
+		end
+	end,
+}
+local statefulBin = assert(Ouro.compile("return 21 + 21", { encoder = statefulEncoder }))
+assert(Ouro.Bytecode.verify(statefulBin, statefulDecoder))
+local statefulLoaded = assert(Ouro.load(statefulBin, { mode = "binary", decoder = statefulDecoder }))
+assert(statefulLoaded() == 42 and statefulCodec.calls >= 3)
+local inlineBin = assert(Ouro.compile("return 40 + 2", { encoder = inlineStatefulEncoder }))
+local inlineLoaded = assert(Ouro.load(inlineBin, { mode = "binary", decoder = inlineStatefulDecoder }))
+assert(inlineLoaded() == 42)
+local methodBin = assert(Ouro.compile("return 20 + 22", { encoder = methodEncoder }))
+local methodLoaded = assert(Ouro.load(methodBin, { mode = "binary", decoder = methodDecoder }))
+assert(methodLoaded() == 42)
 local compileOptions: Ouro.CompileOptions = {
 	optimizationLevel = 2,
 	debugLevel = 2,
@@ -145,7 +219,7 @@ local compileOptions: Ouro.CompileOptions = {
 		return constTag
 	end,
 	flags = compilerFlags,
-	parseOptions = options,
+	parse = options,
 	maxInstructions = 2_000_000,
 	allowDirectives = false,
 }
@@ -164,9 +238,6 @@ local bytecode = assert(maybeBytecode, compileErr)
 local maybeFromAst, astCompileErr = Ouro.compile(result, compileOptions)
 local bytecodeFromAst = assert(maybeFromAst, astCompileErr)
 local compileRes: Ouro.CompileResult = Ouro.compileResult("return 40 + 2", compileOptions)
-local directCompRes: Ouro.CompileResult = Ouro.Compiler.compileResult("return 1")
-local directCompBc, directCompErr = Ouro.Compiler.compile("return 1")
-assert(directCompRes.status == "ok" and assert(directCompBc, directCompErr) ~= "")
 local compiledProtoMod, compiledProtoErr = Ouro.Compiler.compileProto(result, { optimizationLevel = 1 })
 local builder: Ouro.BytecodeBuilder? = compileRes.builder
 local errBc: string = Ouro.Bytecode.encodeError(":1: test error")
@@ -219,9 +290,11 @@ local _absBuiltin: number = Ouro.Bytecode.Builtins.LBF_MATH_ABS
 local decoderFn: Ouro.BytecodeDecoder = function(op: number): number
 	return op
 end
-local disasmTextOpt: string?, disasmErr: string? = Ouro.Bytecode.disassemble(bytecode, Ouro.Bytecode.DumpFlags.Code)
+local disasmTextOpt: string?, disasmErr: string? =
+	Ouro.Bytecode.disassemble(bytecode, { flags = Ouro.Bytecode.DumpFlags.Code })
 local disasmText: string = assert(disasmTextOpt, disasmErr)
-local disasmDecoded: string = assert(Ouro.Bytecode.disassemble(bytecode, Ouro.Bytecode.DumpFlags.Code, nil, decoderFn))
+local disasmDecoded: string =
+	assert(Ouro.Bytecode.disassemble(bytecode, { flags = Ouro.Bytecode.DumpFlags.Code, decoder = decoderFn }))
 assert(#disasmDecoded > 0)
 local protoModule: Ouro.ProtoModule = assert(Ouro.Bytecode.deserialize(bytecode))
 local verifyOk: boolean, verifyErr: string? = Ouro.Bytecode.verify(bytecode)
@@ -243,19 +316,20 @@ local resLimits: Ouro.ResourceLimits = {
 	maxPatternSteps = 100_000,
 	maxMemoryBytes = 16_777_216,
 }
-local defaultResLimits: Ouro.ResourceLimits = Ouro.VM.DEFAULT_RESOURCE_LIMITS
+local defaultResLimits: Ouro.ResourceLimits? = Ouro.PRESETS.balanced.resourceLimits
 local optOutLoadOpts: Ouro.LoadOptions = {
 	instructionLimit = 1000,
 	resourceLimits = false,
 }
-assert(defaultResLimits.maxStringLength ~= nil and optOutLoadOpts.resourceLimits == false)
+assert(defaultResLimits ~= nil and defaultResLimits.maxStringLength ~= nil and optOutLoadOpts.resourceLimits == false)
 local envOpts: Ouro.EnvironmentOptions = {
+	globals = { helper = 1 },
 	inheritHost = false,
 	libraries = { "base", "math", "string", "table", "buffer" },
 	readOnly = true,
 	resourceLimits = resLimits,
 }
-local sandboxEnv = Ouro.VM.forkEnvironment(Ouro.VM.createEnvironment(nil, envOpts))
+local sandboxEnv = Ouro.VM.forkEnvironment(Ouro.VM.createEnvironment(envOpts))
 local presetName: Ouro.SandboxPreset = "balanced"
 local presetCfg: Ouro.SandboxPresetConfig = Ouro.PRESETS[presetName]
 local strictPresetCfg: Ouro.SandboxPresetConfig = Ouro.PRESETS.strict
@@ -277,8 +351,8 @@ local sandboxOpts: Ouro.SandboxOptions = {
 local sb: Ouro.Sandbox = Ouro.sandbox(sandboxOpts)
 local sbRunOk: boolean, sbRunRes: any = sb:run("return answer + 2")
 local sbEvalOk: boolean, sbEvalRes: any = sb:eval("answer + 2")
-local sbLoadOpts: Ouro.SandboxLoadOptions = { name = "=sb_api", instructionLimit = false }
-local sbEvalOpts: Ouro.SandboxEvalOptions = { name = "=sb_eval_api", mode = "text", instructionLimit = false }
+local sbLoadOpts: Ouro.SandboxLoadOptions = { name = "=sb_api", instructionLimit = false, interrupt = false }
+local sbEvalOpts: Ouro.SandboxEvalOptions = { name = "=sb_eval_api", instructionLimit = false, onCall = false }
 local sbRunArgsOk: boolean, sbRunArgsVal: any = sb:run("local a, b = ...; return a + b", sbLoadOpts, 1, 2)
 local sbEvalArgsOk: boolean, sbEvalArgsVal: any = sb:eval("1 + ...", sbEvalOpts, 1)
 local parsedChunk: Ouro.ChunkInput = result
@@ -302,32 +376,21 @@ local evalOpts: Ouro.EvalOptions = {
 	preset = "strict",
 	globals = { x = 21 },
 	name = "=eval_api",
-	mode = "auto",
 }
 local runOk: boolean, runVal: any = Ouro.run("return x * 2", runOpts)
 local evalOk: boolean, evalVal: any = Ouro.eval("x * 2", evalOpts)
-local vmRunOk: boolean, vmRunVal: any = Ouro.VM.run("return x * 2", runOpts)
-local vmEvalOk: boolean, vmEvalVal: any = Ouro.VM.eval("x * 2", evalOpts)
-local vmBox: Ouro.Sandbox = Ouro.VM.sandbox(sandboxOpts)
-local vmLoadedFn, vmLoadErr = Ouro.VM.load("return 42")
+local topLoadedFn, topLoadErr = Ouro.load("return 42")
+assert(assert(topLoadedFn, topLoadErr)() == 42)
+local errKind: Ouro.ErrorKind = Ouro.classifyError("instruction limit exceeded")
 assert(
-	vmRunOk
-		and vmRunVal == 42
-		and vmEvalOk
-		and vmEvalVal == 42
-		and vmBox.preset == "balanced"
-		and assert(vmLoadedFn, vmLoadErr)() == 42
-)
-local errKind: Ouro.ErrorKind = Ouro.VM.classifyError("instruction limit exceeded")
-assert(
-	Ouro.VM.classifyError("Parse cancelled") == "cancelled"
-		and Ouro.VM.classifyError("Exceeded allowed recursion depth") == "syntax"
-		and Ouro.VM.classifyError("Reached error limit") == "syntax"
-		and Ouro.VM.classifyError("Out of local registers") == "compile"
-		and Ouro.VM.classifyError("Out of upvalue registers") == "compile"
-		and Ouro.VM.classifyError("Out of registers") == "compile"
-		and Ouro.VM.classifyError("Exceeded closure limit") == "compile"
-		and Ouro.VM.classifyError("Exceeded userdata type limit in the compilation options") == "compile"
+	Ouro.classifyError("Parse cancelled") == "cancelled"
+		and Ouro.classifyError("Exceeded allowed recursion depth") == "syntax"
+		and Ouro.classifyError("Reached error limit") == "syntax"
+		and Ouro.classifyError("Out of local registers") == "compile"
+		and Ouro.classifyError("Out of upvalue registers") == "compile"
+		and Ouro.classifyError("Out of registers") == "compile"
+		and Ouro.classifyError("Exceeded closure limit") == "compile"
+		and Ouro.classifyError("Exceeded userdata type limit in the compilation options") == "compile"
 )
 local disOpts: Ouro.DisassembleOptions = { flags = Ouro.Bytecode.DumpFlags.Code }
 local disOptOut, disOptErr = Ouro.Bytecode.disassemble(assert(compileRes.bytecode), disOpts)
@@ -414,8 +477,15 @@ local loadOptions: Ouro.LoadOptions = {
 }
 local fn, loadErr = Ouro.load("local a = ...; return a + 1", loadOptions)
 local checkedFn = assert(fn, loadErr)
-local binFn = assert(Ouro.VM.loadBytecode(bytecode, { name = "=bin_api", env = sandboxEnv }))
-local protoFn = assert(Ouro.VM.loadProto(assert(compiledProtoMod, compiledProtoErr), { name = "=proto_api" }))
+local binLoadOpts: Ouro.BytecodeLoadOptions = { name = "=bin_api", env = sandboxEnv, mode = "binary" }
+local binFn = assert(Ouro.VM.loadBytecode(bytecode, binLoadOpts))
+local protoLoadOpts: Ouro.ProtoLoadOptions = { name = "=proto_api", mode = "auto" }
+local protoFn = assert(Ouro.VM.loadProto(assert(compiledProtoMod, compiledProtoErr), protoLoadOpts))
+local compileProtoOpts: Ouro.CompileProtoOptions = { optimizationLevel = 2, debugLevel = 1 }
+local compiledProto2, compiledProtoErr2 = Ouro.Compiler.compileProto("return 42", compileProtoOpts)
+local asciiTokName: string? = Ouro.Tokens.names[61]
+local retTokName: string? = Ouro.Tokens.names[Ouro.Tokens.ReservedReturn]
+assert(compiledProto2 ~= nil and compiledProtoErr2 == nil and asciiTokName == nil and retTokName == "ReservedReturn")
 local covBc = assert(Ouro.compile("return 1", { coverageLevel = 1 }))
 local covFn = assert(Ouro.VM.loadBytecode(covBc, { name = "=cov_api" }))
 local covRes = covFn()
@@ -425,7 +495,7 @@ local upvFactory = assert(Ouro.load("local v = ...; return function() return v e
 local upvFn = upvFactory(7)
 local upvs: { Ouro.UpvalueInfo } = assert(Ouro.VM.getUpvalues(upvFn))
 local setUpvOk: boolean = Ouro.VM.setUpvalue(upvFn, 1, 9)
-local clonedUpvFn = assert(Ouro.VM.cloneFunction(upvFn, sandboxEnv, { instructionLimit = 500 }))
+local clonedUpvFn = assert(Ouro.VM.cloneFunction(upvFn, { env = sandboxEnv, instructionLimit = 500 }))
 assert(
 	compileRes.status == "ok"
 		and #bytecodeFromAst > 0

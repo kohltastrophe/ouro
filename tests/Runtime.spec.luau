@@ -1,7 +1,7 @@
 --!strict
 -- Runtime grammar regression and property tests derived from Luau 0.749 MIT-licensed parser behavior.
 local Ast = require("../src/Ast")
-local Parser = require("../src/Parser")
+local Parser = require("../src/Internal/Parser")
 local sert = require("@sert") :: any
 
 local describe = sert.describe

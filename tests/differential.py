@@ -121,7 +121,7 @@ def main():
 local cases={%s}
 ''' % ',\n'.join(rows)
     if args.lex:
-        script+='''local Lexer=require("../../src/Lexer")
+        script+='''local Lexer=require("../../src/Internal/Lexer")
 for _,case in cases do
  local lexer=Lexer.new(case.source,{profile=case.profile,lossless=true});local tokens={}
  repeat local kind=lexer:next();tokens[#tokens+1]={kind=kind,start=lexer.start,finish=lexer.finish} until kind==0
@@ -136,9 +136,9 @@ end
 '''
     elif args.compile:
         compare_dumps = not args.fixtures and not args.upstream_fixtures
-        script+='''local Compiler=require("../../src/Compiler")
-local BytecodeCodec=require("../../src/BytecodeCodec")
-local BytecodeBuilder=require("../../src/BytecodeBuilder")
+        script+='''local Compiler=require("../../src/Internal/Compiler")
+local BytecodeCodec=require("../../src/Internal/BytecodeCodec")
+local BytecodeBuilder=require("../../src/Internal/BytecodeBuilder")
 local Profiles=require("../../src/Profiles")
 local COMPARE_DUMPS=''' + ('true' if compare_dumps else 'false') + '''
 local DUMP_FLAGS=bit32.bor(BytecodeBuilder.DumpFlags.Code,BytecodeBuilder.DumpFlags.Lines,BytecodeBuilder.DumpFlags.Locals,BytecodeBuilder.DumpFlags.Remarks,BytecodeBuilder.DumpFlags.Types,BytecodeBuilder.DumpFlags.Constants)
@@ -163,7 +163,7 @@ for _,case in cases do
   local cflags=compilerFlags(case.flags)
   local row={name=case.name}
   for _,opt in {0,1,2} do
-   local res=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,dumpFlags=if COMPARE_DUMPS then DUMP_FLAGS else nil,flags=cflags,parseOptions=parseOpts})
+   local res=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,dumpFlags=if COMPARE_DUMPS then DUMP_FLAGS else nil,flags=cflags,parse=parseOpts})
    local wireBc=res.bytecode or BytecodeCodec.encodeError(res.error or "compile error")
    local k="O"..tostring(opt)
    if COMPARE_DUMPS then
@@ -183,8 +183,8 @@ for _,case in cases do
 end
 '''
     elif args.vm:
-        script+='''local Compiler=require("../../src/Compiler")
-local BytecodeCodec=require("../../src/BytecodeCodec")
+        script+='''local Compiler=require("../../src/Internal/Compiler")
+local BytecodeCodec=require("../../src/Internal/BytecodeCodec")
 local VM=require("../../src/VM")
 local Profiles=require("../../src/Profiles")
 local function grammarFlags(flags)
@@ -207,17 +207,17 @@ for _,case in cases do
   local compileFlags=compilerFlags(case.flags)
   local row={name=case.name}
   for _,opt in {0,1,2} do
-   local cr=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,flags=compileFlags,parseOptions=parseOpts})
+   local cr=Compiler.compileResult(case.source,{optimizationLevel=opt,debugLevel=1,flags=compileFlags,parse=parseOpts})
    local bc=cr.bytecode or BytecodeCodec.encodeError(cr.error or "compile error")
    local outLines={}
-   local env=VM.createEnvironment({
+   local env=VM.createEnvironment({ globals = {
     print=function(...)
      local n=select("#",...)
      local parts=table.create(n)
      for i=1,n do parts[i]=tostring(select(i,...)) end
      outLines[#outLines+1]=table.concat(parts,"\t")
     end,
-   })
+   } })
    local fn,loadErr=VM.loadBytecode(bc,{name="=chunk",env=env})
    local optKey="O"..tostring(opt)
    if not fn then
@@ -240,9 +240,9 @@ end
 '''
     else:
         script+='''local Profiles=require("../../src/Profiles")
-local Parser=require("../../src/Parser")
+local Parser=require("../../src/Internal/Parser")
 local UpstreamAstAdapter=require("../UpstreamAstAdapter")
-local Schema=require("../../src/Schema")
+local Schema=require("../../src/Internal/Schema")
 local function supplement(result)
  local arena=result.arena;local bindings,refs,errors={},{},{};local seen,used={},{}
  local function bind(id)

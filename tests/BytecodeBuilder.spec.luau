@@ -1,8 +1,8 @@
 --!strict
-local BytecodeBuilder = require("../src/BytecodeBuilder")
-local BytecodeCodec = require("../src/BytecodeCodec")
-local BytecodeDefs = require("../src/BytecodeDefs")
-local BytecodeDisassembler = require("../src/BytecodeDisassembler")
+local BytecodeBuilder = require("../src/Internal/BytecodeBuilder")
+local BytecodeCodec = require("../src/Internal/BytecodeCodec")
+local BytecodeDefs = require("../src/Internal/BytecodeDefs")
+local BytecodeDisassembler = require("../src/Internal/BytecodeDisassembler")
 local Helpers = require("./Helpers")
 local VM = require("../src/VM")
 local sert = require("@sert") :: any
@@ -781,8 +781,8 @@ describe("BytecodeBuilder", function()
 		"supports standalone Bytecode.disassemble, DumpFlags.Lines label ordering, guarded dumpCurrentFunction, and strict binary codec validation",
 		function()
 			local Ouro = require("../")
-			local BytecodeCodec = require("../src/BytecodeCodec")
-			local Compiler = require("../src/Compiler")
+			local BytecodeCodec = require("../src/Internal/BytecodeCodec")
+			local Compiler = require("../src/Internal/Compiler")
 			local Tags = BytecodeDefs.Tags
 
 			-- 1. Standalone Ouro.Bytecode.disassemble on bytecode string, buffer, and ProtoModule (plus GET/SETUDATAKS/NAMECALLUDATA)
@@ -794,9 +794,9 @@ describe("BytecodeBuilder", function()
 				BytecodeBuilder.DumpFlags.Locals,
 				BytecodeBuilder.DumpFlags.Constants
 			)
-			local dStr = assert(Ouro.Bytecode.disassemble(bc, flagsAll))
-			local dBuf = assert(Ouro.Bytecode.disassemble(buffer.fromstring(bc), flagsAll))
-			local dMod = assert(Ouro.Bytecode.disassemble(mod, flagsAll))
+			local dStr = assert(Ouro.Bytecode.disassemble(bc, { flags = flagsAll }))
+			local dBuf = assert(Ouro.Bytecode.disassemble(buffer.fromstring(bc), { flags = flagsAll }))
+			local dMod = assert(Ouro.Bytecode.disassemble(mod, { flags = flagsAll }))
 			expect(
 				#dStr > 0 and dStr == dBuf and dStr == dMod,
 				"disassemble agrees across string, buffer, and ProtoModule"
@@ -820,7 +820,7 @@ describe("BytecodeBuilder", function()
 			sert.eq(udataBcb:dumpCurrentFunction(), "")
 			udataBcb:setMainFunction(uFid)
 			udataBcb:finalize()
-			local uDump = assert(Ouro.Bytecode.disassemble(udataBcb:getBytecode(), flagsAll))
+			local uDump = assert(Ouro.Bytecode.disassemble(udataBcb:getBytecode(), { flags = flagsAll }))
 			expect(string.find(uDump, "GETUDATAKS", 1, true) ~= nil, "disassembles GETUDATAKS")
 			expect(string.find(uDump, "SETUDATAKS", 1, true) ~= nil, "disassembles SETUDATAKS")
 			expect(string.find(uDump, "NAMECALLUDATA", 1, true) ~= nil, "disassembles NAMECALLUDATA")
@@ -1038,7 +1038,7 @@ describe("BytecodeBuilder", function()
 			local fastDump = assert(
 				Ouro.Bytecode.disassemble(
 					fastMod,
-					bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Lines)
+					{ flags = bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Lines) }
 				)
 			)
 			expect(string.find(fastDump, "  272: RETURN", 1, true) ~= nil, fastDump)
@@ -1053,7 +1053,7 @@ describe("BytecodeBuilder", function()
 			local unkMod = assert(BytecodeCodec.deserialize(bcbUnknownTy:getBytecode()))
 			local unkModV1 = table.clone(unkMod :: any)
 			unkModV1.typesversion = 1
-			local unkDump = assert(Ouro.Bytecode.disassemble(unkModV1, BytecodeBuilder.DumpFlags.Types))
+			local unkDump = assert(Ouro.Bytecode.disassemble(unkModV1, { flags = BytecodeBuilder.DumpFlags.Types }))
 			expect(string.find(unkDump, "unknown(127)", 1, true) ~= nil, unkDump)
 		end
 	)
@@ -1083,7 +1083,8 @@ describe("BytecodeBuilder", function()
 		bcb:endFunction(1, 0)
 		bcb:setMainFunction(fid)
 		bcb:finalize()
-		local loadbDump = assert(Ouro.Bytecode.disassemble(bcb:toProtoModule(), BytecodeBuilder.DumpFlags.Code))
+		local loadbDump =
+			assert(Ouro.Bytecode.disassemble(bcb:toProtoModule(), { flags = BytecodeBuilder.DumpFlags.Code }))
 		expect(string.find(loadbDump, "LOADB R0 1 L0", 1, true) ~= nil, loadbDump)
 		expect(string.find(loadbDump, "L0:\nRETURN R0 1", 1, true) ~= nil, loadbDump)
 
@@ -1098,7 +1099,8 @@ describe("BytecodeBuilder", function()
 		pcOrderBcb:endFunction(1, 0)
 		pcOrderBcb:setMainFunction(pcFid)
 		pcOrderBcb:finalize()
-		local pcDump = assert(Ouro.Bytecode.disassemble(pcOrderBcb:toProtoModule(), BytecodeBuilder.DumpFlags.Code))
+		local pcDump =
+			assert(Ouro.Bytecode.disassemble(pcOrderBcb:toProtoModule(), { flags = BytecodeBuilder.DumpFlags.Code }))
 		expect(string.find(pcDump, "JUMP L1", 1, true) ~= nil, pcDump)
 		expect(string.find(pcDump, "JUMPBACK L0", 1, true) ~= nil, pcDump)
 
@@ -1143,7 +1145,7 @@ describe("BytecodeBuilder", function()
 		local fullDump = assert(
 			Ouro.Bytecode.disassemble(
 				fmtMod,
-				bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Types)
+				{ flags = bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Types) }
 			)
 		)
 		expect(string.find(fullDump, "CALLFB R0 1 0 [0]", 1, true) ~= nil, fullDump)
@@ -1191,7 +1193,7 @@ describe("BytecodeBuilder", function()
 				},
 			},
 		}
-		local safeOut = assert(Ouro.Bytecode.disassemble(malformedMod, BytecodeBuilder.DumpFlags.Code))
+		local safeOut = assert(Ouro.Bytecode.disassemble(malformedMod, { flags = BytecodeBuilder.DumpFlags.Code }))
 		expect(string.find(safeOut, "RETURN", 1, true) ~= nil, safeOut)
 
 		-- 6. 4-arg disassemble with decoder matches canonical bytecode disassembly
@@ -1202,11 +1204,13 @@ describe("BytecodeBuilder", function()
 				return (op * 227) % 256
 			end,
 		}))
-		local expectedDisasm = assert(Ouro.Bytecode.disassemble(canonBc, BytecodeBuilder.DumpFlags.Code))
-		local decodedDisasm =
-			assert(Ouro.Bytecode.disassemble(encBc, BytecodeBuilder.DumpFlags.Code, nil, function(op: number): number
+		local expectedDisasm = assert(Ouro.Bytecode.disassemble(canonBc, { flags = BytecodeBuilder.DumpFlags.Code }))
+		local decodedDisasm = assert(Ouro.Bytecode.disassemble(encBc, {
+			flags = BytecodeBuilder.DumpFlags.Code,
+			decoder = function(op: number): number
 				return (op * 203) % 256
-			end))
+			end,
+		}))
 		sert.eq(decodedDisasm, expectedDisasm)
 	end)
 
@@ -1250,7 +1254,7 @@ describe("BytecodeBuilder", function()
 		"disassembles CRLF source remarks, in-memory ProtoModules with class/table_with_constants/closures, and v1/v3 typeinfo",
 		function()
 			local Ouro = require("../")
-			local Compiler = require("../src/Compiler")
+			local Compiler = require("../src/Internal/Compiler")
 
 			-- 1. CRLF source with compiler remarks via builder:dumpSourceRemarks and Ouro.Bytecode.disassemble
 			local crlfSrc = table.concat({
@@ -1305,10 +1309,9 @@ return outer
 				optimizationLevel = 2,
 				debugLevel = 2,
 				typeInfoLevel = 1,
-				flags = { LuauCompileTableFoldFix = true },
 			})
 			assert(richMod ~= nil, richErr)
-			local modDump = assert(Ouro.Bytecode.disassemble(richMod, flagsRemarks, crlfSrc))
+			local modDump = assert(Ouro.Bytecode.disassemble(richMod, { flags = flagsRemarks, source = crlfSrc }))
 			expect(
 				string.find(modDump, "table_with_constants", 1, true) ~= nil
 					or string.find(modDump, "K", 1, true) ~= nil,
@@ -1333,14 +1336,15 @@ end
 return Box
 ]],
 				{
-					parseOptions = { profile = "experimental" },
+					parse = { profile = "experimental" },
 					optimizationLevel = 1,
 					debugLevel = 2,
 					typeInfoLevel = 1,
 				}
 			)
 			sert.eq(clsRes.status, "ok")
-			local clsModDump = assert(Ouro.Bytecode.disassemble(assert(clsRes.builder):toProtoModule(), flagsRemarks))
+			local clsModDump =
+				assert(Ouro.Bytecode.disassemble(assert(clsRes.builder):toProtoModule(), { flags = flagsRemarks }))
 			expect(string.find(clsModDump, "NEWCLASS", 1, true) ~= nil, clsModDump)
 			expect(string.find(clsModDump, "Box", 1, true) ~= nil, clsModDump)
 
@@ -1375,7 +1379,7 @@ return Box
 					},
 				},
 			}
-			local v1Dump = assert(Ouro.Bytecode.disassemble(v1Mod, flagsRemarks))
+			local v1Dump = assert(Ouro.Bytecode.disassemble(v1Mod, { flags = flagsRemarks }))
 			expect(string.find(v1Dump, "(number)", 1, true) ~= nil, v1Dump)
 
 			-- 5. Unsorted >24 jump sources exercise heapsort in sortJumps alongside long-jump expansion and writer buffer growth
@@ -1455,16 +1459,13 @@ return Box
 					},
 				},
 			}
-			local constModDump = assert(
-				Ouro.Bytecode.disassemble(
-					richConstMod,
-					bit32.bor(
-						BytecodeBuilder.DumpFlags.Code,
-						BytecodeBuilder.DumpFlags.Constants,
-						BytecodeBuilder.DumpFlags.Types
-					)
-				)
-			)
+			local constModDump = assert(Ouro.Bytecode.disassemble(richConstMod, {
+				flags = bit32.bor(
+					BytecodeBuilder.DumpFlags.Code,
+					BytecodeBuilder.DumpFlags.Constants,
+					BytecodeBuilder.DumpFlags.Types
+				),
+			}))
 			expect(string.find(constModDump, "a.b.c", 1, true) ~= nil, constModDump)
 			expect(string.find(constModDump, "1, 2, 3", 1, true) ~= nil, constModDump)
 			expect(string.find(constModDump, "4, 5, 6, 7", 1, true) ~= nil, constModDump)
@@ -1474,7 +1475,7 @@ return Box
 	test(
 		"BytecodeCodec.serialize round-trips compiled and synthetic ProtoModules across versions and encoders",
 		function()
-			local Compiler = require("../src/Compiler")
+			local Compiler = require("../src/Internal/Compiler")
 			local Tags = BytecodeDefs.Tags
 
 			local function protoEq(a: any, b: any)
@@ -1680,7 +1681,7 @@ end
 return Point
 ]],
 				{
-					parseOptions = { profile = "experimental" },
+					parse = { profile = "experimental" },
 					optimizationLevel = 1,
 					userdataTypes = { "UsedA", "UsedB" },
 					typeInfoLevel = 1,
@@ -1924,7 +1925,7 @@ return Point
 			sert.eq(#bigDec.strings, 281)
 			sert.eq(bigDec.protos[1].linedefined, 0x200000)
 
-			local bigDisasm = assert(BytecodeDisassembler.disassemble(bigDec, 0xff))
+			local bigDisasm = assert(BytecodeDisassembler.disassemble(bigDec, { flags = 0xff }))
 			expect(string.find(bigDisasm, "long_constant_", 1, true) ~= nil, "long string constant truncated")
 			expect(string.find(bigDisasm, "class", 1, true) ~= nil, "empty class shape disassembled")
 
@@ -2432,7 +2433,7 @@ return Point
 						linedefined = 0,
 					},
 				},
-			}, 0xff))
+			}, { flags = 0xff }))
 			expect(string.find(emptyDisasm, "0, 0, 0", 1, true) ~= nil, "empty vector disassembled")
 			expect(string.find(emptyDisasm, "{}", 1, true) ~= nil, "empty table disassembled")
 
@@ -2471,10 +2472,10 @@ return Point
 				BytecodeDisassembler.disassemble(validBcStr, "bad_flags" :: any)
 			end)
 			sert.throws(function()
-				BytecodeDisassembler.disassemble(validBcStr, 1, 123 :: any)
+				BytecodeDisassembler.disassemble(validBcStr, { flags = 1, source = 123 :: any })
 			end)
 			sert.throws(function()
-				BytecodeDisassembler.disassemble(validBcStr, 1, nil, "bad_decoder" :: any)
+				BytecodeDisassembler.disassemble(validBcStr, { flags = 1, decoder = "bad_decoder" :: any })
 			end)
 
 			local serializeBadCases: { any } = {
@@ -2697,7 +2698,7 @@ return Point
 						p = {},
 					},
 				},
-			}, BytecodeBuilder.DumpFlags.Code))
+			}, { flags = BytecodeBuilder.DumpFlags.Code }))
 			expect(string.find(disasm, "RETURN", 1, true) ~= nil, disasm)
 		end
 	)
@@ -2789,7 +2790,7 @@ return Point
 		local dis = assert(
 			BytecodeDisassembler.disassemble(
 				pm2,
-				bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Locals)
+				{ flags = bit32.bor(BytecodeBuilder.DumpFlags.Code, BytecodeBuilder.DumpFlags.Locals) }
 			)
 		)
 		expect(string.find(dis, "upval : U0", 1, true) ~= nil, "disassembly includes unnamed upvalue U0")
@@ -2828,7 +2829,7 @@ return Point
 		expect(string.find(tostring(errV), "decoder", 1, true) ~= nil, tostring(errV))
 
 		local okD, errD = pcall(function()
-			return Bytecode.disassemble(pm, nil, nil, dummyDecoder)
+			return Bytecode.disassemble(pm, { decoder = dummyDecoder })
 		end)
 		sert.eq(okD, false)
 		expect(string.find(tostring(errD), "decoder", 1, true) ~= nil, tostring(errD))
@@ -2836,8 +2837,11 @@ return Point
 		-- Disassemble options table validation + nups edge bounds (kills boundary mutants)
 		local bc = bcb:getBytecode()
 		sert.throws(function()
-			Bytecode.disassemble(bc, { flags = Bytecode.DumpFlags.Code }, "extraSource")
-		end, "cannot be combined with positional")
+			Bytecode.disassemble(bc, Bytecode.DumpFlags.Code :: any)
+		end, "plain table")
+		sert.throws(function()
+			Bytecode.disassemble(bc, { flags = -1 })
+		end, "non-negative integer")
 		sert.throws(function()
 			Bytecode.disassemble(bc, { flagz = 1 } :: any)
 		end, "Unknown disassemble option")
@@ -3139,13 +3143,10 @@ return Point
 		end
 
 		-- Non-finite dumpFlags in disassemble
-		for _, badFlag in { math.huge, -math.huge } do
-			sert.throws(function()
-				BytecodeDisassembler.disassemble(validBc, badFlag)
-			end, "disassemble dumpFlags must be an integer")
+		for _, badFlag in { math.huge, -math.huge, -1 } do
 			sert.throws(function()
 				BytecodeDisassembler.disassemble(validBc, { flags = badFlag })
-			end, "disassemble dumpFlags must be an integer")
+			end, "disassemble flags must be a non%-negative integer")
 		end
 	end)
 

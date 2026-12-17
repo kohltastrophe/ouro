@@ -1,6 +1,6 @@
 --!strict
-local Arena = require("../src/Arena")
-local Grammar = require("../src/Grammar")
+local Arena = require("../src/Internal/Arena")
+local Grammar = require("../src/Internal/Grammar")
 local Ouro = require("../")
 local Types = require("../src/Types")
 local sert = require("@sert") :: any
@@ -64,9 +64,15 @@ describe("Package", function()
 		sert.eq(type(Ouro.run), "function")
 		sert.eq(type(Ouro.sandbox), "function")
 		sert.eq(type(Ouro.PRESETS), "table")
-		sert.eq(Ouro.PRESETS, Ouro.VM.PRESETS)
-		sert.eq(type(Ouro.VM.run), "function")
-		sert.eq(type(Ouro.VM.sandbox), "function")
+		sert.eq(table.isfrozen(Ouro.PRESETS), true)
+		sert.eq(rawVM.run, nil)
+		sert.eq(rawVM.sandbox, nil)
+		sert.eq(rawVM.eval, nil)
+		sert.eq(rawVM.load, nil)
+		sert.eq(rawVM.PRESETS, nil)
+		sert.eq(rawVM.DEFAULT_RESOURCE_LIMITS, nil)
+		sert.eq(rawVM.classifyError, nil)
+		sert.eq(type(Ouro.classifyError), "function")
 		sert.eq(type(Ouro.VM.forkEnvironment), "function")
 		sert.eq(type(Ouro.VM.getCoverage), "function")
 		sert.eq(type(Ouro.VM.cloneFunction), "function")
@@ -189,7 +195,7 @@ describe("Package", function()
 	end)
 
 	test("walks large arena child collections with caching and exercises Diagnostics.locationCursor", function()
-		local Diagnostics = require("../src/Diagnostics")
+		local Diagnostics = require("../src/Internal/Diagnostics")
 		local UpstreamAstAdapter = require("./UpstreamAstAdapter")
 
 		local richSrc = [[
@@ -729,7 +735,7 @@ return nil
 			{ flags = "bad" },
 			{ flags = { foo = "bad" } },
 			{ flags = { foo = -1 } },
-			{ parseOptions = "bad" },
+			{ parse = "bad" },
 			{ maxInstructions = 0 },
 			{ allowDirectives = "yes" },
 		}
@@ -936,10 +942,10 @@ return nil
 			Ouro.run("return 1", { libraries = { foo = "math" } :: any })
 		end, "invalid libraries")
 		sert.throws(function()
-			Ouro.VM.createEnvironment(nil, { libraries = { foo = "math" } :: any })
+			Ouro.VM.createEnvironment({ libraries = { foo = "math" } :: any })
 		end, "invalid libraries")
 		sert.throws(function()
-			Ouro.VM.createEnvironment(nil, { libraries = { [0] = "math" } :: any })
+			Ouro.VM.createEnvironment({ libraries = { [0] = "math" } :: any })
 		end, "invalid libraries")
 
 		-- Validation errors across Ouro public entrypoints point to caller, not internal src/ files
@@ -952,9 +958,9 @@ return nil
 				end,
 			},
 			{
-				name = "Ouro.run bad compile.parseOptions",
+				name = "Ouro.run bad compile.parse",
 				fn = function()
-					Ouro.run("return 1", { compile = { parseOptions = { bogus = true } :: any } })
+					Ouro.run("return 1", { compile = { parse = { bogus = true } :: any } })
 				end,
 			},
 			{
@@ -972,7 +978,7 @@ return nil
 			{
 				name = "Ouro.VM.run bad compile",
 				fn = function()
-					Ouro.VM.run("return 1", { compile = { bogus = true } :: any })
+					Ouro.run("return 1", { compile = { bogus = true } :: any })
 				end,
 			},
 			{
@@ -994,9 +1000,9 @@ return nil
 				end,
 			},
 			{
-				name = "sb:load bad parseOptions",
+				name = "sb:load bad parse",
 				fn = function()
-					sb:load("return 1", { compile = { parseOptions = { bogus = true } :: any } })
+					sb:load("return 1", { compile = { parse = { bogus = true } :: any } })
 				end,
 			},
 			{
@@ -1062,7 +1068,7 @@ return nil
 			{
 				name = "Ouro.VM.cloneFunction bad opts",
 				fn = function()
-					Ouro.VM.cloneFunction(loadedForClone, nil, { bogus = true } :: any)
+					Ouro.VM.cloneFunction(loadedForClone, { bogus = true } :: any)
 				end,
 			},
 		}
@@ -1115,8 +1121,8 @@ return nil
 	end)
 
 	test("handles malformed Verifier capture and LOADKX edges plus standalone VM env error paths", function()
-		local BytecodeBuilder = require("../src/BytecodeBuilder")
-		local BytecodeDefs = require("../src/BytecodeDefs")
+		local BytecodeBuilder = require("../src/Internal/BytecodeBuilder")
+		local BytecodeDefs = require("../src/Internal/BytecodeDefs")
 		local Opcodes = BytecodeDefs.Opcodes
 		local Tags = BytecodeDefs.Tags
 		local Captures = BytecodeDefs.Captures

@@ -1,5 +1,5 @@
 --!strict
-local Parser = require("../src/Parser")
+local Parser = require("../src/Internal/Parser")
 
 local Helpers = {}
 

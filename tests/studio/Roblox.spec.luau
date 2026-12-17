@@ -276,7 +276,7 @@ describe("Roblox", function()
 		)
 		sert.eq(isoFn(-7), true)
 
-		local hostEnv = Ouro.VM.createEnvironment(nil, { inheritHost = true })
+		local hostEnv = Ouro.VM.createEnvironment({ inheritHost = true })
 		local hostFn = loadChecked(
 			assert(
 				Ouro.compile(
@@ -289,7 +289,7 @@ describe("Roblox", function()
 		)
 		sert.eq(hostFn(), true)
 
-		local frozenBase = Ouro.VM.createEnvironment({ sharedVal = 21 }, { readOnly = true })
+		local frozenBase = Ouro.VM.createEnvironment({ globals = { sharedVal = 21 }, readOnly = true })
 		local sb1 = Ouro.VM.forkEnvironment(frozenBase)
 		local sb2 = Ouro.VM.forkEnvironment(frozenBase)
 		local sbSetFn = loadChecked(
@@ -395,7 +395,7 @@ describe("Roblox", function()
 		sert.eq(gcCount, 0)
 		sert.eq(badOk, false)
 
-		local hostRandBase = Ouro.VM.createEnvironment(nil, { readOnly = true })
+		local hostRandBase = Ouro.VM.createEnvironment({ readOnly = true })
 		local rEnv1 = Ouro.VM.forkEnvironment(hostRandBase)
 		local rEnv2 = Ouro.VM.forkEnvironment(hostRandBase)
 		local randSrc = "math.randomseed(12345); return math.random(1, 100000), math.random(1, 100000)"

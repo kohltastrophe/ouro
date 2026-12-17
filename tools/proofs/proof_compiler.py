@@ -28,7 +28,7 @@ def _to_signed24(e: int) -> int:
 def prove_expand_jumps_convergence() -> str:
     """Theorem 2.1: Single-pass 10921-threshold 3-word trampoline soundness of BytecodeBuilder.expandJumps.
 
-    Cross-checks src/BytecodeBuilder.luau and proves the exact single-pass algorithm:
+    Cross-checks src/Internal/BytecodeBuilder.luau and proves the exact single-pass algorithm:
       - Let T = 10921 be the expansion threshold extracted from BytecodeBuilder.luau.
       - Pass 1 (prefix sum `remap`): each jump at 0-based PC `jl` with `|jDst - jl - 1| > T`
         reserves `+2` words (`remap[jl + 1] += 2`), turning the 1-word short jump into a 3-word
@@ -48,9 +48,9 @@ def prove_expand_jumps_convergence() -> str:
     SHORT_MIN, SHORT_MAX = -32768, 32767
     LONG_MIN, LONG_MAX = -8388608, 8388607
 
-    builder_src = (ROOT / "src/BytecodeBuilder.luau").read_text(encoding="utf-8")
+    builder_src = (ROOT / "src/Internal/BytecodeBuilder.luau").read_text(encoding="utf-8")
     m_expand = re.search(r"function M\.expandJumps\b(.*?)\nend\b", builder_src, re.S)
-    assert m_expand, "could not locate expandJumps in src/BytecodeBuilder.luau"
+    assert m_expand, "could not locate expandJumps in src/Internal/BytecodeBuilder.luau"
     expand_body = m_expand.group(1)
 
     thresholds = {int(v) for v in re.findall(r"math\.abs\([^)]+\)\s*>\s*(\d+)", expand_body)}
