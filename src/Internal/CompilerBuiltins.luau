@@ -45,7 +45,6 @@ const StatForIn = 49
 const StatAssign = 50
 const StatFunction = 51
 const StatLocalFunction = 52
-const StatTypeFunction = 54
 const StatCompoundAdd = 55
 const StatCompoundConcat = 62
 const StatClass = 63
@@ -316,8 +315,6 @@ local function walkChildren(tree: CompileTree, id: number, k: number, onExpr: (n
 		walkList(lists, b, onExpr)
 	elseif k == StatLocalFunction then
 		onExpr(b)
-	elseif k == StatTypeFunction then
-		onExpr(a)
 	elseif k == StatClass then
 		local cls = tree.classes[a]
 		if cls.super ~= 0 then

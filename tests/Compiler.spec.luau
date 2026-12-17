@@ -4569,6 +4569,20 @@ return runAdv(5) + Obj:add(3)
 		sert.eq(okThrow, false)
 		sert.eq(assert(Compiler.compile(tinySrc, { optimizationLevel = 2 })), tinyBefore)
 	end)
+
+	test("type function declarations emit no runtime protos across O0/O1/O2", function()
+		for _, opt in { 0, 1, 2 } do
+			local mod = assert(Compiler.compileProto("type function identity(t) return t end", {
+				optimizationLevel = opt,
+			}))
+			sert.eq(#mod.protos, 1, `expected only main proto at O{opt}, got {#mod.protos}`)
+			local emptyBc = assert(Compiler.compile("", { optimizationLevel = opt }))
+			local tfBc = assert(Compiler.compile("type function identity(t) return t end", {
+				optimizationLevel = opt,
+			}))
+			sert.eq(tfBc, emptyBc, `type function bytecode diverged from empty chunk at O{opt}`)
+		end
+	end)
 end)
 
 if not sert._bundled then
