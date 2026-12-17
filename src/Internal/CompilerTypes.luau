@@ -61,6 +61,7 @@ const StatAssign = 50
 const StatFunction = 51
 const StatLocalFunction = 52
 const StatTypeAlias = 53
+const StatTypeFunction = 54
 const StatCompoundAdd = 55
 const StatCompoundConcat = 62
 const StatClass = 63
@@ -660,7 +661,7 @@ function tmVisitStat(nodeId: number)
 		tmVisitList(d.z)
 	elseif k == StatReturn then
 		tmVisitList(d.y)
-	elseif k == StatExpr then
+	elseif k == StatExpr or k == StatTypeFunction then
 		tmVisitExpr(d.y)
 	elseif k == StatFor then
 		tmResLoc[d.y], tmLocTypes[d.y] = BI_NUM, TY_NUM
@@ -1188,7 +1189,7 @@ function mcVisitStat(nodeId: number)
 				mcAccRes(acLo, acHi)
 			end
 		end
-	elseif k == StatExpr then
+	elseif k == StatExpr or k == StatTypeFunction then
 		mcAccExpr(d.y)
 	elseif k == StatLocalFunction then
 		mcAccExpr(d.z)

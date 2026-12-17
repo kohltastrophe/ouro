@@ -390,10 +390,10 @@ local function compileInlinedCall(
 	D.leaveBlockLive(ctx, po, pb, plc, pmf)
 	ctx.currClasses = callerCls
 	if not term then
-		closeLocals(ctx, oldLocals)
 		for i = 0, tc - 1 do
 			bc:emitABC(OP.LOP_LOADNIL, tgt + i, 0, 0)
 		end
+		closeLocals(ctx, oldLocals)
 	end
 	popLocals(ctx, oldLocals)
 	patchJumps(ctx, eid, frame.returnJumps, bc:emitLabel())

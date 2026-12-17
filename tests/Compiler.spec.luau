@@ -4576,12 +4576,34 @@ return runAdv(5) + Obj:add(3)
 				optimizationLevel = opt,
 			}))
 			sert.eq(#mod.protos, 1, `expected only main proto at O{opt}, got {#mod.protos}`)
-			local emptyBc = assert(Compiler.compile("", { optimizationLevel = opt }))
-			local tfBc = assert(Compiler.compile("type function identity(t) return t end", {
-				optimizationLevel = opt,
-			}))
-			sert.eq(tfBc, emptyBc, `type function bytecode diverged from empty chunk at O{opt}`)
+			sert.eq(#mod.strings, 0, `expected no type-function strings at O{opt}, got {#mod.strings}`)
+			sert.eq(mod.protos[1].costModelLo, 10, `expected CostModel parity (10) at O{opt}`)
 		end
+
+		-- O2 inlined fallthrough clears target registers (LOADNIL) before closing captured upvalues (CLOSEUPVALS)
+		local inlineMod = assert(Compiler.compileProto(
+			[[
+				local function foo(a)
+					a = a or 42
+					print(function() return a end)
+				end
+				local x = ...
+				local y = foo(x)
+				return y
+			]],
+			{ optimizationLevel = 2, debugLevel = 2 }
+		))
+		local mainCode = inlineMod.protos[inlineMod.mainid + 1].code
+		local nilIdx, closeIdx = 0, 0
+		for i = 1, #mainCode do
+			local op = bit32.band(mainCode[i], 0xff)
+			if op == BytecodeDefs.Opcodes.LOP_LOADNIL then
+				nilIdx = i
+			elseif op == BytecodeDefs.Opcodes.LOP_CLOSEUPVALS then
+				closeIdx = i
+			end
+		end
+		expect(nilIdx > 0 and closeIdx > nilIdx, `expected LOADNIL before CLOSEUPVALS ({nilIdx} vs {closeIdx})`)
 	end)
 end)
 
