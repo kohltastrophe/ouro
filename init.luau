@@ -33,7 +33,7 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = Ouro.BindingId
 --[[
-Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
+Built-in Luau 0.750 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -45,7 +45,7 @@ Allowed standard library module name accepted by `EnvironmentOptions.libraries`,
 ]]
 export type StandardLibrary = Ouro.StandardLibrary
 --[[
-Structured error category returned by `Ouro.VM.classifyError`.
+Structured error category returned by `Ouro.classifyError`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
 ]]
@@ -63,13 +63,13 @@ Optional table configuration accepted as the second argument to `Ouro.Bytecode.d
 ]]
 export type DisassembleOptions = Ouro.DisassembleOptions
 --[[
-Partial map of Luau 0.749 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
+Partial map of Luau 0.750 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
 export type GrammarFlags = Ouro.GrammarFlags
 --[[
-Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
+Frozen map of every Luau 0.750 parser grammar flag resolved against upstream defaults.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -95,11 +95,12 @@ export type Comment = Ouro.Comment
 --[[
 Directive comment (`--!...`) parsed from source headers and scopes into `ParseResult.hotcomments`.
 
-[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#parse-options-statuses)
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 ]]
 export type HotComment = Ouro.HotComment
 --[[
 Compact structure-of-arrays lexical tape captured when `ParseOptions.lossless` is `true`.
+Values in `kinds` follow upstream Luau's token numbering: `0` is `Eof`, `1..127` are raw ASCII single-character `string.byte` codes (not in `Ouro.Tokens.names`), `257..311` are named constants in `Ouro.Tokens` (including `BrokenUnicode = 288` for unexpected non-ASCII bytes outside strings and comments), and `4000..4001` are `Whitespace` and `Unparsed`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 ]]
@@ -110,6 +111,12 @@ Materialized AST table node returned by `Ouro.Ast.toTables`, with string node ty
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
 ]]
 export type AstTable = Ouro.AstTable
+--[[
+Formatting options for `Ouro.Ast.print`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#printing-ast)
+]]
+export type PrintOptions = Ouro.PrintOptions
 --[[
 Visitor callbacks for `ParseResult:visit`. Return `false` from `enter` to skip child traversal for that subtree.
 
@@ -124,6 +131,7 @@ Flat arena node record whose kind-specific fields store `NodeId`, `ListId`, `Sym
 export type Node = Ouro.Node
 --[[
 Local variable or parameter declaration record stored in `Arena.bindings`.
+Every `AstExprLocal` node's `["local"]` field holds the `BindingId` of its resolved declaration, tracking lexical scope and shadowing.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 ]]
@@ -193,25 +201,24 @@ The function form maps each 8-bit opcode byte (`0..255`); the table form mutates
 ]]
 export type BytecodeDecoder = Ouro.BytecodeDecoder
 --[[
-Optional Luau 0.749 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
+Optional Luau 0.750 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
 Defaults match `Ouro.Compiler.CompilerFlags`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
 export type CompilerFlags = Ouro.CompilerFlags
 --[[
-Configuration options for `Ouro.compile`, `Ouro.compileResult`, and `Ouro.Compiler.compileProto`.
+Configuration options for `Ouro.compile` and `Ouro.compileResult`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
 export type CompileOptions = Ouro.CompileOptions
 --[[
-Structured compilation outcome returned by `Ouro.compileResult` and `Ouro.Compiler.compileResult`.
-Shaped as a flat table with optional fields instead of a discriminated union so field reads and method calls typecheck cleanly under both Luau solvers.
+Configuration options for `Ouro.Compiler.compileProto` (canonical IR only; omits `encoder`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 ]]
-export type CompileResult = Ouro.CompileResult
+export type CompileProtoOptions = Ouro.CompileProtoOptions
 --[[
 Mutable bytecode builder returned on `CompileResult.builder` for dumping remarks, disassembly, and type info.
 
@@ -255,13 +262,32 @@ Input interpretation mode accepted by `LoadOptions.mode`, `SandboxLoadOptions.mo
 ]]
 export type LoadMode = Ouro.LoadMode
 --[[
-Execution environment, resource budget, global hook, and debug hook options for `Ouro.load` and `Ouro.VM.load*`.
+Execution environment, resource budget, global hook, and debug hook options for `Ouro.load` and `Ouro.VM.cloneFunction`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 ]]
 export type LoadOptions = Ouro.LoadOptions
 --[[
-Named safety preset for `Ouro.sandbox` and `Ouro.run` (`"strict"`, `"balanced"`, or `"trusted"`).
+Execution options for `Ouro.VM.loadBytecode` (binary bytecode only; rejects `mode = "text"` and `compile`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+]]
+export type BytecodeLoadOptions = Ouro.BytecodeLoadOptions
+--[[
+Execution options for `Ouro.VM.loadProto` (canonical `ProtoModule` IR only; rejects `mode = "text"`, `compile`, and `decoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+]]
+export type ProtoLoadOptions = Ouro.ProtoLoadOptions
+--[[
+Structured compilation outcome returned by `Ouro.compileResult`.
+Shaped as a flat table with optional fields instead of a discriminated union so field reads and method calls typecheck cleanly under both Luau solvers.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+]]
+export type CompileResult = Ouro.CompileResult
+--[[
+Named safety preset for `Ouro.sandbox`, `Ouro.run`, and `Ouro.eval` (`"strict"`, `"balanced"`, or `"trusted"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 ]]
@@ -297,7 +323,7 @@ Configuration options for one-shot safe execution via `Ouro.run`.
 ]]
 export type RunOptions = Ouro.RunOptions
 --[[
-Configuration options for one-shot expression evaluation via `Ouro.eval` and `Ouro.VM.eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
+Configuration options for one-shot expression evaluation via `Ouro.eval` (source text only; omits `mode` and binary `decoder`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]

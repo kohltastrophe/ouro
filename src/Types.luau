@@ -30,7 +30,7 @@ One-based local binding identifier into `Arena.bindings` (`0` indicates no bindi
 ]]
 export type BindingId = number
 --[[
-Built-in Luau 0.749 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
+Built-in Luau 0.750 parser grammar profile name (`"upstream"`, `"studio"`, or `"experimental"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -53,7 +53,7 @@ export type StandardLibrary =
 	| "utf8"
 	| "vector"
 --[[
-Structured error category returned by `Ouro.VM.classifyError`.
+Structured error category returned by `Ouro.classifyError`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#execution-guards)
 ]]
@@ -68,7 +68,7 @@ export type ErrorKind =
 	| "cancelled"
 	| "runtime"
 --[[
-Partial map of Luau 0.749 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
+Partial map of Luau 0.750 parser grammar flag overrides, validated by `Ouro.Profiles.resolve`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -83,10 +83,6 @@ export type GrammarFlags = {
 	LuauNoInline: boolean?,
 	--[[ Enables experimental user-defined `class` declaration syntax. ]]
 	DebugLuauUserDefinedClasses: boolean?,
-	--[[ Allows `declare` statements to bind a global named `class`. ]]
-	LuauAllowGlobalDeclarationToBeCalledClass: boolean?,
-	--[[ Allows parenthesized optional single-type pack returns with attributes. ]]
-	LuauSingleTypeOptionalPackReturnsAttributeParens: boolean?,
 	--[[ Enables experimental `if local` binding syntax. ]]
 	LuauExperimentalIfLocalSyntax: boolean?,
 	--[[ Enables experimental `while local` binding syntax. ]]
@@ -97,7 +93,7 @@ export type GrammarFlags = {
 	LuauTypeGroupInTypeArgumentsLocation: boolean?,
 }
 --[[
-Frozen map of every Luau 0.749 parser grammar flag resolved against upstream defaults.
+Frozen map of every Luau 0.750 parser grammar flag resolved against upstream defaults.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
@@ -112,10 +108,6 @@ export type ResolvedFlags = {
 	LuauNoInline: boolean,
 	--[[ Enables experimental user-defined `class` declaration syntax. ]]
 	DebugLuauUserDefinedClasses: boolean,
-	--[[ Allows `declare` statements to bind a global named `class`. ]]
-	LuauAllowGlobalDeclarationToBeCalledClass: boolean,
-	--[[ Allows parenthesized optional single-type pack returns with attributes. ]]
-	LuauSingleTypeOptionalPackReturnsAttributeParens: boolean,
 	--[[ Enables experimental `if local` binding syntax. ]]
 	LuauExperimentalIfLocalSyntax: boolean,
 	--[[ Enables experimental `while local` binding syntax. ]]
@@ -142,14 +134,12 @@ export type ParseOptions = {
 	allowDeclarationSyntax: boolean?,
 	--[[ Requires trailing end-of-file after fragment entrypoints (`parseExpression`, `parseType`). ]]
 	requireEOF: boolean?,
-	--[[ Disables the `errorLimit` cap when `true`. ]]
-	noErrorLimit: boolean?,
 	--[[ Maximum nested parser recursion depth before aborting (defaults to `1,000`). ]]
 	recursionLimit: number?,
 	--[[ Maximum items in a type list or union/intersection chain (defaults to `1,000`). ]]
 	typeLengthLimit: number?,
-	--[[ Maximum syntax diagnostics before aborting with `"limit"` status (defaults to `100`). ]]
-	errorLimit: number?,
+	--[[ Maximum syntax diagnostics before aborting with `"limit"` status (defaults to `100`; `false` disables the cap). ]]
+	errorLimit: (number | false)?,
 	--[[ Scanned byte interval between `checkpoint` calls (defaults to `4,096`). ]]
 	checkpointInterval: number?,
 	--[[ Cooperative yield or cancellation callback invoked every `checkpointInterval` bytes (`false` cancels). ]]
@@ -189,7 +179,7 @@ export type Comment = {
 --[[
 Directive comment (`--!...`) parsed from source headers and scopes into `ParseResult.hotcomments`.
 
-[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#parse-options-statuses)
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 ]]
 export type HotComment = {
 	--[[ `true` when the directive appeared in the leading header block before statements. ]]
@@ -204,11 +194,12 @@ export type HotComment = {
 
 --[[
 Compact structure-of-arrays lexical tape captured when `ParseOptions.lossless` is `true`.
+Values in `kinds` follow upstream Luau's token numbering: `0` is `Eof`, `1..127` are raw ASCII single-character `string.byte` codes (not in `Ouro.Tokens.names`), `257..311` are named constants in `Ouro.Tokens` (including `BrokenUnicode = 288` for unexpected non-ASCII bytes outside strings and comments), and `4000..4001` are `Whitespace` and `Unparsed`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 ]]
 export type TokenTape = {
-	--[[ Token kind IDs matching `Ouro.Tokens`, indexed `1..count`. ]]
+	--[[ Token kind IDs (`1..127` raw ASCII `string.byte` codes, `257..311` `Ouro.Tokens` constants, `4000` `Whitespace`, `4001` `Unparsed`), indexed `1..count`. ]]
 	kinds: { number },
 	--[[ Zero-based inclusive byte start offsets, indexed `1..count`. ]]
 	starts: { number },
@@ -234,6 +225,20 @@ export type AstTable = {
 }
 
 --[[
+Formatting options for `Ouro.Ast.print`.
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#printing-ast)
+]]
+export type PrintOptions = {
+	--[[ Indentation unit prepended per nesting level (defaults to `"\t"`). ]]
+	indent: string?,
+	--[[ Line separator used between lines in formatted output (defaults to `"\n"`). ]]
+	newline: string?,
+	--[[ Emits single-line minified Luau with whitespace only where lexically or syntactically required (defaults to `false`). ]]
+	compact: boolean?,
+}
+
+--[[
 Flat arena node record whose kind-specific fields store `NodeId`, `ListId`, `SymbolId`, or `BindingId` references.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
@@ -250,6 +255,7 @@ export type Node = {
 
 --[[
 Local variable or parameter declaration record stored in `Arena.bindings`.
+Every `AstExprLocal` node's `["local"]` field holds the `BindingId` of its resolved declaration, tracking lexical scope and shadowing.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#walking-the-arena)
 ]]
@@ -474,6 +480,18 @@ export type ParseResult = {
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#lossless-reconstruction)
 	]]
 	reconstruct: (self: ParseResult) -> string,
+	--[[
+	Materializes this `ParseResult` arena into nested `AstTable` nodes, or returns `nil` when `root` is `0`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing)
+	]]
+	toTables: (self: ParseResult) -> AstTable?,
+	--[[
+	Prints this `ParseResult` AST back to valid Luau source using `Ouro.Ast.print`.
+
+	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#printing-ast)
+	]]
+	print: (self: ParseResult, options: PrintOptions?) -> string,
 }
 
 --[[
@@ -534,9 +552,9 @@ Constant table template encoded in `Proto.kValues` for `LBC_CONSTANT_TABLE` and 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 ]]
 export type ProtoTableConstant = {
-	--[[ One-based string table indices for constant table property keys. ]]
+	--[[ Zero-based constant pool (`Proto.kValues` / `Proto.kTypes`) indices for table property keys (`k + 1` in 1-based Luau arrays). ]]
 	keys: { number },
-	--[[ Optional constant indices paired with `keys` for pre-populated table literals. ]]
+	--[[ Optional zero-based constant pool (`Proto.kValues` / `Proto.kTypes`) indices paired with `keys` for pre-populated table literals (`k + 1` in 1-based Luau arrays, or `-1` when an entry has no pre-populated constant value). ]]
 	constants: { number }?,
 	--[[ Number of array or hash entries in the constant template. ]]
 	length: number,
@@ -548,15 +566,15 @@ Experimental class shape metadata encoded in `Proto.kValues` for `v100` class by
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
 ]]
 export type ProtoClassConstant = {
-	--[[ String table index of the class name. ]]
+	--[[ Zero-based constant pool (`Proto.kValues` / `Proto.kTypes`) index of the class name string constant (`k + 1` in 1-based Luau arrays). ]]
 	className: number,
 	--[[ Count of private instance property slots on the class shape. ]]
 	numPrivateInstanceProps: number,
 	--[[ Count of private static property slots on the class shape. ]]
 	numPrivateStaticProps: number,
-	--[[ String table indices of declared property names. ]]
+	--[[ Zero-based constant pool (`Proto.kValues` / `Proto.kTypes`) indices of declared property name string constants (`k + 1` in 1-based Luau arrays). ]]
 	propertyNames: { number },
-	--[[ String table indices of declared method names. ]]
+	--[[ Zero-based constant pool (`Proto.kValues` / `Proto.kTypes`) indices of declared method name string constants (`k + 1` in 1-based Luau arrays). ]]
 	methodNames: { number },
 }
 
@@ -663,14 +681,14 @@ The function form maps each 8-bit opcode byte (`0..255`); the table form mutates
 export type BytecodeDecoder = ((op: number) -> number) | { decode: (self: any, code: { number }) -> () }
 
 --[[
-Optional Luau 0.749 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
+Optional Luau 0.750 compiler feature flags and optimization thresholds accepted by `CompileOptions.flags`.
 Defaults match `Ouro.Compiler.CompilerFlags`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
 export type CompilerFlags = {
 	--[[ Enables `buffer.readvector` / `buffer.writevector` builtin fastcalls (default `false`). ]]
-	DebugLuauBufferVectorFastcalls: boolean?,
+	LuauBufferVectorFastcalls: boolean?,
 	--[[ Enables builtin fastcalls for `table.create` and `table.clear` (default `false`). ]]
 	LuauCompileTableBuiltinsCreateClear: boolean?,
 	--[[ Optimizes exported module table construction when `LuauExportValueSyntax` is enabled (default `false`). ]]
@@ -679,12 +697,6 @@ export type CompilerFlags = {
 	LuauExportedTypesParticipateInScc: boolean?,
 	--[[ Prevents inlining of functions that call `require` (default `false`). ]]
 	LuauCompileRequireNoInline: boolean?,
-	--[[ Tracks captured call targets during constant and builtin analysis (default `false`). ]]
-	LuauCompileCapturedCallTarget: boolean?,
-	--[[ Preserves negative-zero semantics when unrolling numeric `for` loops (default `false`). ]]
-	LuauCompileLoopUnrollNegativeZero: boolean?,
-	--[[ Enables the table constant-folding correctness fix (default `false`). ]]
-	LuauCompileTableFoldFix: boolean?,
 	--[[ Enables the constant-record folding fix for nested table writes (default `false`). ]]
 	LuauCompileConstantRecordFix: boolean?,
 	--[[ Enables table constant folding across conditional local assignments (default `false`). ]]
@@ -704,7 +716,7 @@ export type CompilerFlags = {
 }
 
 --[[
-Configuration options for `Ouro.compile`, `Ouro.compileResult`, and `Ouro.Compiler.compileProto`.
+Configuration options for `Ouro.compile` and `Ouro.compileResult`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#optimization-directives-host-callbacks)
 ]]
@@ -744,10 +756,58 @@ export type CompileOptions = {
 	--[[ Compiler flag and threshold overrides matching `CompilerFlags`. ]]
 	flags: CompilerFlags?,
 	--[[ Parser options forwarded when compiling Luau source text. ]]
-	parseOptions: ParseOptions?,
+	parse: ParseOptions?,
 	--[[ Maximum total instruction words emitted across all prototypes (defaults to `2,000,000`). ]]
 	maxInstructions: number?,
-	--[[ Allows `--!optimize`, `--!native`, and `@native` to raise levels and emit native proto flags (defaults `true` in `compile`/`load`; `false` in `"strict"`/`"balanced"` sandboxes). ]]
+	--[[ Enables `--!optimize`, `--!native`, and `@native` directives; when `false`, all three directives are ignored (defaults `true` in `compile`/`load`; `false` in `"strict"`/`"balanced"` sandboxes). ]]
+	allowDirectives: boolean?,
+}
+
+--[[
+Configuration options for `Ouro.Compiler.compileProto` (canonical IR only; omits `encoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)
+]]
+export type CompileProtoOptions = {
+	--[[ Optimization level: `0` = none, `1` = baseline folding & fastcalls (default), `2` = inlining & unrolling. ]]
+	optimizationLevel: number?,
+	--[[ Debug info level: `0` = stripped, `1` = line info & function names (default), `2` = locals & upvalues. ]]
+	debugLevel: number?,
+	--[[ Type info emission level: `0` = annotated functions only (default), `1` = all functions. ]]
+	typeInfoLevel: number?,
+	--[[ Line coverage instrumentation level: `0` = disabled (default), `1` = statements, `2` = statements & expressions. ]]
+	coverageLevel: number?,
+	--[[ Global library name for vector constructor lowering (for example `"Vector3"`). ]]
+	vectorLib: string?,
+	--[[ Constructor member name on `vectorLib` (for example `"new"`). ]]
+	vectorCtor: string?,
+	--[[ Vector type annotation name used for typed local specialization. ]]
+	vectorType: string?,
+	--[[ Vector constant precision: `0` = 32-bit float vectors (default), `1` = 64-bit doubles. ]]
+	vectorPrecision: number?,
+	--[[ Global names excluded from immutable builtin fastcall optimizations. ]]
+	mutableGlobals: { string }?,
+	--[[ Known host userdata type names for type-info emission. ]]
+	userdataTypes: { string }?,
+	--[[ Library names eligible for `libraryMemberTypeCb` and `libraryMemberConstantCb`. ]]
+	librariesWithKnownMembers: { string }?,
+	--[[ Callback returning an `Ouro.Bytecode.Types` tag (`0..255`) for a known library member. ]]
+	libraryMemberTypeCb: ((library: string, member: string) -> number)?,
+	--[[ Callback returning a folded `CompileConstant` for a known library member. ]]
+	libraryMemberConstantCb: ((library: string, member: string) -> CompileConstant?)?,
+	--[[ Builtin names or wildcards (`"math.*"`, `"*"`) excluded from builtin fastcall emission. ]]
+	disabledBuiltins: { string }?,
+	--[[ Disallowed on `compileProto` because `ProtoModule` IR always uses canonical opcodes. ]]
+	encoder: never?,
+	--[[ Bitmask of `Ouro.Bytecode.DumpFlags` enabling compiler remarks and disassembly dumps. ]]
+	dumpFlags: number?,
+	--[[ Compiler flag and threshold overrides matching `CompilerFlags`. ]]
+	flags: CompilerFlags?,
+	--[[ Parser options forwarded when compiling Luau source text. ]]
+	parse: ParseOptions?,
+	--[[ Maximum total instruction words emitted across all prototypes (defaults to `2,000,000`). ]]
+	maxInstructions: number?,
+	--[[ Enables `--!optimize`, `--!native`, and `@native` directives; when `false`, all three directives are ignored (defaults `true`). ]]
 	allowDirectives: boolean?,
 }
 
@@ -807,6 +867,8 @@ Configuration options for `Ouro.VM.createEnvironment`.
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#manual-environments-vm-createenvironment-vm-forkenvironment)
 ]]
 export type EnvironmentOptions = {
+	--[[ Custom globals and host APIs injected into the created environment. ]]
+	globals: { [string]: any }?,
 	--[[ Inherits non-standard host or Roblox globals when `true` (defaults `false`; `script` and `loadstring` remain excluded). ]]
 	inheritHost: boolean?,
 	--[[ Standard library allowlist (`"base"`, `"bit32"`, `"buffer"`, `"coroutine"`, `"debug"`, `"math"`, `"os"`, `"string"`, `"table"`, `"utf8"`, `"vector"`). ]]
@@ -875,7 +937,7 @@ Input interpretation mode accepted by `LoadOptions.mode`, `SandboxLoadOptions.mo
 export type LoadMode = "text" | "binary" | "auto"
 
 --[[
-Execution environment, resource budget, global hook, and debug hook options for `Ouro.load` and `Ouro.VM.load*`.
+Execution environment, resource budget, global hook, and debug hook options for `Ouro.load` and `Ouro.VM.cloneFunction`.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#low-level-fast-loading-ouro-load)
 ]]
@@ -919,7 +981,95 @@ export type LoadOptions = {
 }
 
 --[[
-Named safety preset for `Ouro.sandbox` and `Ouro.run` (`"strict"`, `"balanced"`, or `"trusted"`).
+Execution options for `Ouro.VM.loadBytecode` (binary bytecode only; rejects `mode = "text"` and `compile`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+]]
+export type BytecodeLoadOptions = {
+	--[[ Chunk name for stack traces (defaults to `"=chunk"`). ]]
+	name: string?,
+	--[[ Custom global environment table (defaults to a fresh isolated `VM.createEnvironment()`). ]]
+	env: { [any]: any }?,
+	--[[ Disallowed on `loadBytecode` because input is already compiled bytecode. ]]
+	compile: never?,
+	--[[ Reverses a custom `CompileOptions.encoder` on binary bytecode inputs. ]]
+	decoder: BytecodeDecoder?,
+	--[[ Optional binary mode confirmation (`"binary"` or `"auto"`; `"text"` is disallowed). ]]
+	mode: ("binary" | "auto")?,
+	--[[ Lazy wall-clock deadline in seconds (`os.clock()`) armed on first invocation. ]]
+	timeout: number?,
+	--[[ Maximum VM instructions executed before aborting. ]]
+	instructionLimit: number?,
+	--[[ Maximum active guest call frames across nested calls and coroutines. ]]
+	callLimit: number?,
+	--[[ Instruction interval between `interrupt` and `timeout` checks (defaults to `4,096`). ]]
+	interruptInterval: number?,
+	--[[ Periodic callback invoked every `interruptInterval` instructions; return `false`, yield, or error to abort. ]]
+	interrupt: (() -> boolean?)?,
+	--[[ Intercepts global reads (`GETGLOBAL`, unresolved `GETIMPORT`, `_G[k]`). ]]
+	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
+	--[[ Intercepts global writes (`SETGLOBAL`, `_G[k] = v`). ]]
+	setGlobal: ((name: string, value: any, env: { [any]: any }) -> ())?,
+	--[[ Preserves fast paths on unmodified built-in roots present in `env` alongside `getGlobal`. ]]
+	safeEnv: boolean?,
+	--[[ Overrides `env` resource caps (`false` disables caps inherited from `env`). ]]
+	resourceLimits: (ResourceLimits | false)?,
+	--[[ Fires when entering a VM closure frame. ]]
+	onCall: ((info: DebugFrameInfo) -> ())?,
+	--[[ Fires before exiting a VM closure frame. ]]
+	onReturn: ((info: DebugFrameInfo) -> ())?,
+	--[[ Fires when execution advances to a different source line. ]]
+	onLine: ((line: number, info: DebugFrameInfo) -> ())?,
+	--[[ Fires on `LOP_BREAK` breakpoint instructions. ]]
+	onBreak: ((line: number, info: DebugFrameInfo) -> ())?,
+}
+
+--[[
+Execution options for `Ouro.VM.loadProto` (canonical `ProtoModule` IR only; rejects `mode = "text"`, `compile`, and `decoder`).
+
+[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#precompiled-loading-coverage-debugging)
+]]
+export type ProtoLoadOptions = {
+	--[[ Chunk name for stack traces (defaults to `"=chunk"`). ]]
+	name: string?,
+	--[[ Custom global environment table (defaults to a fresh isolated `VM.createEnvironment()`). ]]
+	env: { [any]: any }?,
+	--[[ Disallowed on `loadProto` because input is already compiled IR. ]]
+	compile: never?,
+	--[[ Disallowed on `loadProto` because `ProtoModule` IR always uses canonical opcodes. ]]
+	decoder: never?,
+	--[[ Optional binary mode confirmation (`"binary"` or `"auto"`; `"text"` is disallowed). ]]
+	mode: ("binary" | "auto")?,
+	--[[ Lazy wall-clock deadline in seconds (`os.clock()`) armed on first invocation. ]]
+	timeout: number?,
+	--[[ Maximum VM instructions executed before aborting. ]]
+	instructionLimit: number?,
+	--[[ Maximum active guest call frames across nested calls and coroutines. ]]
+	callLimit: number?,
+	--[[ Instruction interval between `interrupt` and `timeout` checks (defaults to `4,096`). ]]
+	interruptInterval: number?,
+	--[[ Periodic callback invoked every `interruptInterval` instructions; return `false`, yield, or error to abort. ]]
+	interrupt: (() -> boolean?)?,
+	--[[ Intercepts global reads (`GETGLOBAL`, unresolved `GETIMPORT`, `_G[k]`). ]]
+	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
+	--[[ Intercepts global writes (`SETGLOBAL`, `_G[k] = v`). ]]
+	setGlobal: ((name: string, value: any, env: { [any]: any }) -> ())?,
+	--[[ Preserves fast paths on unmodified built-in roots present in `env` alongside `getGlobal`. ]]
+	safeEnv: boolean?,
+	--[[ Overrides `env` resource caps (`false` disables caps inherited from `env`). ]]
+	resourceLimits: (ResourceLimits | false)?,
+	--[[ Fires when entering a VM closure frame. ]]
+	onCall: ((info: DebugFrameInfo) -> ())?,
+	--[[ Fires before exiting a VM closure frame. ]]
+	onReturn: ((info: DebugFrameInfo) -> ())?,
+	--[[ Fires when execution advances to a different source line. ]]
+	onLine: ((line: number, info: DebugFrameInfo) -> ())?,
+	--[[ Fires on `LOP_BREAK` breakpoint instructions. ]]
+	onBreak: ((line: number, info: DebugFrameInfo) -> ())?,
+}
+
+--[[
+Named safety preset for `Ouro.sandbox`, `Ouro.run`, and `Ouro.eval` (`"strict"`, `"balanced"`, or `"trusted"`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#built-in-safety-presets-ouro-presets)
 ]]
@@ -935,7 +1085,7 @@ export type SandboxPresetConfig = {
 	libraries: { string }?,
 	--[[ Inherits non-standard host or Roblox globals when `true`. ]]
 	inheritHost: boolean,
-	--[[ Allows `--!optimize`, `--!native`, and `@native` escalation when `true`. ]]
+	--[[ Enables `--!optimize`, `--!native`, and `@native` directives when `true`; ignores them when `false`. ]]
 	allowDirectives: boolean,
 	--[[ Default VM instruction cap (`nil` for unlimited). ]]
 	instructionLimit: number?,
@@ -973,28 +1123,28 @@ export type SandboxOptions = {
 	timeout: (number | false)?,
 	--[[ Instruction interval between `interrupt` and `timeout` checks (defaults to `4,096`). ]]
 	interruptInterval: number?,
-	--[[ Periodic hook; return `false`, yield, or error to abort execution. ]]
-	interrupt: (() -> boolean?)?,
+	--[[ Periodic hook; return `false`, yield, or error to abort execution (`false` clears an inherited hook on `fork`). ]]
+	interrupt: ((() -> boolean?) | false)?,
 	--[[ Overrides preset stdlib, pattern, and memory caps (`false` disables preset caps). ]]
 	resourceLimits: (ResourceLimits | false)?,
 	--[[ Compiler defaults merged with `allowDirectives` and preset `maxInstructions`. ]]
 	compile: CompileOptions?,
-	--[[ Explicit `--!optimize`/`--!native`/`@native` escalation policy overriding the preset. ]]
+	--[[ Explicit `--!optimize`/`--!native`/`@native` directive policy overriding the preset (`false` ignores all three directives). ]]
 	allowDirectives: boolean?,
-	--[[ Intercepts global reads (`GETGLOBAL`, unresolved `GETIMPORT`, `_G[k]`). ]]
-	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
-	--[[ Intercepts global writes (`SETGLOBAL`, `_G[k] = v`). ]]
-	setGlobal: ((name: string, value: any, env: { [any]: any }) -> ())?,
+	--[[ Intercepts global reads (`GETGLOBAL`, unresolved `GETIMPORT`, `_G[k]`; `false` clears an inherited hook on `fork`). ]]
+	getGlobal: (((name: string, env: { [any]: any }) -> any) | false)?,
+	--[[ Intercepts global writes (`SETGLOBAL`, `_G[k] = v`; `false` clears an inherited hook on `fork`). ]]
+	setGlobal: (((name: string, value: any, env: { [any]: any }) -> ()) | false)?,
 	--[[ Preserves fast paths on unmodified built-in roots alongside `getGlobal`. ]]
 	safeEnv: boolean?,
-	--[[ Fires when entering a VM closure frame. ]]
-	onCall: ((info: DebugFrameInfo) -> ())?,
-	--[[ Fires before exiting a VM closure frame. ]]
-	onReturn: ((info: DebugFrameInfo) -> ())?,
-	--[[ Fires when execution advances to a new source line. ]]
-	onLine: ((line: number, info: DebugFrameInfo) -> ())?,
-	--[[ Fires on `LOP_BREAK` breakpoint instructions. ]]
-	onBreak: ((line: number, info: DebugFrameInfo) -> ())?,
+	--[[ Fires when entering a VM closure frame (`false` clears an inherited hook on `fork`). ]]
+	onCall: (((info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Fires before exiting a VM closure frame (`false` clears an inherited hook on `fork`). ]]
+	onReturn: (((info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Fires when execution advances to a new source line (`false` clears an inherited hook on `fork`). ]]
+	onLine: (((line: number, info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Fires on `LOP_BREAK` breakpoint instructions (`false` clears an inherited hook on `fork`). ]]
+	onBreak: (((line: number, info: DebugFrameInfo) -> ()) | false)?,
 }
 
 --[[
@@ -1011,7 +1161,7 @@ export type SandboxLoadOptions = {
 	decoder: BytecodeDecoder?,
 	--[[ Per-chunk compiler option overrides merged onto the sandbox compile policy. ]]
 	compile: CompileOptions?,
-	--[[ Overrides the sandbox directive escalation policy for this load. ]]
+	--[[ Overrides the sandbox directive policy for this load (`false` ignores `--!optimize`, `--!native`, and `@native`). ]]
 	allowDirectives: boolean?,
 	--[[ Overrides the sandbox instruction cap (`false` disables). ]]
 	instructionLimit: (number | false)?,
@@ -1021,24 +1171,24 @@ export type SandboxLoadOptions = {
 	timeout: (number | false)?,
 	--[[ Overrides the sandbox interrupt check interval. ]]
 	interruptInterval: number?,
-	--[[ Overrides the sandbox interrupt callback. ]]
-	interrupt: (() -> boolean?)?,
+	--[[ Overrides the sandbox interrupt callback (`false` clears an inherited hook). ]]
+	interrupt: ((() -> boolean?) | false)?,
 	--[[ Overrides the sandbox resource limits (`false` disables). ]]
 	resourceLimits: (ResourceLimits | false)?,
-	--[[ Overrides the global read hook. ]]
-	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
-	--[[ Overrides the global write hook. ]]
-	setGlobal: ((name: string, value: any, env: { [any]: any }) -> ())?,
+	--[[ Overrides the global read hook (`false` clears an inherited hook). ]]
+	getGlobal: (((name: string, env: { [any]: any }) -> any) | false)?,
+	--[[ Overrides the global write hook (`false` clears an inherited hook). ]]
+	setGlobal: (((name: string, value: any, env: { [any]: any }) -> ()) | false)?,
 	--[[ Overrides the safe-root fast path policy alongside `getGlobal`. ]]
 	safeEnv: boolean?,
-	--[[ Overrides the frame entry debug hook. ]]
-	onCall: ((info: DebugFrameInfo) -> ())?,
-	--[[ Overrides the frame exit debug hook. ]]
-	onReturn: ((info: DebugFrameInfo) -> ())?,
-	--[[ Overrides the source-line debug hook. ]]
-	onLine: ((line: number, info: DebugFrameInfo) -> ())?,
-	--[[ Overrides the `LOP_BREAK` debug hook. ]]
-	onBreak: ((line: number, info: DebugFrameInfo) -> ())?,
+	--[[ Overrides the frame entry debug hook (`false` clears an inherited hook). ]]
+	onCall: (((info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Overrides the frame exit debug hook (`false` clears an inherited hook). ]]
+	onReturn: (((info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Overrides the source-line debug hook (`false` clears an inherited hook). ]]
+	onLine: (((line: number, info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Overrides the `LOP_BREAK` debug hook (`false` clears an inherited hook). ]]
+	onBreak: (((line: number, info: DebugFrameInfo) -> ()) | false)?,
 }
 
 --[[
@@ -1049,11 +1199,9 @@ Per-expression override options for `Sandbox:eval` (source text only; rejects `m
 export type SandboxEvalOptions = {
 	--[[ Chunk name for stack traces (defaults to `"=eval"`). ]]
 	name: string?,
-	--[[ Input mode (`"text"` or `"auto"`, both compiled as source text; `"binary"` is rejected). ]]
-	mode: ("text" | "auto")?,
 	--[[ Per-expression compiler option overrides merged onto the sandbox compile policy. ]]
 	compile: CompileOptions?,
-	--[[ Overrides the sandbox directive escalation policy for this evaluation. ]]
+	--[[ Overrides the sandbox directive policy for this evaluation (`false` ignores `--!optimize`, `--!native`, and `@native`). ]]
 	allowDirectives: boolean?,
 	--[[ Overrides the sandbox instruction cap (`false` disables). ]]
 	instructionLimit: (number | false)?,
@@ -1063,24 +1211,28 @@ export type SandboxEvalOptions = {
 	timeout: (number | false)?,
 	--[[ Overrides the sandbox interrupt check interval. ]]
 	interruptInterval: number?,
-	--[[ Overrides the sandbox interrupt callback. ]]
-	interrupt: (() -> boolean?)?,
+	--[[ Overrides the sandbox interrupt callback (`false` clears an inherited hook). ]]
+	interrupt: ((() -> boolean?) | false)?,
 	--[[ Overrides the sandbox resource limits (`false` disables). ]]
 	resourceLimits: (ResourceLimits | false)?,
-	--[[ Overrides the global read hook. ]]
-	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
-	--[[ Overrides the global write hook. ]]
-	setGlobal: ((name: string, value: any, env: { [any]: any }) -> ())?,
+	--[[ Overrides the global read hook (`false` clears an inherited hook). ]]
+	getGlobal: (((name: string, env: { [any]: any }) -> any) | false)?,
+	--[[ Overrides the global write hook (`false` clears an inherited hook). ]]
+	setGlobal: (((name: string, value: any, env: { [any]: any }) -> ()) | false)?,
 	--[[ Overrides the safe-root fast path policy alongside `getGlobal`. ]]
 	safeEnv: boolean?,
-	--[[ Overrides the frame entry debug hook. ]]
-	onCall: ((info: DebugFrameInfo) -> ())?,
-	--[[ Overrides the frame exit debug hook. ]]
-	onReturn: ((info: DebugFrameInfo) -> ())?,
-	--[[ Overrides the source-line debug hook. ]]
-	onLine: ((line: number, info: DebugFrameInfo) -> ())?,
-	--[[ Overrides the `LOP_BREAK` debug hook. ]]
-	onBreak: ((line: number, info: DebugFrameInfo) -> ())?,
+	--[[ Overrides the frame entry debug hook (`false` clears an inherited hook). ]]
+	onCall: (((info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Overrides the frame exit debug hook (`false` clears an inherited hook). ]]
+	onReturn: (((info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Overrides the source-line debug hook (`false` clears an inherited hook). ]]
+	onLine: (((line: number, info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Overrides the `LOP_BREAK` debug hook (`false` clears an inherited hook). ]]
+	onBreak: (((line: number, info: DebugFrameInfo) -> ()) | false)?,
+	--[[ Disallowed on expression evaluation (source text only). ]]
+	mode: never?,
+	--[[ Disallowed on expression evaluation (source text only). ]]
+	decoder: never?,
 }
 
 --[[
@@ -1119,7 +1271,7 @@ export type RunOptions = {
 	resourceLimits: (ResourceLimits | false)?,
 	--[[ Compiler defaults merged with `allowDirectives` and preset `maxInstructions`. ]]
 	compile: CompileOptions?,
-	--[[ Explicit `--!optimize`/`--!native`/`@native` escalation policy overriding the preset. ]]
+	--[[ Explicit `--!optimize`/`--!native`/`@native` directive policy overriding the preset (`false` ignores all three directives). ]]
 	allowDirectives: boolean?,
 	--[[ Intercepts global reads (`GETGLOBAL`, unresolved `GETIMPORT`, `_G[k]`). ]]
 	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
@@ -1138,15 +1290,13 @@ export type RunOptions = {
 }
 
 --[[
-Configuration options for one-shot expression evaluation via `Ouro.eval` and `Ouro.VM.eval` (source text only; rejects `mode = "binary"` and omits binary `decoder`).
+Configuration options for one-shot expression evaluation via `Ouro.eval` (source text only; omits `mode` and binary `decoder`).
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#high-level-execution-ouro-run-ouro-sandbox)
 ]]
 export type EvalOptions = {
 	--[[ Chunk name for stack traces (defaults to `"=eval"`). ]]
 	name: string?,
-	--[[ Input mode (`"text"` or `"auto"`, both compiled as source text; `"binary"` is rejected). ]]
-	mode: ("text" | "auto")?,
 	--[[ Safety preset baseline: `"strict"`, `"balanced"` (default), or `"trusted"`. ]]
 	preset: SandboxPreset?,
 	--[[ Custom globals and host APIs injected into the sandbox environment: read-only when `readOnly = true`, and copied into the writable overlay when `readOnly = false`. ]]
@@ -1171,7 +1321,7 @@ export type EvalOptions = {
 	resourceLimits: (ResourceLimits | false)?,
 	--[[ Compiler defaults merged with `allowDirectives` and preset `maxInstructions`. ]]
 	compile: CompileOptions?,
-	--[[ Explicit `--!optimize`/`--!native`/`@native` escalation policy overriding the preset. ]]
+	--[[ Explicit `--!optimize`/`--!native`/`@native` directive policy overriding the preset (`false` ignores all three directives). ]]
 	allowDirectives: boolean?,
 	--[[ Intercepts global reads (`GETGLOBAL`, unresolved `GETIMPORT`, `_G[k]`). ]]
 	getGlobal: ((name: string, env: { [any]: any }) -> any)?,
@@ -1187,6 +1337,10 @@ export type EvalOptions = {
 	onLine: ((line: number, info: DebugFrameInfo) -> ())?,
 	--[[ Fires on `LOP_BREAK` breakpoint instructions. ]]
 	onBreak: ((line: number, info: DebugFrameInfo) -> ())?,
+	--[[ Disallowed on expression evaluation (source text only). ]]
+	mode: never?,
+	--[[ Disallowed on expression evaluation (source text only). ]]
+	decoder: never?,
 }
 
 --[[
@@ -1201,7 +1355,7 @@ export type Sandbox = {
 	env: { [any]: any },
 	--[[ `true` when guest global writes and `Sandbox:set` are blocked. ]]
 	readOnly: boolean,
-	--[[ `true` when `--!optimize`, `--!native`, and `@native` escalation is permitted. ]]
+	--[[ `true` when `--!optimize`, `--!native`, and `@native` directives are honored; `false` when they are ignored. ]]
 	allowDirectives: boolean,
 	--[[
 	Compiles or loads `chunk` (with optional per-call `SandboxLoadOptions` overrides such as `name`, `timeout`, or debug hooks) and executes it in `self.env`, returning `(ok, ...resultsOrErr)` without throwing on guest compile or runtime errors.
@@ -1231,7 +1385,7 @@ export type Sandbox = {
 	]]
 	compile: (self: Sandbox, source: string | ParseResult, options: CompileOptions?) -> (string?, string?),
 	--[[
-	Creates a child `Sandbox` sharing the same base policy with an isolated writable overlay environment and fresh `PCG32` RNG state.
+	Creates a child `Sandbox` sharing the same base policy with an isolated environment and fresh `PCG32` RNG state. Inherits `self.readOnly` (returning a read-only child when `self.readOnly` is `true` unless `overrides.readOnly = false` is passed).
 
 	[Open Documentation](https://ouro.kohl.gg/guide/pipeline/vm#sandbox-handle-methods)
 	]]
@@ -1269,7 +1423,7 @@ export type Sandbox = {
 }
 
 --[[
-Structured compilation outcome returned by `Ouro.compileResult` and `Ouro.Compiler.compileResult`.
+Structured compilation outcome returned by `Ouro.compileResult`.
 Shaped as a flat table with optional fields instead of a discriminated union so field reads and method calls typecheck cleanly under both Luau solvers.
 
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/compiling#compiling-from-an-arena-inspecting-ir)

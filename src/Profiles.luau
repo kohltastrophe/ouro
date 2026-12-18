@@ -1,12 +1,12 @@
 --!strict
 --[[
-Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.749 (`Ouro.Profiles`).
+Named parser grammar flag profiles (`upstream`, `studio`, `experimental`) pinned to Luau 0.750 (`Ouro.Profiles`).
 [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles)
 ]]
 
-local CallerError = require("./CallerError")
-local Grammar = require("./Grammar")
-local Suggest = require("./Suggest")
+local CallerError = require("./Internal/CallerError")
+local Grammar = require("./Internal/Grammar")
+local Suggest = require("./Internal/Suggest")
 local Types = require("./Types")
 CallerError.registerSource()
 
@@ -14,8 +14,6 @@ local defaults = table.clone(Grammar.defaults) :: { [string]: boolean }
 local upstream = (table.freeze(table.clone(defaults)) :: any) :: Types.ResolvedFlags
 local studio = table.clone(defaults)
 studio.LuauSolverV2 = true
-studio.LuauSingleTypeOptionalPackReturnsAttributeParens = true
-studio.LuauAllowGlobalDeclarationToBeCalledClass = true
 table.freeze(studio)
 local experimental = table.clone(defaults)
 for name in experimental do
@@ -45,7 +43,7 @@ local Profiles = {
 	named = profiles,
 }
 
---[[ Resolves a built-in profile name or validates a custom `GrammarFlags` table against upstream Luau 0.749 defaults (defaults to `"upstream"` when `value` is `nil`). [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles) ]]
+--[[ Resolves a built-in profile name or validates a custom `GrammarFlags` table against upstream Luau 0.750 defaults (defaults to `"upstream"` when `value` is `nil`). [Open Documentation](https://ouro.kohl.gg/guide/pipeline/parsing#profiles) ]]
 function Profiles.resolve(value: (Types.ProfileName | Types.GrammarFlags)?): Types.ResolvedFlags
 	if value == nil then
 		return upstream
